@@ -192,6 +192,14 @@ priv fn trust(error: u32, limit: u32, reciprocal: [u32; 64]) -> u32 {
 @inline
 priv fn further(a: i32, b: i32) -> i32 { if b.abs() > a.abs() { b } else { a } }
 
+/// Constants of the weighted prediction: how much each of four predictors corrects itself by the errors
+/// nearby and by how much the pixels above and to the left changed, and how far to trust it at most.
+@derive(Copy)
+priv struct Tuning { priv corrections: [i32; 7], priv limits: [u32; 4] }
+
+/// What the format takes when a file names none, as the encoder's don't.
+priv const USUAL_TUNING: Tuning = Tuning { corrections: [16, 10, 7, 7, 7, 0, 0], limits: [13, 12, 12, 12] }
+
 /// The weighted prediction of one plane, in scan order: four predictors, averaged by how well each
 /// did nearby. All sums are in eighths, and must match every other decoder's to the bit.
 pub struct Weighted {
@@ -201,18 +209,20 @@ pub struct Weighted {
     priv misses: Vec<u32>,
     priv errors: Vec<i32>,
     priv reciprocal: [u32; 64],
+    priv tuning: Tuning,
     /// What was predicted for the current pixel, by each predictor and on average.
     priv guesses: [i32; 4],
     priv guess: i32,
 }
 
-pub fn Weighted.new(width: u64) -> Weighted {
+pub fn Weighted.new(width: u64, tuning: Tuning) -> Weighted {
     let row = width + 2
     Weighted {
         row,
         misses: Vec.filled<u32>(8 * row, 0),
         errors: Vec.filled<i32>(2 * row, 0),
         reciprocal: reciprocals(),
+        tuning,
         guesses: [0i32; 4],
         guess: 0,
     }
@@ -224,7 +234,7 @@ priv const FAR: i32 = 1 << 23
 /// Predicts the pixel at `x`, `y` from its neighbors. Returns the largest error around it, whose
 /// size tells how much to trust the prediction, which is `guess` in eighths.
 @inline(always)
-pub fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, right: i32) -> i32 {
+pub fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, right: i32, corner: i32, further_up: i32) -> i32 {
     let here = if y % 2 == 1 { 0 } else { p.row }
     let above = p.row - here
     let i_n = above + x
@@ -238,18 +248,18 @@ pub fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, ri
     let n8 = top * 8
     let w8 = left * 8
     let ne8 = right * 8
+    let by = p.tuning.corrections
     let guesses: [i32; 4] = [
         w8 + ne8 - n8,
-        n8 - (((e_n + e_w + e_ne) * 16) >> 5),
-        w8 - (((e_n + e_w + e_nw) * 10) >> 5),
-        n8 - ((e_nw * 7 + e_n * 7 + e_ne * 7) >> 5),
+        n8 - (((e_n + e_w + e_ne) * by[0]) >> 5),
+        w8 - (((e_n + e_w + e_nw) * by[1]) >> 5),
+        n8 - ((e_nw * by[2] + e_n * by[3] + e_ne * by[4] + (further_up - top) * 8 * by[5] + (corner - left) * 8 * by[6]) >> 5),
     ]
-    let limits: [u32; 4] = [13, 12, 12, 12]
     let weights = [0u32; 4]
     let total: u32 = 0
     for k in 0..4u64 {
         let m = k * 2 * p.row
-        weights[k] = trust(p.misses[m + i_n] + p.misses[m + i_ne] + p.misses[m + i_nw], limits[k], p.reciprocal)
+        weights[k] = trust(p.misses[m + i_n] + p.misses[m + i_ne] + p.misses[m + i_nw], p.tuning.limits[k], p.reciprocal)
         total += weights[k]
     }
     let drop = floor_log2(total) - 4
@@ -295,14 +305,14 @@ priv fn code_weighted(p: Plane, steps: Vec<i32>, contexts: [u32], mut tokens: Ve
         while above < steps.len() && i.to_i32() - 512 > steps[above] { above += 1 }
         context_of[i] = contexts[above]
     }
-    let weighted = Weighted.new(w)
+    let weighted = Weighted.new(w, USUAL_TUNING)
     for y in 0..p.h {
         for x in 0..w {
             let at = y * w + x
             let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
             let top = if y > 0 { px[at - w] } else { left }
             let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
-            let recent = weighted.predict(x, y, left, top, right)
+            let recent = weighted.predict(x, y, left, top, right, left, top)
             let v = px[at]
             let context = context_of[(std.num.clamp(recent, -512, 511) + 512).to_u64()]
             tokens.push(word(context, pack_signed(v - ((weighted.guess + 3) >> 3))))

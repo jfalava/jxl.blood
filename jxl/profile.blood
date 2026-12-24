@@ -56,7 +56,7 @@ priv fn colors_of(icc: [u8], lossless: bool) -> (Space, Colors) {
         return (found, .Profile)
     }
     // Lossless files keep the numbers in the pixels, whatever they mean.
-    (srgb, if lossless && is_rgb_profile(icc) { .Profile } else { .Srgb })
+    (srgb, if lossless && is_profile_for(icc, b"RGB ") { .Profile } else { .Srgb })
 }
 
 /// Whether the two give nearly the same color for every pixel.
@@ -89,10 +89,10 @@ priv fn has(bytes: [u8], at: u64, text: [u8]) -> bool {
     true
 }
 
-/// Whether this is a whole profile for RGB pixels whose tags all lie inside it.
-priv fn is_rgb_profile(icc: [u8]) -> bool {
+/// Whether this is a whole profile for `RGB ` or `GRAY` pixels whose tags all lie inside it.
+priv fn is_profile_for(icc: [u8], pixels: [u8]) -> bool {
     if icc.len() < 144 || big_endian(icc, 0, 4).to_u64() != icc.len() { return false }
-    if !has(icc, 16, b"RGB ") || !has(icc, 36, b"acsp") { return false }
+    if !has(icc, 16, pixels) || !has(icc, 36, b"acsp") { return false }
     let tags = big_endian(icc, 128, 4).to_u64()
     if tags == 0 || 132 + tags * 12 > icc.len() { return false }
     for i in 0..tags {
@@ -117,7 +117,7 @@ priv fn tag(icc: [u8], name: [u8]) -> [u8] {
 /// How to read pixels in a profile made of three primaries and three curves. `.None` for any
 /// other kind, such as one with lookup tables only, and for light far beyond white, or not a number.
 priv fn space_of(icc: [u8]) -> Option<Space> {
-    if !is_rgb_profile(icc) || !has(icc, 20, b"XYZ ") { return .None }
+    if !is_profile_for(icc, b"RGB ") || !has(icc, 20, b"XYZ ") { return .None }
     let primaries = [tag(icc, b"rXYZ"), tag(icc, b"gXYZ"), tag(icc, b"bXYZ")]
     let curves = [tag(icc, b"rTRC"), tag(icc, b"gTRC"), tag(icc, b"bTRC")]
     let out = Space { linear: [0.0f32; 768], mix: [0.0f32; 9] }
@@ -299,63 +299,176 @@ priv fn near_kind(b: u8) -> u32 {
     if kind < 2 { kind } else if b < 16 { 2 } else if b > 240 { 3 } else { 4 }
 }
 
-/// Undoes [[write_colors]].
-priv fn read_colors(mut r: BitReader) -> Colors fails { DecodeError } {
-    for colors in [Colors.Srgb, Colors.DisplayP3, Colors.AdobeRgb, Colors.Profile] {
-        let w = BitWriter.new()
-        write_colors(colors, mut w)
-        if r.matches(w) { return colors }
-    }
-    r.check()?
-    fail .Unsupported
+/// What a file says its pixels mean.
+priv struct Meaning {
+    priv gray: bool,
+    /// Whether a profile follows the header and says the rest.
+    priv stored: bool,
+    /// The x and y of white, and of red, green and blue.
+    priv white: [f64; 2],
+    priv primaries: [f64; 6],
+    priv curve: Curve,
 }
 
-/// The profile of a file's pixels. A stored one comes next in the file.
-priv fn profile_for(colors: Colors, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
-    match colors {
-        .Srgb => [],
-        .DisplayP3 => make_profile(P3_XYZ, .None),
-        .AdobeRgb => make_profile(ADOBE_XYZ, .Some(563)),
-        .Profile => read_profile(mut r)?,
+/// How light grows with the numbers.
+@derive(Copy)
+priv enum Curve { Srgb, Bt709, Power(f64) }
+
+priv const D65: [f64; 2] = [0.3127, 0.329]
+priv const SRGB_PRIMARIES: [f64; 6] = [0.639998686, 0.330010138, 0.300003784, 0.600003357, 0.150002046, 0.059997204]
+priv const P3_PRIMARIES: [f64; 6] = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06]
+
+priv fn srgb_meaning() -> Meaning { Meaning { gray: false, stored: false, white: D65, primaries: SRGB_PRIMARIES, curve: .Srgb } }
+
+/// Undoes [[write_colors]], and reads what else a file can say.
+priv fn read_colors(mut r: BitReader) -> Meaning fails { DecodeError } {
+    let out = srgb_meaning()
+    if r.read(1) == 1 { return out }
+    let name: [(u64, u64); 4] = [(0, 0), (0, 1), (4, 2), (6, 18)]
+    out.stored = r.read(1) == 1
+    let space = r.pick(name)
+    if space > 1 { fail .Unsupported }
+    out.gray = space == 1
+    if out.stored { return out }
+    match r.pick(name) {
+        1 => (),
+        2 => { for i in 0..2u64 { out.white[i] = read_millionths(mut r) } },
+        10 => { out.white = [1.0 / 3.0, 1.0 / 3.0] },
+        11 => { out.white = [0.314, 0.351] },
+        _ => fail .Unsupported,
     }
+    if !out.gray {
+        match r.pick(name) {
+            1 => (),
+            2 => { for i in 0..6u64 { out.primaries[i] = read_millionths(mut r) } },
+            9 => { out.primaries = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046] },
+            11 => { out.primaries = P3_PRIMARIES },
+            _ => fail .Unsupported,
+        }
+    }
+    if r.read(1) == 1 {
+        let power = 10_000_000.0 / r.read(24).to_f64()
+        if !(power >= 1.0 && power < 8192.0) { fail .Malformed }
+        out.curve = .Power(power)
+    } else {
+        // The curves for more than usual brightness would need tables.
+        out.curve = match r.pick(name) {
+            1 => .Bt709,
+            8 => .Power(1.0),
+            13 => .Srgb,
+            17 => .Power(2.6),
+            _ => fail .Unsupported,
+        }
+    }
+    let _ = r.pick(name) // rendering intent
+    out
 }
 
-/// Primaries as XYZ with a D50 white, in fixed point with 16 bits after the point.
-priv const P3_XYZ: [i32; 9] = [33759, 15807, -69, 19135, 45367, 2745, 10296, 4363, 51385]
-priv const ADOBE_XYZ: [i32; 9] = [39960, 20389, 1276, 13453, 41004, 3989, 9777, 4143, 48797]
+priv fn read_millionths(mut r: BitReader) -> f64 {
+    unpack_signed(r.pick([(19, 0), (19, 524_288), (20, 1_048_576), (21, 2_097_152)]).to_u32()).to_f64() / 1_000_000.0
+}
 
-/// The least a profile needs: a name, the white, the primaries, and one curve for all of them. That
-/// is sRGB's, or a power in 256ths.
-priv fn make_profile(primaries: [i32; 9], power: Option<u32>) -> Vec<u8> {
+/// The profile of a file's pixels, which are red, green and blue in the end, or nothing for sRGB. A
+/// stored one comes next in the file.
+priv fn profile_for(m: Meaning, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+    if m.stored {
+        let icc = read_profile(mut r)?
+        if !m.gray { return icc }
+        // Equal amounts of any primaries make the same gray.
+        let curve = if is_profile_for(icc, b"GRAY") { tag(icc, b"kTRC").to_vec() } else { [] }
+        if curve.len() < 12 { fail .Unsupported }
+        return make_profile(D65, SRGB_PRIMARIES, curve) ?? fail .Unsupported
+    }
+    let usual = m.curve is .Srgb
+    for i in 0..2u64 { usual = usual && m.white[i] == D65[i] }
+    for i in 0..6u64 { usual = usual && m.primaries[i] == SRGB_PRIMARIES[i] }
+    if usual { return [] }
+    make_profile(m.white, m.primaries, curve_tag(m.curve)) ?? fail .Malformed
+}
+
+priv fn curve_tag(curve: Curve) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // A power, then scale and offset under it, and where the line from 0 ends, after how steep it is.
+    let numbers: Vec<f64> = match curve {
+        .Power(p) => [p],
+        .Srgb => [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045],
+        .Bt709 => [1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081],
+    }
+    out.append_copy(if numbers.len() == 1 { b"para\0\0\0\0\0\0\0\0" } else { b"para\0\0\0\0\0\x03\0\0" })
+    for n in numbers { push_fixed(n, mut out) }
+    out
+}
+
+/// Appends a number in the form that [[fixed]] reads.
+priv fn push_fixed(n: f64, mut out: Vec<u8>) { push_big_endian(std.f64.round(n * 65536.0).to_i32().to_u32(), 4, mut out) }
+
+/// Cone responses, as profiles use them to move colors to another white.
+priv const XYZ_TO_CONES: [f64; 9] = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+/// The white of all profiles.
+priv const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+
+priv fn xyz_of(x: f64, y: f64) -> [f64; 3] { [x / y, 1.0, (1.0 - x - y) / y] }
+
+priv fn times(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    let out = [0.0f64; 3]
+    for i in 0..9u64 { out[i / 3] += m[i] * v[i % 3] }
+    out
+}
+
+/// The primaries as XYZ with a D50 white, one after the other. `.None` if they don't span any colors.
+priv fn adapted(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 9]> {
+    let columns = [0.0f64; 9]
+    for c in 0..3u64 {
+        let xyz = xyz_of(primaries[c * 2], primaries[c * 2 + 1])
+        for i in 0..3u64 { columns[i * 3 + c] = xyz[i] }
+    }
+    let from = xyz_of(white[0], white[1])
+    let amounts = times(invert(columns)?, from)
+    let (seen, wanted) = (times(XYZ_TO_CONES, from), times(XYZ_TO_CONES, D50))
+    let back = invert(XYZ_TO_CONES)?
+    let out = [0.0f64; 9]
+    for c in 0..3u64 {
+        let cones = times(XYZ_TO_CONES, [columns[c] * amounts[c], columns[3 + c] * amounts[c], columns[6 + c] * amounts[c]])
+        for i in 0..3u64 { cones[i] *= wanted[i] / seen[i] }
+        let xyz = times(back, cones)
+        for i in 0..3u64 {
+            if !(xyz[i].abs() < 100.0) { return .None }
+            out[c * 3 + i] = xyz[i]
+        }
+    }
+    .Some(out)
+}
+
+/// The least a profile needs: a name, the white, the primaries, and one curve for all of them.
+priv fn make_profile(white: [f64; 2], primaries: [f64; 6], curve: Vec<u8>) -> Option<Vec<u8>> {
+    let xyz = adapted(white, primaries)?
     let names = b"desccprtwtptrXYZgXYZbXYZrTRCgTRCbTRC"
     let tags: Vec<u8> = []
     let table: Vec<u8> = []
     let start = 128 + 4 + 9 * 12
     push_big_endian(9, 4, mut table)
     let at: u64 = 0
+    let end: u64 = 0
     for i in 0..9u64 {
         // Tags with the same contents share them.
         if i != 1 && i < 7 {
+            while tags.len() % 4 != 0 { tags.push(0) }
             at = start + tags.len()
             if i == 0 {
                 tags.append_copy(b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS\0\0\0\x02\0\0\0\x1c\0-\0\0")
             } else if i < 6 {
                 tags.append_copy(b"XYZ \0\0\0\0")
-                let white: [i32; 3] = [63190, 65536, 54061]
-                for k in 0..3u64 { push_big_endian((if i == 2 { white[k] } else { primaries[(i - 3) * 3 + k] }).to_u32(), 4, mut tags) }
-            } else if power is .Some(p) {
-                tags.append_copy(b"curv\0\0\0\0\0\0\0\x01")
-                push_big_endian(p, 2, mut tags)
-                push_big_endian(0, 2, mut tags)
+                for k in 0..3u64 { push_fixed(if i == 2 { D50[k] } else { xyz[(i - 3) * 3 + k] }, mut tags) }
             } else {
-                tags.append_copy(b"para\0\0\0\0\0\x03\0\0")
-                for v in [157_286u32, 62_119, 3417, 5072, 2651] { push_big_endian(v, 4, mut tags) }
+                tags.append_copy(curve)
             }
+            end = start + tags.len()
         }
         for letter in names[i * 4..i * 4 + 4] { table.push(letter) }
         push_big_endian(at.to_u32(), 4, mut table)
-        push_big_endian((start + tags.len() - at).to_u32(), 4, mut table)
+        push_big_endian((end - at).to_u32(), 4, mut table)
     }
+    while tags.len() % 4 != 0 { tags.push(0) }
     let out: Vec<u8> = []
     push_big_endian((start + tags.len()).to_u32(), 4, mut out)
     out.append_copy(b"\0\0\0\0\x04\0\0\0mntrRGB XYZ ")
@@ -364,7 +477,7 @@ priv fn make_profile(primaries: [i32; 9], power: Option<u32>) -> Vec<u8> {
     for i in 24..128u64 { out[i] = usual[i] }
     out.append_copy(table)
     out.append_copy(tags)
-    out
+    .Some(out)
 }
 
 priv fn push_big_endian(n: u32, size: u32, mut out: Vec<u8>) {
@@ -374,10 +487,12 @@ priv fn push_big_endian(n: u32, size: u32, mut out: Vec<u8>) {
 /// Larger than any profile a JPEG file can hold.
 priv const MAX_PROFILE: u64 = 1 << 24
 
-/// Undoes [[write_profile]].
+/// Undoes [[write_profile]], and what other encoders do to make profiles smaller.
 priv fn read_profile(mut r: BitReader) -> Vec<u8> fails { DecodeError } {
     let n = r.read(2)
-    if n == 2 {
+    if n == 1 {
+        n = 1 + r.read(4)
+    } else if n == 2 {
         n = 17 + r.read(8)
     } else if n == 3 {
         n = r.read(12)
@@ -390,8 +505,8 @@ priv fn read_profile(mut r: BitReader) -> Vec<u8> fails { DecodeError } {
     }
     r.check()?
     if n > MAX_PROFILE { fail .Unsupported }
-    let book = read_codebook(41, mut r)?
-    let values = Values.start(0, mut r)
+    let book = read_codebook(41, true, mut r)?
+    let values = Values.start(book, 0, mut r)
     let bytes: Vec<u8> = []
     for i in 0..n {
         let context = if i <= 128 { 0 } else { 1 + byte_kind(bytes[i - 1]) + near_kind(bytes[i - 2]) * 8 }
@@ -401,26 +516,124 @@ priv fn read_profile(mut r: BitReader) -> Vec<u8> fails { DecodeError } {
     }
     values.finish()?
     r.check()?
+    unpack_profile(bytes)?
+}
 
-    // The size, then commands, which have to be those of the encoder.
+/// Follows the commands in packed bytes, which come after two sizes and before the data they use. After
+/// libjxl's icc_codec.cc.
+priv fn unpack_profile(bytes: [u8]) -> Vec<u8> fails { DecodeError } {
     let at: u64 = 0
     let size = read_varint(bytes, mut at)
-    if size < 128 || size > n { fail .Unsupported }
-    let commands: Vec<u8> = [0, 1]
-    push_varint(size - 128, mut commands)
-    let expected: Vec<u8> = []
-    push_varint(commands.len(), mut expected)
-    expected.append_copy(commands)
-    if !has(bytes, at, expected) || at + expected.len() + size != n { fail .Unsupported }
-    let icc = bytes[at + expected.len()..].to_vec()
+    let length = read_varint(bytes, mut at)
+    if size < 128 || size > MAX_PROFILE || length > bytes.len() - at || bytes.len() - at - length < 128 { fail .Malformed }
+    let tag_names = b"cprtwtptbkptrXYZgXYZbXYZkXYZrTRCgTRCbTRCkTRCchaddescchrmdmnddmddlumi"
+    let type_names = b"XYZ desctextmlucparacurvsf32gbd "
+    let commands = bytes[at..at + length]
+    let data = bytes[at + length..]
+    at = 0
+    let used: u64 = 128
+    let out = data[..128].to_vec()
     // What is usual for a byte of the header can depend on bytes before it.
     let first: Vec<u8> = []
     push_big_endian(size.to_u32(), 4, mut first)
     for i in 0..128u64 {
-        let usual = if i < 4 { first[i] } else { usual_header(icc)[i] }
-        icc[i] = icc[i].wrapping_add(usual)
+        let usual = if i < 4 { first[i] } else { usual_header(out)[i] }
+        out[i] = out[i].wrapping_add(usual)
     }
-    icc
+
+    // The list of tags. Without a size, a tag is as long as the last one, and starts where it ends.
+    let tags = if at < length { read_varint(commands, mut at) } else { 0 }
+    if tags > 0 {
+        tags -= 1
+        if tags > size { fail .Malformed }
+        push_big_endian(tags.to_u32(), 4, mut out)
+        let start = 128 + tags * 12
+        let extent: u64 = 0
+        while at < length {
+            let command = commands[at].to_u64()
+            at += 1
+            let kind = command & 63
+            if kind == 0 { break }
+            let name: Vec<u8> = []
+            if kind == 1 {
+                if used + 4 > data.len() { fail .Malformed }
+                name = data[used..used + 4].to_vec()
+                used += 4
+            } else {
+                let place = if kind == 2 { 7 } else if kind == 3 { 3 } else { kind - 4 }
+                if place > 16 { fail .Malformed }
+                name = tag_names[place * 4..place * 4 + 4].to_vec()
+            }
+            start += extent
+            for i in 0..17u64 {
+                // Colors and brightness take the same room in all profiles.
+                if (i >= 1 && i <= 6 || i == 16) && has(name, 0, tag_names[i * 4..i * 4 + 4]) { extent = 20 }
+            }
+            if command & 64 != 0 { start = read_varint(commands, mut at) }
+            if command & 128 != 0 { extent = read_varint(commands, mut at) }
+            if start + 2 * extent >= 1 << 32 { fail .Malformed }
+            // The three curves are usually one, and the three primaries follow each other.
+            for i in 0..(if kind == 2 || kind == 3 { 3u64 } else { 1 }) {
+                if i > 0 { name[0] = if i == 1 { 'g' } else { 'b' } }
+                out.append_copy(name)
+                push_big_endian((if kind == 3 { start + i * extent } else { start }).to_u32(), 4, mut out)
+                push_big_endian(extent.to_u32(), 4, mut out)
+            }
+            if out.len() > size { fail .Malformed }
+        }
+    }
+
+    while at < length {
+        let command = commands[at].to_u64()
+        at += 1
+        if command >= 16 && command < 24 {
+            let place = (command - 16) * 4
+            out.append_copy(type_names[place..place + 4].to_vec())
+            push_big_endian(0, 4, mut out)
+            continue
+        }
+        // How numbers of `width` bytes, `stride` apart, are predicted: from as many of the last ones as
+        // `order` says, and one more.
+        let width: u64 = if command == 2 { 2 } else if command == 3 { 4 } else { 1 }
+        let (order, stride) = (0u64, 0u64)
+        if command == 4 {
+            if at >= length { fail .Malformed }
+            let flags = commands[at].to_u64()
+            at += 1
+            width = (flags & 3) + 1
+            order = flags >> 2 & 3
+            stride = if flags & 16 != 0 { read_varint(commands, mut at) } else { width }
+            if width == 3 || order == 3 || stride < width || stride >= size || stride * 4 >= out.len() { fail .Malformed }
+        } else if command == 10 {
+            out.append_copy(b"XYZ \0\0\0\0")
+        } else if command == 0 || command > 4 { fail .Malformed }
+        let count = if command == 10 { 12 } else { read_varint(commands, mut at) }
+        if count > data.len() - used || out.len() + count > size { fail .Malformed }
+        let begin = out.len()
+        // The highest bytes of all numbers come first, then the next ones.
+        let rows = (count + width - 1) / width
+        let (from, row) = (0u64, 0u64)
+        for i in 0..count {
+            let v = data[used + from]
+            from += rows
+            if from >= count {
+                row += 1
+                from = row
+            }
+            if stride > 0 {
+                let p = begin + i - i % width
+                let a = big_endian(out, p - stride, width)
+                let b = big_endian(out, p - 2 * stride, width)
+                let c = big_endian(out, p - 3 * stride, width)
+                let guess = if order == 0 { a } else if order == 1 { a.wrapping_mul(2).wrapping_sub(b) } else { a.wrapping_sub(b).wrapping_mul(3).wrapping_add(c) }
+                v = v.wrapping_add((guess >> (8 * (width - 1 - i % width)).to_u32() & 255).to_u8())
+            }
+            out.push(v)
+        }
+        used += count
+    }
+    if used != data.len() || out.len() != size { fail .Malformed }
+    out
 }
 
 /// Undoes [[push_varint]], and moves `at` past it.
@@ -450,17 +663,9 @@ pub struct Unspace {
 priv fn undo_space(s: Space) -> Option<Unspace> {
     let m = [0.0f64; 9]
     for i in 0..9u64 { m[i] = s.mix[i].to_f64() }
-    let inverse = [0.0f64; 9]
-    for i in 0..9u64 {
-        // The cofactor of the entry across the diagonal.
-        let (a, b) = ((i % 3 + 1) % 3, (i % 3 + 2) % 3)
-        let (c, d) = ((i / 3 + 1) % 3, (i / 3 + 2) % 3)
-        inverse[i] = m[a * 3 + c] * m[b * 3 + d] - m[a * 3 + d] * m[b * 3 + c]
-    }
-    let size = m[0] * inverse[0] + m[1] * inverse[3] + m[2] * inverse[6]
-    if !(size.abs() > 0.000001) { return .None }
+    let inverse = invert(m)?
     let out = Unspace { mix: [0.0f32; 9], halfway: [0.0f32; 768], near: Vec.filled<u8>(3 * 4096, 0) }
-    for i in 0..9u64 { out.mix[i] = (inverse[i] / size).to_f32() }
+    for i in 0..9u64 { out.mix[i] = inverse[i].to_f32() }
     for c in 0..3u64 {
         for i in 0..255u64 {
             let (low, high) = (s.linear[c * 256 + i], s.linear[c * 256 + i + 1])
@@ -473,6 +678,20 @@ priv fn undo_space(s: Space) -> Option<Unspace> {
             out.near[c * 4096 + i] = byte.to_u8()
         }
     }
+    .Some(out)
+}
+
+priv fn invert(m: [f64; 9]) -> Option<[f64; 9]> {
+    let out = [0.0f64; 9]
+    for i in 0..9u64 {
+        // The cofactor of the entry across the diagonal.
+        let (a, b) = ((i % 3 + 1) % 3, (i % 3 + 2) % 3)
+        let (c, d) = ((i / 3 + 1) % 3, (i / 3 + 2) % 3)
+        out[i] = m[a * 3 + c] * m[b * 3 + d] - m[a * 3 + d] * m[b * 3 + c]
+    }
+    let size = m[0] * out[0] + m[1] * out[3] + m[2] * out[6]
+    if !(size.abs() > 0.000001) { return .None }
+    for v in mut out { v /= size }
     .Some(out)
 }
 

@@ -10,7 +10,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let max_side = if a.len() > 3 { std.num.parse_u64(a[3])? } else { 0 }
         if !(quality >= 0.0 && quality <= 100.0) || max_side > 65_535 { return complain(USAGE, 2) }
         let file = std.sys.Fs.read(a[0])?
-        if file.len() > 1 && file[0] == 0xff && file[1] == 0x0a {
+        if is_jxl(file) {
             if a.len() > 2 { return complain(USAGE, 2) }
             std.sys.Fs.write(a[1], jxl.convert.to_png(file)?)?
             return 0
@@ -22,13 +22,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.IoError { path, .. } => complain("bjxl: can't read or write $path", 1),
         std.Malformed { .. } => complain(USAGE, 2),
         std.Overflow { .. } => complain(USAGE, 2),
-        jxl.DecodeError.Unsupported => complain("bjxl: only reads JPEG XL files that bjxl made, since version 0.2.0", 1),
+        jxl.DecodeError.Unsupported => complain("bjxl: this kind of JPEG XL file isn't supported, only lossless ones and those bjxl made", 1),
         jxl.Error.BadSize => complain("bjxl: the image is larger than 65,535 pixels on a side", 1),
         jxl.Error.BadDistance => complain(USAGE, 2),
         jxl.DecodeError.Malformed | jxl.DecodeError.TooLarge => complain("bjxl: can't decode ${a[0]}", 1),
         image.Error.Malformed | image.Error.Unsupported => complain("bjxl: can't decode ${a[0]}", 1),
         image.Error.PixelLimit { .. } => complain("bjxl: can't decode ${a[0]}", 1),
     }
+}
+
+/// Whether this starts like a JPEG XL file, bare or in a container.
+priv fn is_jxl(file: [u8]) -> bool {
+    file.len() > 1 && file[0] == 0xff && file[1] == 0x0a || file.len() > 7 && file[..8] == b"\x00\x00\x00\x0cJXL "
 }
 
 priv fn complain(message: str, status: u8) -> u8 needs { std.sys.Stdio } {

@@ -33,7 +33,11 @@ priv fn read_lossy_header(alpha: bool, mut r: BitReader) -> Settings fails { Dec
         r.expect(2, 0)? // neither marked as enough for a smaller picture
         late_bits = r.read(2)
     }
-    let epf_iters = read_frame_end(alpha, mut r)?
+    r.expect(1, 0)? // covers the whole image
+    r.expect(2, 0)? // replaces what is below
+    if alpha { r.expect(2, 0)? }
+    r.expect(1, 1)? // last frame
+    let epf_iters = read_filters(mut r)?
     Settings { x_scale, b_scale, passes, late_bits, epf_iters, scale: 0.0, scale_dc: 0.0 }
 }
 
@@ -56,7 +60,7 @@ priv fn read_dc_group(shared: Option<Tree>, index: u64, groups: u64, bx: u64, by
     let w = std.num.min(DC_SIDE, plan.bw - bx)
     let h = std.num.min(DC_SIDE, plan.bh - by)
     r.expect(2, 0)? // no extra DC precision
-    let means = read_planes([(w, h), (w, h), (w, h)], 1 + index, shared, mut r)?
+    let means = read_planes([(w, h), (w, h), (w, h)], 8, 1 + index, shared, mut r)?
     let blocks = plan.bw * plan.bh
     let order: [u64; 3] = [1, 0, 2]
     for n in 0..3u64 {
@@ -67,7 +71,7 @@ priv fn read_dc_group(shared: Option<Tree>, index: u64, groups: u64, bx: u64, by
     if count > w * h { fail .Malformed }
     let tw = count_for(w, TILE)
     let th = count_for(h, TILE)
-    let fields = read_planes([(tw, th), (tw, th), (count, 2), (w, h)], 1 + 2 * groups + index, shared, mut r)?
+    let fields = read_planes([(tw, th), (tw, th), (count, 2), (w, h)], 8, 1 + 2 * groups + index, shared, mut r)?
     for n in 0..2u64 {
         for i in 0..tw * th {
             let tile = (by / TILE + i / tw) * plan.tw + bx / TILE + i % tw
@@ -114,7 +118,7 @@ priv fn read_ac_global(groups: u64, passes: u64, mut r: BitReader) -> Vec<Codebo
     for _ in 0..passes {
         r.expect(2, 3)? // coefficient orders follow
         r.expect(13, 0)? // none of them custom
-        books.push(read_codebook(AC_CONTEXT_MAP.len(), mut r)?)
+        books.push(read_codebook(AC_CONTEXT_MAP.len(), true, mut r)?)
     }
     books
 }
@@ -145,7 +149,7 @@ priv fn read_block(shape: Shape, c: u64, guess: u32, unit: f32, book: Codebook, 
 priv fn read_group(plan: Plan, s: Settings, weights: Weights, books: Vec<Codebook>, bx: u64, by: u64, mut readers: Vec<BitReader>, mut px: Vec<f32>) fails { DecodeError } {
     let nonzeros = [[0u32; 3072]; 2]
     let values: Vec<Values> = []
-    for r in mut readers { values.push(Values.start(0, mut r)) }
+    for n in 0..books.len() { values.push(Values.start(books[n], 0, mut readers[n])) }
     let blocks = plan.bw * plan.bh
     let stride = plan.bw * 8
     let boosts = [std.f32.pow(1.25, s.x_scale.to_f32() - 2.0), 1.0, std.f32.pow(1.25, s.b_scale.to_f32() - 2.0)]

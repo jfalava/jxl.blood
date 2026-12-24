@@ -27,28 +27,8 @@ priv fn tiff_orientation(exif: [u8]) -> u32 {
     1
 }
 
-/// Turns and mirrors stored pixels the way `orientation` says to show them.
+/// The picture as `orientation` says to show it.
 priv fn upright(move src: image.Image, orientation: u32) -> image.Image {
-    if orientation == 1 { return src }
-    let sideways = orientation >= 5
-    let w = src.w.to_u64()
-    let h = src.h.to_u64()
-    // Which source edge the output's first pixel comes from, on each source axis.
-    let from_right = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8
-    let from_bottom = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7
-    let out_w = if sideways { h } else { w }
-    let out_h = if sideways { w } else { h }
-    let pixels = Vec.filled<u8>(src.pixels.len(), 0)
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let along = if sideways { y } else { x }
-            let down = if sideways { x } else { y }
-            let sx = if from_right { w - 1 - along } else { along }
-            let sy = if from_bottom { h - 1 - down } else { down }
-            let from = (sy * w + sx) * 4
-            let to = (y * out_w + x) * 4
-            for c in 0..4 { pixels[to + c] = src.pixels[from + c] }
-        }
-    }
-    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: move pixels }
+    let (w, h) = if orientation >= 5 { (src.h, src.w) } else { (src.w, src.h) }
+    image.Image { w, h, pixels: jxl.turn(std.mem.replace<Vec<u8>>(mut src.pixels, []), src.w, src.h, orientation) }
 }

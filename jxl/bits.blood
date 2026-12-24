@@ -120,16 +120,6 @@ pub fn BitReader.align(mut r: BitReader) fails { DecodeError } {
     if r.read(r.held % 8) != 0 { fail .Malformed }
 }
 
-/// Moves past exactly what `w` wrote, if that comes next.
-pub fn BitReader.matches(mut r: BitReader, w: BitWriter) -> bool {
-    let start = r.position()
-    let same = true
-    for byte in w.bytes { same = same && r.read(8) == byte.to_u64() }
-    same = same && r.read(w.used) == w.pending
-    if !same { r.seek(start) }
-    same
-}
-
 /// Moves to a position in bits.
 pub fn BitReader.seek(mut r: BitReader, to: u64) {
     r.at = to / 8

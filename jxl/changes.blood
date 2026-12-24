@@ -1,0 +1,330 @@
+/// What an encoder can do to channels before it codes them, and how to undo it. After libjxl's
+/// modular/transform.
+namespace jxl
+
+priv enum Change {
+    /// Three channels were mixed and put in another order, in one of 42 ways.
+    Mix { from: u64, kind: u64 }
+    /// `count` channels became one of indices into a palette, which is the first channel from then on.
+    /// Its first `deltas` colors are added to what `predictor` says.
+    Palette { from: u64, count: u64, colors: u64, deltas: u64, predictor: u32 }
+    /// Channels were halved over and over.
+    Halve(Vec<Halving>)
+}
+
+/// Halves the width or the height of channels. What that loses goes into new ones, right after them or
+/// at the end.
+@derive(Copy)
+priv struct Halving { priv width: bool, priv beside: bool, priv from: u64, priv count: u64 }
+
+priv fn read_tuning(mut r: BitReader) -> Tuning {
+    let out = USUAL_TUNING
+    if r.read(1) == 1 { return out }
+    for i in 0..7u64 { out.corrections[i] = r.read(5).to_i32() }
+    for i in 0..4u64 { out.limits[i] = r.read(4).to_u32() }
+    out
+}
+
+/// Reads what was done to `set` next.
+priv fn read_change(set: Set, mut r: BitReader) -> Change fails { DecodeError } {
+    let first: [(u64, u64); 4] = [(3, 0), (6, 8), (10, 72), (13, 1096)]
+    match r.read(2) {
+        0 => {
+            let from = r.pick(first)
+            let kind = r.pick([(0, 6), (2, 0), (4, 2), (6, 10)])
+            if kind > 41 { fail .Malformed }
+            .Mix { from, kind }
+        },
+        1 => {
+            let from = r.pick(first)
+            let count = r.pick([(0, 1), (0, 3), (0, 4), (13, 1)])
+            let colors = r.pick([(8, 0), (10, 256), (12, 1280), (16, 5376)])
+            let deltas = r.pick([(0, 0), (8, 1), (10, 257), (16, 1281)])
+            let predictor = r.read(4).to_u32()
+            if predictor > 13 { fail .Malformed }
+            .Palette { from, count, colors, deltas, predictor }
+        },
+        2 => {
+            let steps: Vec<Halving> = []
+            for _ in 0..r.pick([(0, 0), (4, 1), (6, 9), (8, 41)]) {
+                let width = r.read(1) == 1
+                let beside = r.read(1) == 1
+                let from = r.pick(first)
+                steps.push(Halving { width, beside, from, count: r.pick([(0, 1), (0, 2), (0, 3), (4, 4)]) })
+            }
+            .Halve(if steps.len() > 0 { move steps } else { usual_halvings(set)? })
+        },
+        _ => fail .Malformed,
+    }
+}
+
+/// Second and third channel first, as they usually hold color, then all until they fit 8x8.
+priv fn usual_halvings(set: Set) -> Vec<Halving> fails { DecodeError } {
+    let from = set.palettes
+    if from >= set.channels.len() { fail .Malformed }
+    let count = set.channels.len() - from
+    let (w, h) = (set.channels[from].w, set.channels[from].h)
+    let out: Vec<Halving> = []
+    if count > 2 && set.channels[from + 1].w == w && set.channels[from + 1].h == h {
+        for width in [true, false] { out.push(Halving { width, beside: false, from: from + 1, count: 2 }) }
+    }
+    let width = w > h
+    while w > 8 || h > 8 {
+        if (if width { w } else { h }) > 8 {
+            out.push(Halving { width, beside: true, from, count })
+            if width { w = (w + 1) / 2 } else { h = (h + 1) / 2 }
+        }
+        width = !width
+    }
+    out
+}
+
+/// Fails unless there are `count` channels from `from` on, and all or none are palettes.
+priv fn check_range(set: Set, from: u64, count: u64) fails { DecodeError } {
+    if from + count > set.channels.len() || from < set.palettes && from + count > set.palettes { fail .Malformed }
+}
+
+/// Gives the channels the shapes they have after a change.
+priv fn reshape(change: Change, mut set: Set) fails { DecodeError } {
+    match change {
+        .Mix { from, .. } => check_alike(set, from, 3)?,
+        .Palette { from, count, colors, deltas, .. } => {
+            check_alike(set, from, count)?
+            if colors + deltas == 0 && count == 1 { fail .Malformed }
+            set.palettes = if from >= set.palettes { set.palettes + 1 } else { set.palettes + 2 - count }
+            for _ in 1..count { let _ = take_channel(mut set, from + 1)? }
+            put_channel(Channel { w: colors + deltas, h: count, across: -1, down: -1, px: [] }, 0, mut set)?
+        },
+        .Halve(steps) => {
+            for s in steps {
+                check_range(set, s.from, s.count)?
+                if s.from < set.palettes {
+                    if !s.beside { fail .Malformed }
+                    set.palettes += s.count
+                }
+                let lost = if s.beside { s.from + s.count } else { set.channels.len() }
+                for i in 0..s.count {
+                    let (w, h) = (set.channels[s.from + i].w, set.channels[s.from + i].h)
+                    let (across, down) = (set.channels[s.from + i].across, set.channels[s.from + i].down)
+                    if w == 0 || h == 0 || across > 30 || down > 30 { fail .Malformed }
+                    if s.width && across >= 0 { across += 1 }
+                    if !s.width && down >= 0 { down += 1 }
+                    let (half_w, half_h) = if s.width { ((w + 1) / 2, h) } else { (w, (h + 1) / 2) }
+                    set.channels[s.from + i] = Channel { w: half_w, h: half_h, across, down, px: [] }
+                    let rest = if s.width { Channel { w: w / 2, h, across, down, px: [] } } else { Channel { w, h: h / 2, across, down, px: [] } }
+                    put_channel(move rest, lost + i, mut set)?
+                }
+            }
+        },
+    }
+}
+
+priv fn check_alike(set: Set, from: u64, count: u64) fails { DecodeError } {
+    check_range(set, from, count)?
+    for i in 1..count {
+        if !alike_in_shape(set.channels[from], set.channels[from + i]) { fail .Malformed }
+    }
+}
+
+priv fn take_channel(mut set: Set, at: u64) -> Channel fails { DecodeError } {
+    try { set.channels.remove(at)? } catch { std.NotFound { .. } => fail .Malformed }
+}
+
+priv fn put_channel(move c: Channel, at: u64, mut set: Set) fails { DecodeError } {
+    try { set.channels.insert(at, move c)? } catch { std.NotFound { .. } => fail .Malformed }
+}
+
+/// The channels as they were before all changes.
+priv fn undo_changes(move set: Set) -> Vec<Channel> fails { DecodeError } {
+    let changes = std.mem.replace<Vec<Change>>(mut set.changes, [])
+    for i in 0..changes.len() {
+        match changes[changes.len() - 1 - i] {
+            .Mix { from, kind } => {
+                let a = take_channel(mut set, from)?
+                let b = take_channel(mut set, from)?
+                let c = take_channel(mut set, from)?
+                unmix(kind % 7, mut a.px, mut b.px, mut c.px)
+                // In which of the three places each of them goes.
+                let order = kind / 7
+                let second = (order + 1 + order / 3) % 3
+                let out: Vec<Channel> = [move a, move b, move c]
+                for place in 0..3u64 {
+                    let n: u64 = if place == order % 3 { 0 } else if place == second { 1 } else { 2 }
+                    let blank = Channel { w: 0, h: 0, across: 0, down: 0, px: [] }
+                    put_channel(std.mem.replace<Channel>(mut out[n], move blank), from + place, mut set)?
+                }
+            },
+            .Palette { from, count, deltas, predictor, .. } => {
+                let palette = take_channel(mut set, 0)?
+                let index = take_channel(mut set, from)?
+                set.palettes = if from + 1 >= set.palettes { set.palettes - 1 } else { set.palettes + count - 2 }
+                for c in 0..count {
+                    let px = look_up(palette, index, c, deltas, predictor, set.bits, set.tuning)?
+                    put_channel(Channel { w: index.w, h: index.h, across: index.across, down: index.down, px: move px }, from + c, mut set)?
+                }
+            },
+            .Halve(steps) => {
+                for k in 0..steps.len() {
+                    let s = steps[steps.len() - 1 - k]
+                    let lost = if s.beside { s.from + s.count } else { set.channels.len() - s.count }
+                    if s.from < set.palettes { set.palettes -= s.count }
+                    for i in 0..s.count {
+                        let rest = take_channel(mut set, lost)?
+                        let half = std.mem.replace<Vec<i32>>(mut set.channels[s.from + i].px, [])
+                        let (w, h) = (set.channels[s.from + i].w, set.channels[s.from + i].h)
+                        let whole_w = if s.width { w + rest.w } else { w }
+                        let whole_h = if s.width { h } else { h + rest.h }
+                        set.channels[s.from + i].px = if s.width { widen(half, rest.px, w, rest.w, h) } else { heighten(half, rest.px, w, h, rest.h) }
+                        set.channels[s.from + i].w = whole_w
+                        set.channels[s.from + i].h = whole_h
+                    }
+                }
+            },
+        }
+    }
+    std.mem.replace<Vec<Channel>>(mut set.channels, [])
+}
+
+/// Undoes [[split_color]], which is kind 6, and simpler differences to the first channel.
+@overflow(wrap)
+priv fn unmix(kind: u64, mut a: [i32], mut b: [i32], mut c: [i32]) {
+    if kind == 0 { return }
+    for i in 0..a.len() {
+        if kind == 6 {
+            let co = b[i]
+            let cg = c[i]
+            let base = a[i] - (cg >> 1)
+            let blue = base - (co >> 1)
+            a[i] = blue + co
+            b[i] = cg + base
+            c[i] = blue
+            continue
+        }
+        if kind % 2 == 1 { c[i] += a[i] }
+        if kind / 2 == 1 { b[i] += a[i] }
+        if kind / 2 == 2 { b[i] += (a[i] + c[i]) >> 1 }
+    }
+}
+
+/// Channel `c` of the colors that `index` refers to.
+priv fn look_up(palette: Channel, index: Channel, c: u64, deltas: u64, predictor: u32, bits: u32, tuning: Tuning) -> Vec<i32> fails { DecodeError } {
+    let (w, h) = (index.w, index.h)
+    let px = Vec.with_capacity<i32>(w * h)
+    let plain = deltas == 0 && predictor == ZERO
+    let weighted = predictor == WEIGHTED
+    let state = Weighted.new(if weighted { w } else { 0 }, tuning)
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * w + x
+            let i = index.px[at]
+            // A single channel has no colors outside its palette.
+            if plain && palette.h == 1 { i = std.num.clamp(i, 0, palette.w.to_i32() - 1) }
+            let v = if i >= 0 && i.to_u64() < palette.w { palette.px[c * palette.w + i.to_u64()] } else { built_in_color(i, palette.w.to_i32(), c, bits) }
+            if !plain {
+                let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
+                let top = if y > 0 { px[at - w] } else { left }
+                let corner = if x > 0 && y > 0 { px[at - w - 1] } else { left }
+                if weighted {
+                    let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
+                    let _ = state.predict(x, y, left, top, right, corner, if y > 1 { px[at - 2 * w] } else { top })
+                }
+                if i.to_i64() < deltas.to_i64() { v = v.wrapping_add(if weighted { (state.guess + 3) >> 3 } else { predict(predictor, px, w, x, y, left, top, corner) }) }
+            }
+            if v > MAX_VALUE || v < -MAX_VALUE { fail .Malformed }
+            px.push(v)
+            if weighted { state.learn(x, y, v) }
+        }
+    }
+    px
+}
+
+/// Differences that indices below 0 stand for, as red, green and blue. Every one but the first is there
+/// twice, the first time negated.
+priv const BUILT_IN_DELTAS: [i16; 216] = [
+    0, 0, 0, 4, 4, 4, 11, 0, 0, 0, 0, -13, 0, -12, 0, -10, -10, -10, -18, -18, -18, -27, -27, -27,
+    -18, -18, 0, 0, 0, -32, -32, 0, 0, -37, -37, -37, 0, -32, -32, 24, 24, 45, 50, 50, 50, -45, -24, -24,
+    -24, -45, -45, 0, -24, -24, -34, -34, 0, -24, 0, -24, -45, -45, -24, 64, 64, 64, -32, 0, -32, 0, -32, 0,
+    -32, 0, 32, -24, -45, -24, 45, 24, 45, 24, -24, -45, -45, -24, 24, 80, 80, 80, 64, 0, 0, 0, 0, -64,
+    0, -64, -64, -24, -24, 45, 96, 96, 96, 64, 64, 0, 45, -24, -24, 34, -34, 0, 112, 112, 112, 24, -45, -45,
+    45, 45, -24, 0, -32, 32, 24, -24, 45, 0, 96, 96, 45, -24, 24, 24, -45, -24, -24, -45, 24, 0, -64, 0,
+    96, 0, 0, 128, 128, 128, 64, 0, 64, 144, 144, 144, 96, 96, 0, -36, -36, 36, 45, -24, -45, 45, -45, -24,
+    0, 0, -96, 0, 128, 128, 0, 96, 0, 45, 24, -45, -128, 0, 0, 24, -45, 24, -45, 24, -45, 64, 0, -64,
+    64, -64, -64, 96, 0, 96, 45, -45, 24, 24, 45, -45, 64, 64, -64, 128, 128, 0, 0, 0, -128, -24, 45, -45,
+]
+
+/// Channel `c` of a color outside the palette, which has `size` colors. Those above are two grids over
+/// all colors, of 4 and of 5 steps per channel.
+priv fn built_in_color(i: i32, size: i32, c: u64, bits: u32) -> i32 {
+    if c > 2 { return 0 }
+    if i < 0 {
+        let n = (-(i + 1)).to_u64() % 143
+        let v = BUILT_IN_DELTAS[(n + 1) / 2 * 3 + c].to_i32()
+        return (if n % 2 == 0 { -v } else { v }) * (1i32 << (std.num.max(bits, 8) - 8).to_i32())
+    }
+    let white = (1i32 << bits.to_i32()) - 1
+    let n = i - size
+    if n < 64 { return (n >> (2 * c.to_i32())) % 4 * white / 4 + (1i32 << (std.num.max(bits, 3) - 3).to_i32()) }
+    let step: [i32; 3] = [1, 5, 25]
+    (n - 64) / step[c] % 5 * white / 4
+}
+
+/// What the difference between two values likely is, from the value before them, their mean, and the
+/// mean after them. It is 0 unless those rise or fall steadily.
+@inline
+@overflow(wrap)
+priv fn likely_difference(before: i32, mean: i32, after: i32) -> i32 {
+    if before >= mean && mean >= after {
+        let d = (4 * before - 3 * after - mean + 6) / 12
+        if d - (d & 1) > 2 * (before - mean) { d = 2 * (before - mean) + 1 }
+        if d + (d & 1) > 2 * (mean - after) { d = 2 * (mean - after) }
+        return d
+    }
+    if before <= mean && mean <= after {
+        let d = (4 * before - 3 * after - mean - 6) / 12
+        if d + (d & 1) < 2 * (before - mean) { d = 2 * (before - mean) - 1 }
+        if d - (d & 1) < 2 * (mean - after) { d = 2 * (mean - after) }
+        return d
+    }
+    0
+}
+
+/// Rows of `w` means and `rest_w` differences back to rows of `w + rest_w` values.
+@overflow(wrap)
+priv fn widen(half: [i32], rest: [i32], w: u64, rest_w: u64, h: u64) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>((w + rest_w) * h)
+    for y in 0..h {
+        let before = half[y * w]
+        for x in 0..rest_w {
+            let mean = half[y * w + x]
+            let after = if x + 1 < w { half[y * w + x + 1] } else { mean }
+            let d = rest[y * rest_w + x] + likely_difference(before, mean, after)
+            let first = mean + d / 2
+            before = first - d
+            out.push(first)
+            out.push(before)
+        }
+        if w > rest_w { out.push(half[y * w + rest_w]) }
+    }
+    out
+}
+
+/// The same for columns, of `h` means and `rest_h` differences.
+@overflow(wrap)
+priv fn heighten(half: [i32], rest: [i32], w: u64, h: u64, rest_h: u64) -> Vec<i32> {
+    let out = Vec.filled<i32>(w * (h + rest_h), 0)
+    for y in 0..rest_h {
+        for x in 0..w {
+            let mean = half[y * w + x]
+            let before = if y > 0 { out[(2 * y - 1) * w + x] } else { mean }
+            let after = if y + 1 < h { half[(y + 1) * w + x] } else { mean }
+            let d = rest[y * w + x] + likely_difference(before, mean, after)
+            let first = mean + d / 2
+            out[2 * y * w + x] = first
+            out[(2 * y + 1) * w + x] = first - d
+        }
+    }
+    if h > rest_h {
+        for x in 0..w { out[2 * rest_h * w + x] = half[rest_h * w + x] }
+    }
+    out
+}

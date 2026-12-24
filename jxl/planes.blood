@@ -1,128 +1,154 @@
-/// Reads losslessly coded whole numbers: the other side of modular.blood and palette.blood. After
-/// libjxl's modular/encoding/encoding.cc.
+/// Reads losslessly coded whole numbers: the other side of modular.blood and palette.blood, and what
+/// else the format has. After libjxl's modular/encoding.
 namespace jxl
 
-/// Properties and a predictor that only the fixed tree of lossy files uses.
+/// Properties that only a decoder needs to know. From `OTHERS` on, there are four for each earlier
+/// channel of the same shape, starting with the last.
 priv const STREAM: u32 = 1
-priv const ROW: u32 = 2
-priv const SLOPE: u32 = 9
-priv const PREVIOUS: u32 = 1
+priv const OTHERS: u32 = 16
 /// Marks a leaf in place of a property.
-priv const LEAF: u32 = 255
-/// More nodes than any tree of the encoder has.
-priv const MAX_NODES: u64 = 512
-/// Values stay within this. Pictures need a thousandth of it.
-priv const MAX_VALUE: i32 = 1 << 20
+priv const LEAF: u32 = 65_535
+/// The most nodes a tree can have.
+priv const MAX_NODES: u64 = 1 << 20
+/// Values stay within this. It leaves room for 16-bit pictures, and sums of them fit.
+priv const MAX_VALUE: i32 = 1 << 18
+
+/// A rectangle of one channel, row by row. It is `1 << across` times smaller than the picture, and
+/// `1 << down`, or has nothing to do with its size if those are -1.
+priv struct Channel { priv w: u64, priv h: u64, priv across: i32, priv down: i32, priv px: Vec<i32> }
+
+/// Channels that are coded together.
+priv struct Set {
+    priv channels: Vec<Channel>,
+    /// How many of them, at the start, are palettes.
+    priv palettes: u64,
+    /// Bits per value of the picture.
+    priv bits: u32,
+    /// What was done to them, in order.
+    priv changes: Vec<Change>,
+    priv tuning: Tuning,
+}
 
 /// A node of a context tree. Values above `split` go to the node `next`, others to the one after.
-/// For a leaf, `next` is the context, and `split` is added to what `predictor` says.
+/// For a leaf, `next` is the context, and values are multiplied by `step`, then added to `split` and
+/// what `predictor` says.
 @derive(Copy)
-priv struct Node { priv property: u32, priv split: i32, priv next: u64, priv predictor: u32 }
+priv struct Node { priv property: u32, priv split: i32, priv next: u64, priv predictor: u32, priv step: i32 }
 
 /// A context tree, and the codes of its contexts.
 priv struct Tree { priv nodes: Vec<Node>, priv book: Codebook }
 
-priv fn read_tree(mut r: BitReader) -> Tree fails { DecodeError } {
-    let book = read_codebook(6, mut r)?
-    let values = Values.start(0, mut r)
+/// Reads a tree for up to `size` values.
+priv fn read_tree(size: u64, mut r: BitReader) -> Tree fails { DecodeError } {
+    let book = read_codebook(6, true, mut r)?
+    let values = Values.start(book, 0, mut r)
+    let most = std.num.min(1024 + size, MAX_NODES)
     let nodes: Vec<Node> = []
     let leaves: u64 = 0
     // Nodes come breadth first. This many are known to follow.
     let open: u64 = 1
     while open > 0 {
-        if nodes.len() + open > MAX_NODES { fail .Unsupported }
+        if nodes.len() + open > most { fail .Malformed }
         open -= 1
         let property = values.next(book, 1, mut r)?
         if property == 0 {
             let predictor = values.next(book, 2, mut r)?
             let offset = unpack_signed(values.next(book, 3, mut r)?)
-            let step = values.next(book, 4, mut r)? | values.next(book, 5, mut r)?
+            let doublings = values.next(book, 4, mut r)?
+            let factor = values.next(book, 5, mut r)?
             r.check()?
-            if step != 0 || !(predictor == ZERO || predictor == PREVIOUS || predictor == GRADIENT || predictor == WEIGHTED) { fail .Unsupported }
-            if offset > MAX_VALUE || offset < -MAX_VALUE { fail .Malformed }
-            nodes.push(Node { property: LEAF, split: offset, next: leaves, predictor })
+            if predictor > 13 || offset > MAX_VALUE || offset < -MAX_VALUE { fail .Malformed }
+            if doublings > 18 || factor.to_u64() + 1 > MAX_VALUE.to_u64() >> doublings.to_u64() { fail .Malformed }
+            nodes.push(Node { property: LEAF, split: offset, next: leaves, predictor, step: ((factor + 1) << doublings).to_i32() })
             leaves += 1
         } else {
             let split = unpack_signed(values.next(book, 0, mut r)?)
             r.check()?
-            let known = [CHANNEL, STREAM, ROW, TOP, LEFT, SLOPE, ERROR]
-            if !(for k in known { if property == k + 1 { break true } } else { false }) { fail .Unsupported }
-            nodes.push(Node { property: property - 1, split, next: nodes.len() + open + 1, predictor: ZERO })
+            if property > 256 { fail .Malformed }
+            nodes.push(Node { property: property - 1, split, next: nodes.len() + open + 1, predictor: ZERO, step: 1 })
             open += 2
         }
     }
     values.finish()?
-    Tree { nodes, book: read_codebook(leaves, mut r)? }
+    Tree { nodes, book: read_codebook(leaves, true, mut r)? }
 }
 
 /// Reads planes of the given widths and heights. `stream` numbers this set within the file, and
 /// `shared` is the tree to use if it has none of its own.
-priv fn read_planes(sizes: [(u64, u64)], stream: u64, shared: Option<Tree>, mut r: BitReader) -> Vec<Plane> fails { DecodeError } {
+priv fn read_planes(sizes: [(u64, u64)], bits: u32, stream: u64, shared: Option<Tree>, mut r: BitReader) -> Vec<Channel> fails { DecodeError } {
+    let set = Set { channels: [], palettes: 0, bits, changes: [], tuning: USUAL_TUNING }
+    for size in sizes { set.channels.push(Channel { w: size.0, h: size.1, across: 0, down: 0, px: [] }) }
+    let _ = read_set(mut set, std.u64.MAX, stream, shared, mut r)?
+    undo_changes(move set)?
+}
+
+/// Reads the values of `set`, whose channels are only shapes yet, as they were coded. Stops before
+/// the first one with a side above `limit` that isn't a palette, and returns its index.
+priv fn read_set(mut set: Set, limit: u64, stream: u64, shared: Option<Tree>, mut r: BitReader) -> u64 fails { DecodeError } {
+    if set.channels.len() == 0 { return 0 }
     let own = r.read(1) == 0
-    r.expect(1, 1)? // default weights
-    let transforms = r.read(2)
-    if transforms > 1 { fail .Unsupported }
-    if transforms == 1 {
-        if sizes.len() < 3 { fail .Unsupported }
-        for size in sizes {
-            if size != sizes[0] { fail .Unsupported }
-        }
-    }
-    let colors: u64 = 0
-    if transforms == 1 {
-        if r.read(2) == 0 {
-            r.expect(5, 0)? // color, from the first channel
-            r.expect(2, 0)? // YCoCg
-        } else {
-            r.seek(r.position() - 2)
-            r.expect(2, 1)? // palette
-            r.expect(5, 0)? // from the first channel
-            r.expect(2, sizes.len() - 2)? // for all channels
-            colors = r.pick([(8, 0), (10, 256), (12, 1280), (16, 5376)])
-            r.expect(2, 0)? // none of them relative to a prediction
-            r.expect(4, 0)?
-            if colors == 0 { fail .Malformed }
-        }
+    set.tuning = read_tuning(mut r)
+    let count = r.pick([(0, 0), (0, 1), (4, 2), (8, 18)])
+    for _ in 0..count {
+        let change = read_change(set, mut r)?
+        reshape(change, mut set)?
+        set.changes.push(move change)
     }
     r.check()?
-    // Nothing more matters without planes, and older versions of the encoder stopped here.
-    if sizes.len() == 0 { return [] }
 
-    let coded: Vec<(u64, u64)> = if colors > 0 { [(colors, sizes.len()), sizes[0]] } else { sizes.to_vec() }
-    let mine: Option<Tree> = if own { .Some(read_tree(mut r)?) } else { .None }
-    let tree = if own { mine } else { shared }
-    let planes = if tree is .Some(t) { read_with(t, coded, stream, mut r)? } else { fail .Malformed }
-    if colors > 0 { return look_up(planes, sizes.len())? }
-    if transforms == 1 { join_color(mut planes) }
-    planes
-}
-
-priv fn read_with(tree: Tree, sizes: [(u64, u64)], stream: u64, mut r: BitReader) -> Vec<Plane> fails { DecodeError } {
+    let end: u64 = 0
+    let size: u64 = 0
     let widest: u64 = 0
-    for size in sizes { widest = std.num.max(widest, size.0) }
-    let values = Values.start(widest, mut r)
-    let planes: Vec<Plane> = []
-    for c in 0..sizes.len() { planes.push(read_plane(tree, c, stream, sizes[c].0, sizes[c].1, mut values, mut r)?) }
-    values.finish()?
-    r.check()?
-    planes
+    while end < set.channels.len() {
+        let c = set.channels[end]
+        if end >= set.palettes && (c.w > limit || c.h > limit) { break }
+        if c.w > 0 && c.h > 0 {
+            size += c.w * c.h
+            widest = std.num.max(widest, c.w)
+        }
+        end += 1
+    }
+    if size == 0 { return end }
+    let mine: Option<Tree> = if own { .Some(read_tree(size, mut r)?) } else { .None }
+    if (if own { mine } else { shared }) is .Some(tree) {
+        let values = Values.start(tree.book, widest, mut r)
+        for c in 0..end {
+            if set.channels[c].w == 0 || set.channels[c].h == 0 { continue }
+            let px = read_channel(tree, set, c, stream, mut values, mut r)?
+            set.channels[c].px = move px
+        }
+        values.finish()?
+        r.check()?
+    } else { fail .Malformed }
+    end
 }
 
-priv fn read_plane(tree: Tree, c: u64, stream: u64, w: u64, h: u64, mut values: Values, mut r: BitReader) -> Plane fails { DecodeError } {
-    let nodes = tree.nodes
-    // Skip the splits that all pixels of this plane decide alike.
-    let root: u64 = 0
-    while nodes[root].property == CHANNEL || nodes[root].property == STREAM {
-        let n = nodes[root]
-        let v = if n.property == CHANNEL { c } else { stream }
-        root = if v.to_i64() > n.split.to_i64() { n.next } else { n.next + 1 }
+priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Values, mut r: BitReader) -> Vec<i32> fails { DecodeError } {
+    let (w, h) = (set.channels[c].w, set.channels[c].h)
+    let nodes = prune(tree.nodes, c.to_i32(), stream.to_i32())
+    let weighted = false
+    let last: u32 = 0
+    for n in nodes {
+        weighted = weighted || n.property == ERROR || n.property == LEAF && n.predictor == WEIGHTED
+        if n.property != LEAF { last = std.num.max(last, n.property) }
     }
-    let weighted = needs_weighted(nodes, root)
-    let state = Weighted.new(if weighted { w } else { 0 })
-    let by_error = leaves_by_error(nodes, root)
+    let others: Vec<u64> = []
+    let before = c
+    while before > 0 && last >= OTHERS + 4 * others.len().to_u32() {
+        before -= 1
+        if alike_in_shape(set.channels[before], set.channels[c]) { others.push(before) }
+    }
+    let state = Weighted.new(if weighted { w } else { 0 }, set.tuning)
+    let by_error = leaves_by_error(nodes)
     let px = Vec.with_capacity<i32>(w * h)
+    // The properties below `OTHERS`, of one pixel.
+    let known = [0i32; 16]
+    known[0] = c.to_i32()
+    known[1] = stream.to_i32()
     for y in 0..h {
         r.check()?
+        known[2] = y.to_i32()
+        known[9] = 0
         for x in 0..w {
             let at = y * w + x
             let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
@@ -131,55 +157,120 @@ priv fn read_plane(tree: Tree, c: u64, stream: u64, w: u64, h: u64, mut values: 
             let recent: i32 = 0
             if weighted {
                 let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
-                recent = state.predict(x, y, left, top, right)
+                recent = state.predict(x, y, left, top, right, corner, if y > 1 { px[at - 2 * w] } else { top })
             }
-            let n = nodes[if by_error.len() > 0 { by_error[(std.num.clamp(recent, -512, 511) + 512).to_u64()] } else { root }]
-            while n.property != LEAF {
-                let v = match n.property {
-                    CHANNEL => c.to_i32(),
-                    STREAM => stream.to_i32(),
-                    ROW => y.to_i32(),
-                    TOP => top,
-                    LEFT => left,
-                    SLOPE => left + top - corner,
-                    _ => recent,
+            let n = nodes[0]
+            if by_error.len() > 0 {
+                n = nodes[by_error[(std.num.clamp(recent, -512, 511) + 512).to_u64()]]
+            } else if n.property != LEAF {
+                known[3] = x.to_i32()
+                known[4] = top.abs()
+                known[5] = left.abs()
+                known[6] = top
+                known[7] = left
+                known[8] = left - known[9]
+                known[9] = left + top - corner
+                known[10] = left - corner
+                known[11] = corner - top
+                known[12] = top - (if x + 1 < w && y > 0 { px[at - w + 1] } else { top })
+                known[13] = top - (if y > 1 { px[at - 2 * w] } else { top })
+                known[14] = left - (if x > 1 { px[at - 2] } else { left })
+                known[15] = recent
+                while n.property != LEAF {
+                    let v = if n.property < OTHERS { known[n.property] } else { other_property(set, others, n.property - OTHERS, x, y) }
+                    n = nodes[if v > n.split { n.next } else { n.next + 1 }]
                 }
-                n = nodes[if v > n.split { n.next } else { n.next + 1 }]
             }
-            let guess = match n.predictor {
-                ZERO => 0,
-                PREVIOUS => left,
-                GRADIENT => gradient(top, left, corner),
-                _ => (state.guess + 3) >> 3,
-            }
-            let v = unpack_signed(values.next(tree.book, n.next, mut r)?).wrapping_add(guess + n.split)
+            let guess = if n.predictor == WEIGHTED { (state.guess + 3) >> 3 } else { predict(n.predictor, px, w, x, y, left, top, corner) }
+            let v = unpack_signed(values.next(tree.book, n.next, mut r)?).wrapping_mul(n.step).wrapping_add(guess + n.split)
             if v > MAX_VALUE || v < -MAX_VALUE { fail .Malformed }
             px.push(v)
             if weighted { state.learn(x, y, v) }
         }
     }
-    Plane { w, h, px }
+    px
 }
 
-/// Whether anything below `root` depends on the weighted prediction.
-priv fn needs_weighted(nodes: Vec<Node>, root: u64) -> bool {
-    let open: Vec<u64> = [root]
-    while open.len() > 0 {
-        let n = nodes[open.pop() ?? 0]
-        if n.property == ERROR || n.property == LEAF && n.predictor == WEIGHTED { return true }
+/// The part of a tree that applies to channel `c` of a stream.
+priv fn prune(nodes: Vec<Node>, c: i32, stream: i32) -> Vec<Node> {
+    let kept: Vec<u64> = [settle(nodes, 0, c, stream)]
+    let out: Vec<Node> = []
+    while out.len() < kept.len() {
+        let n = nodes[kept[out.len()]]
         if n.property != LEAF {
-            open.push(n.next)
-            open.push(n.next + 1)
+            let first = settle(nodes, n.next, c, stream)
+            let second = settle(nodes, n.next + 1, c, stream)
+            n.next = kept.len()
+            kept.push(first)
+            kept.push(second)
         }
+        out.push(n)
     }
-    false
+    out
+}
+
+/// The first node from `at` down whose split isn't the same for the whole channel.
+priv fn settle(nodes: Vec<Node>, at: u64, c: i32, stream: i32) -> u64 {
+    let out = at
+    while nodes[out].property == CHANNEL || nodes[out].property == STREAM {
+        let n = nodes[out]
+        out = if (if n.property == CHANNEL { c } else { stream }) > n.split { n.next } else { n.next + 1 }
+    }
+    out
+}
+
+priv fn alike_in_shape(a: Channel, b: Channel) -> bool { a.w == b.w && a.h == b.h && a.across == b.across && a.down == b.down }
+
+/// A property that depends on an earlier channel: the value at the same place, how far it is from its
+/// gradient, and before each its size.
+priv fn other_property(set: Set, others: Vec<u64>, i: u32, x: u64, y: u64) -> i32 {
+    if (i / 4).to_u64() >= others.len() { return 0 }
+    let c = set.channels[others[(i / 4).to_u64()]]
+    let at = y * c.w + x
+    let v = c.px[at]
+    if i % 4 >= 2 {
+        let left = if x > 0 { c.px[at - 1] } else { 0 }
+        let top = if y > 0 { c.px[at - c.w] } else { left }
+        v -= gradient(top, left, if x > 0 && y > 0 { c.px[at - c.w - 1] } else { left })
+    }
+    if i % 2 == 0 { v.abs() } else { v }
+}
+
+/// What the predictors other than the weighted one say.
+@inline
+priv fn predict(kind: u32, px: [i32], w: u64, x: u64, y: u64, left: i32, top: i32, corner: i32) -> i32 {
+    let at = y * w + x
+    match kind {
+        ZERO => return 0,
+        1 => return left,
+        2 => return top,
+        3 => return (left + top) / 2,
+        4 => return if (top - corner).abs() < (left - corner).abs() { left } else { top },
+        GRADIENT => return gradient(top, left, corner),
+        8 => return corner,
+        10 => return (left + corner) / 2,
+        11 => return (corner + top) / 2,
+        _ => (),
+    }
+    let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
+    let further_left = if x > 1 { px[at - 2] } else { left }
+    match kind {
+        7 => right,
+        9 => further_left,
+        12 => (top + right) / 2,
+        _ => {
+            let further_right = if x + 2 < w && y > 0 { px[at - w + 2] } else { right }
+            let further_up = if y > 1 { px[at - 2 * w] } else { top }
+            (6 * top - 2 * further_up + 7 * left + further_left + further_right + 3 * right + 8) / 16
+        },
+    }
 }
 
 /// The leaf for every recent error from -512 to 511, or nothing if it depends on more than that.
-priv fn leaves_by_error(nodes: Vec<Node>, root: u64) -> Vec<u64> {
+priv fn leaves_by_error(nodes: Vec<Node>) -> Vec<u64> {
     let out: Vec<u64> = []
     for error in -512..512i32 {
-        let at = root
+        let at: u64 = 0
         while nodes[at].property != LEAF {
             let n = nodes[at]
             if n.property != ERROR || n.split < -512 || n.split > 510 { return [] }
@@ -188,33 +279,4 @@ priv fn leaves_by_error(nodes: Vec<Node>, root: u64) -> Vec<u64> {
         out.push(at)
     }
     out
-}
-
-/// Undoes [[split_color]].
-priv fn join_color(mut planes: Vec<Plane>) {
-    for i in 0..planes[0].px.len() {
-        let co = planes[1].px[i]
-        let cg = planes[2].px[i]
-        let base = planes[0].px[i] - (cg >> 1)
-        let blue = base - (co >> 1)
-        planes[0].px[i] = blue + co
-        planes[1].px[i] = cg + base
-        planes[2].px[i] = blue
-    }
-}
-
-/// Turns a palette, with a row per channel, and a plane of indices into it into planes.
-priv fn look_up(coded: Vec<Plane>, channels: u64) -> Vec<Plane> fails { DecodeError } {
-    let palette = coded[0]
-    let index = coded[1]
-    for i in index.px {
-        if i < 0 || i.to_u64() >= palette.w { fail .Unsupported }
-    }
-    let planes: Vec<Plane> = []
-    for c in 0..channels {
-        let px = Vec.with_capacity<i32>(index.px.len())
-        for i in index.px { px.push(palette.px[c * palette.w + i.to_u64()]) }
-        planes.push(Plane { w: index.w, h: index.h, px })
-    }
-    planes
 }

@@ -1,0 +1,154 @@
+/// Reads what comes before the first frame: the container, the size, and what the pixels mean. After
+/// libjxl's headers.cc and image_metadata.cc.
+namespace jxl
+
+/// What the headers say.
+priv struct Header {
+    /// Sides as stored, and how to turn the picture upright, as in EXIF data.
+    priv width: u64,
+    priv height: u64,
+    priv orientation: u32,
+    priv lossy: bool,
+    priv gray: bool,
+    priv alpha: bool,
+    priv bits: u32,
+    priv alpha_bits: u32,
+    priv icc: Vec<u8>,
+}
+
+/// Width and height once upright.
+priv fn shown_size(h: Header) -> (u32, u32) {
+    if h.orientation >= 5 { (h.height.to_u32(), h.width.to_u32()) } else { (h.width.to_u32(), h.height.to_u32()) }
+}
+
+/// Reads up to where the first frame starts.
+priv fn open(file: [u8], max_pixels: u64) -> (Header, BitReader) fails { DecodeError } {
+    let boxed = has(file, 0, b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
+    if !boxed && !has(file, 0, b"\xff\x0a") { fail .Malformed }
+    let r = if boxed {
+        let stream = unbox(file)?
+        if !has(stream, 0, b"\xff\x0a") { fail .Malformed }
+        BitReader.new(stream)
+    } else { BitReader.new(file) }
+    let header = read_image_header(max_pixels, mut r)?
+    r.align()?
+    (header, r)
+}
+
+/// The codestream in a container file: one box of it, or several parts in order.
+priv fn unbox(file: [u8]) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 8 <= file.len() {
+        // The size counts itself and the name. 0 means the rest of the file, and 1 that it follows in 8
+        // more bytes.
+        let size = big_endian(file, at, 4).to_u64()
+        let start = at + 8
+        if size == 1 {
+            if big_endian(file, start, 4) != 0 { fail .Malformed }
+            size = big_endian(file, start + 4, 4).to_u64()
+            start += 8
+        }
+        let end = if size == 0 { file.len() } else { at + size }
+        if end < start || end > file.len() { fail .Malformed }
+        if has(file, at + 4, b"jxlc") { return file[start..end].to_vec() }
+        if has(file, at + 4, b"jxlp") {
+            if end < start + 4 { fail .Malformed }
+            out.append_copy(file[start + 4..end].to_vec()) // after the number of the part
+        }
+        at = end
+    }
+    out
+}
+
+/// Height and width of a picture.
+priv fn read_size_header(mut r: BitReader) -> (u64, u64) {
+    let small = r.read(1) == 1
+    let height = read_side(small, mut r)
+    let ratios: [(u64, u64); 8] = [(0, 1), (1, 1), (12, 10), (4, 3), (3, 2), (16, 9), (5, 4), (2, 1)]
+    let (across, down) = ratios[r.read(3)]
+    (height, if across == 0 { read_side(small, mut r) } else { height * across / down })
+}
+
+priv fn read_side(small: bool, mut r: BitReader) -> u64 {
+    if small { r.read(5) * 8 + 8 } else { r.pick([(9, 1), (13, 1), (18, 1), (30, 1)]) }
+}
+
+/// Reads everything before the first frame.
+priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { DecodeError } {
+    let _ = r.read(16) // signature
+    let (height, width) = read_size_header(mut r)
+    let out = Header { width, height, orientation: 1, lossy: true, gray: false, alpha: false, bits: 8, alpha_bits: 8, icc: [] }
+    let colors = srgb_meaning()
+    if r.read(1) == 0 { // else default metadata
+        let more = r.read(1) == 1
+        if more {
+            out.orientation = r.read(3).to_u32() + 1
+            if r.read(1) == 1 { let _ = read_size_header(mut r) } // the size to show it at
+            r.expect(1, 0)? // no preview
+            r.expect(1, 0)? // no animation
+        }
+        out.bits = read_depth(mut r)?
+        let _ = r.read(1) // whether 16 bits are enough to decode with
+        let extras = r.pick([(0, 0), (0, 1), (4, 2), (12, 1)])
+        if extras > 1 { fail .Unsupported }
+        out.alpha = extras == 1
+        if out.alpha && r.read(1) == 0 { // else 8-bit alpha, not premultiplied
+            r.expect(2, 0)? // alpha
+            out.alpha_bits = read_depth(mut r)?
+            r.expect(2, 0)? // as large as the picture
+            r.expect(2, 0)? // no name
+            r.expect(1, 0)? // not premultiplied
+        }
+        out.lossy = r.read(1) == 1
+        colors = read_colors(mut r)?
+        // How bright white is, which lossless files don't depend on.
+        if more && r.read(1) == 0 {
+            if out.lossy { fail .Unsupported }
+            let _ = r.read(32) // two numbers
+            let _ = r.read(17) // a flag, and another number
+        }
+        r.expect(2, 0)? // no extensions
+    }
+    r.expect(1, 1)? // default color transform
+    if width > max_pixels / height { fail .TooLarge }
+    out.gray = !out.lossy && colors.gray
+    out.icc = profile_for(colors, mut r)?
+    r.check()?
+    out
+}
+
+/// Bits per value, which have to be whole numbers.
+priv fn read_depth(mut r: BitReader) -> u32 fails { DecodeError } {
+    r.expect(1, 0)? // no fractions
+    let bits = r.pick([(0, 8), (0, 10), (0, 12), (6, 1)]).to_u32()
+    if bits > 16 { fail .Unsupported }
+    bits
+}
+
+/// Turns and mirrors stored pixels the way an EXIF `orientation` says to show them. The sides change
+/// places from 5 on.
+pub fn turn(move rgba: Vec<u8>, width: u32, height: u32, orientation: u32) -> Vec<u8> {
+    if orientation == 1 { return rgba }
+    let sideways = orientation >= 5
+    let w = width.to_u64()
+    let h = height.to_u64()
+    // Which source edge the output's first pixel comes from, on each source axis.
+    let from_right = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8
+    let from_bottom = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7
+    let out_w = if sideways { h } else { w }
+    let out_h = if sideways { w } else { h }
+    let out = Vec.filled<u8>(rgba.len(), 0)
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let along = if sideways { y } else { x }
+            let down = if sideways { x } else { y }
+            let sx = if from_right { w - 1 - along } else { along }
+            let sy = if from_bottom { h - 1 - down } else { down }
+            let from = (sy * w + sx) * 4
+            let to = (y * out_w + x) * 4
+            for c in 0..4 { out[to + c] = rgba[from + c] }
+        }
+    }
+    out
+}

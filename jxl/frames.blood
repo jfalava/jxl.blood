@@ -1,0 +1,294 @@
+/// Reads frames without loss: the groups of their channels, and pictures that hold parts to repeat.
+/// After libjxl's dec_frame.cc, dec_modular.cc and dec_patch_dictionary.cc.
+namespace jxl
+
+/// The pixels of a file without loss: one or three channels of color, and one of transparency.
+priv fn decode_lossless(header: Header, max_pixels: u64, mut r: BitReader) -> Vec<Channel> fails { DecodeError } {
+    // Frames that later ones take parts from, in four places.
+    let stored: Vec<Vec<Channel>> = [[], [], [], []]
+    // An encoder needs one of them. The limit is for files that would only take time.
+    for _ in 0..5 {
+        let frame = read_frame_header(header, max_pixels, mut r)?
+        let channels = read_frame(header, frame, stored, mut r)?
+        if frame.store is .Some(place) {
+            stored[place] = move channels
+        } else { return channels }
+        r.align()?
+    }
+    fail .Unsupported
+}
+
+priv struct Frame {
+    priv width: u64,
+    priv height: u64,
+    /// The place to store it in. Only the last frame has none, and is the picture.
+    priv store: Option<u64>,
+    /// Whether parts of stored frames get added.
+    priv patches: bool,
+    /// The side of a group.
+    priv side: u64,
+    /// For each pass, how many times at most the channels it adds were halved both ways, and the least.
+    priv passes: Vec<(i32, i32)>,
+}
+
+priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> Frame fails { DecodeError } {
+    r.expect(1, 0)? // frame header with explicit fields
+    let kind = r.read(2)
+    if kind != 0 && kind != 2 { fail .Unsupported }
+    r.expect(1, 1)? // modular
+    let flags = r.pick([(0, 0), (4, 1), (8, 17), (0, 1 << 32)])
+    // Smooth block means, which this kind of frame has none of.
+    if flags & 127 != 0 && flags & 127 != 2 || flags > 255 { fail .Unsupported }
+    r.expect(1, 0)? // not YCbCr
+    r.expect(2, 0)? // no upsampling
+    if header.alpha { r.expect(2, 0)? }
+    let out = Frame {
+        width: header.width, height: header.height, store: .None, patches: flags & 2 != 0,
+        side: 128u64 << r.read(2), passes: [(2, 0)],
+    }
+    if kind == 0 { out.passes = read_passes(mut r)? }
+    if r.read(1) == 1 {
+        // Its own size, and where it goes in the picture.
+        let ranges: [(u64, u64); 4] = [(8, 0), (11, 256), (14, 2304), (30, 18_688)]
+        if kind == 0 && (r.pick(ranges) != 0 || r.pick(ranges) != 0) { fail .Unsupported }
+        out.width = r.pick(ranges)
+        out.height = r.pick(ranges)
+        if out.width == 0 || out.height == 0 { fail .Malformed }
+        if kind == 0 && (out.width != header.width || out.height != header.height) { fail .Unsupported }
+        if out.width > max_pixels / out.height { fail .TooLarge }
+    }
+    if kind == 0 {
+        r.expect(2, 0)? // replaces what is below
+        if header.alpha { r.expect(2, 0)? }
+        r.expect(1, 1)? // last frame
+    } else {
+        out.store = .Some(r.read(2))
+        r.expect(1, 1)? // stored with the colors of the file
+    }
+    if read_filters(mut r)? > 0 { fail .Unsupported }
+    out
+}
+
+/// Passes add detail to the whole picture in turn. Undoes how a frame header lists them.
+priv fn read_passes(mut r: BitReader) -> Vec<(i32, i32)> fails { DecodeError } {
+    let count = r.pick([(0, 1), (0, 2), (0, 3), (3, 4)])
+    if count == 1 { return [(2, 0)] }
+    let marks = r.pick([(0, 0), (0, 1), (0, 2), (1, 3)])
+    if marks >= count { fail .Malformed }
+    for _ in 1..count { let _ = r.read(2) } // low bits left out, of lossy frames
+    // After which passes the picture is good enough for being shown smaller, and how much.
+    let halvings: Vec<i32> = []
+    for _ in 0..marks { halvings.push(r.read(2).to_i32()) }
+    let least = Vec.filled<i32>(count, 3)
+    for halving in halvings {
+        let pass = r.pick([(0, 0), (0, 1), (0, 2), (3, 0)])
+        if pass >= count { fail .Malformed }
+        least[pass] = halving
+    }
+    least[count - 1] = 0
+    let out: Vec<(i32, i32)> = []
+    let most: i32 = 2
+    let reached: i32 = 3
+    for halving in least {
+        reached = std.num.min(reached, halving)
+        out.push((most, reached))
+        most = reached - 1
+    }
+    out
+}
+
+/// Reads the last fields of a frame header. Returns how many times to filter edges.
+priv fn read_filters(mut r: BitReader) -> u32 fails { DecodeError } {
+    r.expect(2, 0)? // no name
+    r.expect(1, 0)? // loop filter with explicit fields
+    r.expect(1, 0)? // no gaborish
+    let epf_iters = r.read(2).to_u32()
+    if epf_iters > 0 { r.expect(3, 0)? } // default sharpness, weights and sigma
+    r.expect(2, 0)? // no loop filter extensions
+    r.expect(2, 0)? // no frame extensions
+    epf_iters
+}
+
+/// How many squares cover a length.
+@inline
+priv fn count_for(length: u64, side: u64) -> u64 { (length + side - 1) / side }
+
+/// Reads the size of each section, then takes them all out of the file.
+priv fn read_sections(count: u64, mut r: BitReader) -> Vec<BitReader> fails { DecodeError } {
+    // Each takes at least 12 bits here.
+    if count > r.bytes.len() { fail .Malformed }
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    if r.read(1) == 1 { order = read_order(move order, mut r)? }
+    r.align()?
+    let sizes: Vec<u64> = []
+    for _ in 0..count { sizes.push(r.pick([(10, 0), (14, 1024), (22, 17_408), (30, 4_211_712)])) }
+    r.check()?
+    r.align()?
+    let starts: Vec<u64> = []
+    let at = r.position() / 8
+    for size in sizes {
+        if size > r.bytes.len() - at { fail .Malformed }
+        starts.push(at)
+        at += size
+    }
+    let out: Vec<BitReader> = []
+    for i in order { out.push(BitReader.new(r.bytes[starts[i]..starts[i] + sizes[i]])) }
+    r.seek(at * 8)
+    out
+}
+
+/// Where in the file each section is, if they are out of order. `left` holds them in order.
+priv fn read_order(move left: Vec<u64>, mut r: BitReader) -> Vec<u64> fails { DecodeError } {
+    let book = read_codebook(8, true, mut r)?
+    let values = Values.start(book, 0, mut r)
+    let moved = values.next(book, order_context(left.len()), mut r)?.to_u64()
+    if moved > left.len() { fail .Malformed }
+    let out: Vec<u64> = []
+    let skipped: u64 = 0
+    for _ in 0..moved {
+        // How many of those left to skip.
+        skipped = values.next(book, order_context(skipped), mut r)?.to_u64()
+        out.push(try { left.remove(skipped)? } catch { std.NotFound { .. } => fail .Malformed })
+    }
+    values.finish()?
+    out.append_copy(left)
+    out
+}
+
+priv fn order_context(n: u64) -> u64 { if n == 0 { 0 } else { std.num.min(floor_log2(n.to_u32()).to_u64() + 1, 7) } }
+
+priv fn read_frame(header: Header, frame: Frame, stored: Vec<Vec<Channel>>, mut r: BitReader) -> Vec<Channel> fails { DecodeError } {
+    let (w, h, side) = (frame.width, frame.height, frame.side)
+    let across = count_for(w, side)
+    let groups = across * count_for(h, side)
+    let dc_across = count_for(w, side * 8)
+    let dc_groups = dc_across * count_for(h, side * 8)
+    let one = groups == 1 && frame.passes.len() == 1
+    let sections = read_sections(if one { 1 } else { 2 + dc_groups + groups * frame.passes.len() }, mut r)?
+
+    let patches: Vec<Patch> = if frame.patches { read_patches(header, w, h, stored, mut sections[0])? } else { [] }
+    sections[0].expect(1, 1)? // default DC weights
+    let count: u64 = (if header.gray { 1 } else { 3 }) + (if header.alpha { 1 } else { 0 })
+    let shared: Option<Tree> = if sections[0].read(1) == 1 { .Some(read_tree(w * h * count / 16, mut sections[0])?) } else { .None }
+    let set = Set { channels: [], palettes: 0, bits: header.bits, changes: [], tuning: USUAL_TUNING }
+    for _ in 0..count { set.channels.push(Channel { w, h, across: 0, down: 0, px: [] }) }
+    // Small channels come whole, and groups hold squares of the others.
+    let whole = read_set(mut set, side, 0, shared, mut sections[0])?
+    for c in mut set.channels {
+        if c.px.len() == 0 { c.px = Vec.filled<i32>(c.w * c.h, 0) }
+    }
+    for i in 0..dc_groups {
+        let (x, y) = (i % dc_across * side * 8, i / dc_across * side * 8)
+        read_squares(mut set, whole, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[if one { 0 } else { 1 + i }])?
+    }
+    for pass in 0..frame.passes.len() {
+        let (most, least) = frame.passes[pass]
+        for i in 0..groups {
+            let n = groups * pass + i
+            let section = if one { 0 } else { 2 + dc_groups + n }
+            read_squares(mut set, whole, i % across * side, i / across * side, side, most, least, 18 + 3 * dc_groups + n, shared, mut sections[section])?
+        }
+    }
+    let out = undo_changes(move set)?
+    for p in patches { p.apply(stored[p.from], w, h, mut out) }
+    out
+}
+
+/// Reads one group: of each channel from `first` on, the part in the square of the picture at `x`, `y`,
+/// if it was halved both ways between `least` and `most` times.
+priv fn read_squares(mut set: Set, first: u64, x: u64, y: u64, side: u64, most: i32, least: i32, stream: u64, shared: Option<Tree>, mut r: BitReader) fails { DecodeError } {
+    let places: Vec<(u64, u64, u64)> = []
+    let part = Set { channels: [], palettes: 0, bits: set.bits, changes: [], tuning: USUAL_TUNING }
+    for n in first..set.channels.len() {
+        let c = set.channels[n]
+        let halvings = std.num.min(c.across, c.down)
+        if halvings < least || halvings > most { continue }
+        let (x0, y0) = (x >> c.across.to_u64(), y >> c.down.to_u64())
+        if x0 >= c.w || y0 >= c.h { continue }
+        let w = std.num.min(side >> c.across.to_u64(), c.w - x0)
+        let h = std.num.min(side >> c.down.to_u64(), c.h - y0)
+        if w == 0 || h == 0 { continue }
+        part.channels.push(Channel { w, h, across: c.across, down: c.down, px: [] })
+        places.push((n, x0, y0))
+    }
+    let _ = read_set(mut part, std.u64.MAX, stream, shared, mut r)?
+    let done = undo_changes(move part)?
+    for i in 0..places.len() {
+        let (n, x0, y0) = places[i]
+        let whole_w = set.channels[n].w
+        for row in 0..done[i].h {
+            for col in 0..done[i].w { set.channels[n].px[(y0 + row) * whole_w + x0 + col] = done[i].px[row * done[i].w + col] }
+        }
+    }
+}
+
+/// A rectangle to take from a stored frame, and where to put it.
+@derive(Copy)
+priv struct Patch {
+    priv from: u64,
+    priv x0: u64,
+    priv y0: u64,
+    priv w: u64,
+    priv h: u64,
+    priv x: u64,
+    priv y: u64,
+    /// What to do with color and with transparency: nothing, replace what is there, or add to it.
+    priv color: u32,
+    priv alpha: u32,
+}
+
+priv fn read_patches(header: Header, w: u64, h: u64, stored: Vec<Vec<Channel>>, mut r: BitReader) -> Vec<Patch> fails { DecodeError } {
+    let book = read_codebook(10, true, mut r)?
+    let values = Values.start(book, 0, mut r)
+    let out: Vec<Patch> = []
+    // They may reach into the last block, past the edge.
+    let (wide, high) = (count_for(w, 8) * 8, count_for(h, 8) * 8)
+    let pixels: u64 = 0
+    for _ in 0..values.next(book, 0, mut r)? {
+        let p = Patch { from: values.next(book, 1, mut r)?.to_u64(), x0: 0, y0: 0, w: 0, h: 0, x: 0, y: 0, color: 0, alpha: 0 }
+        p.x0 = values.next(book, 3, mut r)?.to_u64()
+        p.y0 = values.next(book, 3, mut r)?.to_u64()
+        p.w = values.next(book, 2, mut r)?.to_u64() + 1
+        p.h = values.next(book, 2, mut r)?.to_u64() + 1
+        if p.from > 3 || stored[p.from].len() == 0 { fail .Malformed }
+        let source = stored[p.from][0]
+        if p.x0 + p.w > source.w || p.y0 + p.h > source.h || p.w > wide || p.h > high { fail .Malformed }
+        let count = values.next(book, 7, mut r)?.to_u64() + 1
+        for i in 0..count {
+            r.check()?
+            // The first place as it is, then steps from the last one.
+            let x = values.next(book, if i == 0 { 4 } else { 6 }, mut r)?
+            let y = values.next(book, if i == 0 { 4 } else { 6 }, mut r)?
+            let to_x = if i == 0 { x.to_i64() } else { p.x.to_i64() + unpack_signed(x).to_i64() }
+            let to_y = if i == 0 { y.to_i64() } else { p.y.to_i64() + unpack_signed(y).to_i64() }
+            if to_x < 0 || to_y < 0 || to_x > (wide - p.w).to_i64() || to_y > (high - p.h).to_i64() { fail .Malformed }
+            p.x = to_x.to_u64()
+            p.y = to_y.to_u64()
+            p.color = values.next(book, 5, mut r)?
+            if header.alpha { p.alpha = values.next(book, 5, mut r)? }
+            if p.color > 2 || p.alpha > 2 { fail .Unsupported }
+            // Real ones hardly overlap. Without a limit, a small file could take forever.
+            pixels += p.w * p.h
+            if pixels > 16 * wide * high { fail .Unsupported }
+            out.push(p)
+        }
+    }
+    values.finish()?
+    r.check()?
+    out
+}
+
+priv fn Patch.apply(p: Patch, source: Vec<Channel>, w: u64, h: u64, mut out: Vec<Channel>) {
+    for c in 0..out.len() {
+        let how = if c % 2 == 1 && c + 1 == out.len() { p.alpha } else { p.color }
+        if how == 0 { continue }
+        for row in 0..std.num.min(p.h, h - std.num.min(p.y, h)) {
+            for col in 0..std.num.min(p.w, w - std.num.min(p.x, w)) {
+                let v = source[c].px[(p.y0 + row) * source[c].w + p.x0 + col]
+                let to = (p.y + row) * w + p.x + col
+                out[c].px[to] = if how == 1 { v } else { out[c].px[to].wrapping_add(v) }
+            }
+        }
+    }
+}

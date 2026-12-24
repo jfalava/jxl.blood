@@ -1,6 +1,7 @@
 // Encodes generated images with the built module and decodes them with libjxl's `djxl`. jxl-oxide has
 // to read them as well, because libjxl accepts some files that other decoders don't. The built
-// command-line tool and the module have to decode them to the same pixels.
+// command-line tool and the module have to decode them to the same pixels, and lossless files of
+// libjxl's `cjxl` as well.
 // Usage: npm install --no-save jxl-oxide-wasm@0.12.6 && node wasm/check.mjs out/jxl.wasm out/bjxl
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -111,9 +112,12 @@ function refusal(file) {
 }
 
 /** Pixels `djxl` decodes from a file for a picture, or why it or jxl-oxide can't. */
-function decode(file, { w, h, channels }, ...options) {
+function decode(file, source, ...options) {
   const refused = !options.includes("--allow_partial_files") && refusal(file);
-  if (refused) return { problem: refused };
+  return refused ? { problem: refused } : djxl(file, source, ...options);
+}
+
+function djxl(file, { w, h, channels }, ...options) {
   writeFileSync(join(dir, "a.jxl"), file);
   const run = spawnSync("djxl", [join(dir, "a.jxl"), join(dir, "a.pam"), ...options], { encoding: "utf8" });
   if (run.error) throw run.error;
@@ -290,17 +294,59 @@ for (const [name, curve, expected] of [
   }
 }
 
+/** What libjxl's `cjxl` makes of a PNG file. */
+function cjxl(file, ...options) {
+  writeFileSync(join(dir, "p.png"), file);
+  const run = spawnSync("cjxl", [join(dir, "p.png"), join(dir, "c.jxl"), ...options], { encoding: "utf8" });
+  if (run.error) throw run.error;
+  if (run.status !== 0) throw new Error(`cjxl ${options.join(" ")}: ${run.stderr}`);
+  return readFileSync(join(dir, "c.jxl"));
+}
+
+// Lossless files from `cjxl`, whose settings bring in most of what the format has for them: a smooth
+// picture, the same with transparency, and letters, which `cjxl` stores once each. All take several
+// groups.
+{
+  const text = picture(300, 280);
+  let seed = 1;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const letters = Array.from({ length: 12 }, () => Array.from({ length: 7 * 9 }, () => random(5) < 2));
+  text.pixels.set(Buffer.alloc(300 * 280 * 3, Buffer.from([250, 235, 215])));
+  for (let n = 0; n < 14 * 20; n++) {
+    letters[random(12)].forEach((ink, i) => {
+      const [x, y] = [(n % 20) * 14 + 8 + (i % 7), Math.floor(n / 20) * 20 + 8 + Math.floor(i / 7)];
+      if (ink) text.pixels.set([20, 30, 160], (y * 300 + x) * 3);
+    });
+  }
+  text.file = png(300, 280, 3, text.pixels);
+  const sources = { smooth: picture(300, 280, { texture: 9 }), clear: picture(300, 280, { texture: 9, clear: true }), text };
+  const settings = [
+    ["-e", "1"], ["-e", "2"], ["-e", "3"], ["-e", "4"], ["-e", "7"], ["-e", "9"], ["-e", "3", "-p"], ["-e", "7", "-p"],
+    ["-e", "7", "--container=1"], ["-e", "7", "-m", "1", "-g", "0"], ["-e", "7", "-m", "1", "-C", "17"], ["-e", "7", "-m", "1", "-E", "2"],
+    ["-e", "5", "-m", "1", "-P", "13"], ["-e", "4", "-m", "1", "--modular_lossy_palette", "--modular_palette_colors=0"],
+  ];
+  for (const [kind, source] of Object.entries(sources)) {
+    for (const options of settings) {
+      const name = `cjxl ${options.join(" ")}, ${kind}`;
+      const file = cjxl(source.file, "-d", "0", ...options);
+      // jxl-oxide can't read all of these.
+      const { decoded, problem } = djxl(file, source);
+      const lossless = !options.includes("--modular_lossy_palette");
+      check(name, problem ?? (lossless && !decoded.equals(source.pixels) && "djxl changed pixels"));
+      checkDecoder(name, file, source, decoded, true);
+    }
+  }
+}
+
 // Files the module's decoder has to refuse, and why.
 {
   const good = convert(module, picture(64, 48).file);
-  writeFileSync(join(dir, "p.png"), picture(64, 48).file);
-  const run = spawnSync("cjxl", [join(dir, "p.png"), join(dir, "other.jxl")]);
   const cases = [
     ["a PNG file", picture(8, 8).file, {}, /damaged/],
     ["an empty file", Buffer.alloc(0), {}, /damaged/],
     ["half a file", good.subarray(0, good.length / 2), {}, /damaged/],
     ["too many pixels", good, { maxPixels: 64 * 48 - 1 }, /maxPixels/],
-    ...(run.status === 0 ? [["cjxl's file", readFileSync(join(dir, "other.jxl")), {}, /only files made with/]] : []),
+    ["cjxl's lossy file", cjxl(picture(64, 48).file), {}, /only lossless files/],
   ];
   for (const [name, file, options, reason] of cases) {
     let message = "decoded";

@@ -304,28 +304,43 @@ priv fn run_at(counts: [u32; 128], rest: u64, size: u64, s: u64) -> u64 {
     end - s
 }
 
-/// Lays symbols out over the slots exactly as the decoder does: one table entry per symbol, of
-/// `entry` slots, where symbols with too few slots lend the rest of theirs to one with too many.
+/// The code with these counts.
 priv fn lay_out(counts: [u32; 128], entry: u32, move description: BitWriter) -> Code {
     let starts = [0u32; 128]
     let at: u32 = 0
-    let single = false
     for s in 0..ALPHABET {
         starts[s] = at
         at += counts[s]
-        if counts[s] == SLOTS { single = true }
     }
     let slots = Vec.filled<u16>(SLOTS.to_u64(), 0)
-    if single {
-        for i in 0..SLOTS.to_u64() { slots[i] = i.to_u16() }
-        return Code { counts, starts, slots: move slots, description: move description }
+    let owners = share_slots(counts, entry)
+    for slot in 0..SLOTS.to_u64() {
+        let owner = owners[slot]
+        slots[(starts[(owner & 255).to_u64()] + (owner >> 8 & 4095)).to_u64()] = slot.to_u16()
     }
-    let own = counts
-    let lent_to = [0u64; 128]
-    let lent_from = [0u32; 128]
+    Code { counts, starts, slots: move slots, description: move description }
+}
+
+/// Which symbol owns each slot, as the decoder has it: from the lowest bit, the symbol in 8 bits, how
+/// many slots it owns before this one, in 12, and one less than how many it owns. There is one table
+/// entry per symbol, of `entry` slots, where symbols with too few slots lend the rest of theirs to one
+/// with too many.
+priv fn share_slots(counts: [u32], entry: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(SLOTS.to_u64())
+    for s in 0..counts.len() {
+        if counts[s] == SLOTS {
+            for i in 0..SLOTS { out.push(s.to_u32() | i << 8 | (SLOTS - 1) << 20) }
+            return out
+        }
+    }
+    let entries = (SLOTS / entry).to_u64()
+    let own = [0u32; 256]
+    let lent_to = [0u64; 256]
+    let lent_from = [0u32; 256]
     let over: Vec<u64> = []
     let under: Vec<u64> = []
-    for s in 0..(SLOTS / entry).to_u64() {
+    for s in 0..entries {
+        if s < counts.len() { own[s] = counts[s] }
         if own[s] > entry { over.push(s) }
         if own[s] < entry { under.push(s) }
     }
@@ -338,17 +353,13 @@ priv fn lay_out(counts: [u32; 128], entry: u32, move description: BitWriter) -> 
         if own[from] < entry { under.push(from) }
         if own[from] > entry { over.push(from) }
     }
-    for s in 0..(SLOTS / entry).to_u64() {
+    for s in 0..entries {
         for k in 0..entry {
-            let slot = s.to_u32() * entry + k
-            if k < own[s] {
-                slots[(starts[s] + k).to_u64()] = slot.to_u16()
-            } else {
-                slots[(starts[lent_to[s]] + lent_from[s] + k - own[s]).to_u64()] = slot.to_u16()
-            }
+            let (owner, before) = if k < own[s] { (s, k) } else { (lent_to[s], lent_from[s] + k - own[s]) }
+            out.push(owner.to_u32() | before << 8 | (counts[owner] - 1) << 20)
         }
     }
-    Code { counts, starts, slots: move slots, description: move description }
+    out
 }
 
 /// Writes the tokens of one stream with the final codes. Verbatim bits split it into ANS streams.

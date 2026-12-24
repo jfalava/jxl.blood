@@ -19,12 +19,13 @@ priv fn sample(w: u64, h: u64, kind: u64) -> Vec<u8> {
 
 /// The profiles that a file names, one that it has to store, and none.
 priv fn profile_of(kind: u64) -> Vec<u8> {
-    match kind {
-        1 => make_profile(P3_XYZ, .None),
-        2 | 4 => make_profile(P3_XYZ, .Some(400)),
-        5 => make_profile(ADOBE_XYZ, .Some(563)),
-        _ => [],
+    let out: Option<Vec<u8>> = match kind {
+        1 => make_profile(D65, P3_PRIMARIES, curve_tag(.Srgb)),
+        2 | 4 => make_profile(D65, P3_PRIMARIES, curve_tag(.Power(1.5625))),
+        5 => make_profile(D65, [0.64, 0.33, 0.21, 0.71, 0.15, 0.06], curve_tag(.Power(2.19921875))),
+        _ => .Some([]),
     }
+    out ?? []
 }
 
 test "lossless files come back exactly, with their profile" {
@@ -74,8 +75,41 @@ test "says why it can't decode a file" {
     assert refusal(file, 599) == .Some(.TooLarge)
     assert refusal(b"", 600) == .Some(.Malformed)
     assert refusal(b"\x89PNG\r\n\x1a\n", 600) == .Some(.Malformed)
-    assert refusal(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a", 600) == .Some(.Unsupported)
+    let animated = BitWriter.new()
+    animated.write(16, 0x0aff)
+    animated.write(9, 0b001_00000_1) // 8x8
+    animated.write(8, 0b1_0_0_000_1_0) // the last bit written means animation
+    assert refusal(animated.finish(), 600) == .Some(.Unsupported)
     for n in 2..file.len() { assert refusal(file[..n], 600) == .Some(.Malformed) }
+}
+
+priv const CONTAINER: [u8; 12] = b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"
+
+priv fn add_box(name: [u8], body: [u8], mut file: Vec<u8>) {
+    let size = body.len() + 8
+    for shift in [24u64, 16, 8, 0] { file.push((size >> shift).to_u8()) }
+    file.append_copy(name.to_vec())
+    file.append_copy(body.to_vec())
+}
+
+test "containers hold a file whole or in parts" {
+    let px = sample(30, 20, 5)
+    let file = encode(px, 30, 20, 0.0, b"")?
+    let whole = CONTAINER.to_vec()
+    add_box(b"ftyp", b"jxl \x00\x00\x00\x00jxl ", mut whole)
+    add_box(b"jxlc", file, mut whole)
+    assert decode(whole, 600)?.rgba == px
+
+    let parts = CONTAINER.to_vec()
+    let first = b"\x00\x00\x00\x00".to_vec()
+    first.append_copy(file[..25].to_vec())
+    let last = b"\x80\x00\x00\x01".to_vec()
+    last.append_copy(file[25..].to_vec())
+    add_box(b"jxlp", first, mut parts)
+    add_box(b"Exif", b"\x00\x00\x00\x00", mut parts)
+    add_box(b"jxlp", last, mut parts)
+    assert decode(parts, 600)?.rgba == px
+    assert refusal(CONTAINER.to_vec(), 600) == .Some(.Malformed)
 }
 
 test "damaged files fail instead of trapping" {
