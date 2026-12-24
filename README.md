@@ -41,7 +41,7 @@ writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality:
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.1.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.2.0 --path jxl
 ```
 
 ```blood
@@ -57,7 +57,7 @@ other public names, which can change at any time.
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.1.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.2.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
@@ -82,9 +82,8 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 - Color profiles come from ICC data in JPEG, PNG and WebP files. PNG's `gAMA`, `cHRM` and `cICP`
   chunks are ignored. Lossy files read pixels as sRGB when the profile is for gray or CMYK, or is
   made of lookup tables.
-- Hard edges, such as text and line art, lose more than with libjxl's default effort, which has
-  smaller transforms for them. Quality 100 suits screenshots better. A test screenshot takes 46 KB
-  there and 41 KB at quality 90.
+- At the same visual quality, files are larger than those of libjxl's `cjxl` at its default effort. In
+  my tests that was about 7% for photos and 19% for screenshots. Text drawings came out level.
 - Lossless mode has no palette or repeat matching, so lossless WebP is about half the size for flat
   screenshots. Photos come out smaller than PNG.
 
