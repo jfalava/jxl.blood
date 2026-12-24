@@ -1,6 +1,6 @@
 namespace jxl.convert
 
-/// Turns a JPEG XL file that [[convert]] made into a PNG file with the same color profile.
+/// Turns a JPEG XL file that [[jxl.decode]] can read into a PNG file with the same color profile.
 pub fn to_png(file: [u8]) -> Vec<u8> fails { jxl.DecodeError, image.Error } {
     let picture = jxl.decode(file, image.MAX_RASTER_PIXELS)?
     let png = image.png_encode(image.Image { w: picture.width, h: picture.height, pixels: picture.rgba })?

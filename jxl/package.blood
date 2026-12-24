@@ -1,5 +1,5 @@
-/// A JPEG XL encoder, lossy and lossless, and a decoder for what it writes: RGBA8 pixels to a
-/// codestream and back. No I/O, no host calls.
+/// A JPEG XL encoder, lossy and lossless, and a decoder for what it writes and for lossless files of
+/// others: RGBA8 pixels to a codestream and back. No I/O, no host calls.
 Package {
     name: "jxl"
     version: "0.4.0"

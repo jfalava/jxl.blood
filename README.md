@@ -5,7 +5,8 @@ file and returns a JPEG XL file, as a command-line tool or a WebAssembly module 
 It keeps transparency and color profiles, and turns photos upright. Reading other formats and
 resizing are Blood too, through its `image` package.
 
-There is also a decoder, for the encoder's own files. It refuses most files from other encoders.
+There is also a decoder. It reads the encoder's own files, and lossless ones from other encoders, such
+as libjxl's `cjxl`. It refuses their lossy files.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
@@ -112,8 +113,13 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 - Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
   23% larger, and 9% smaller in total.
 - Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
-- The decoder reads files from version 0.2.0 on, and fails with `Unsupported` on what the encoder never
-  writes. That includes files from 0.1.0, which used a different entropy coder.
+- The decoder fails with `Unsupported` on lossy files from other encoders. `cjxl` repacks a JPEG
+  instead of storing its pixels, and that counts as lossy too, even with `-d 0`. Add
+  `--lossless_jpeg=0` for a file this decoder reads.
+- It also refuses some lossless files: animation, layers, previews, CMYK, the HDR curves PQ and HLG,
+  premultiplied transparency, any extra channel but transparency, floating point, and more than 16
+  bits.
+- Decoded pixels have 8 bits per channel. Files with more get rounded, and gray becomes RGB.
 - The decoder needs the whole file, so it can't show a progressive one early.
 
 ## Test
@@ -125,7 +131,7 @@ node wasm/check.mjs out/jxl.wasm out/bjxl
 ```
 
 The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this decoder,
-natively and in WebAssembly.
+natively and in WebAssembly. It also makes lossless files with `cjxl` and decodes those.
 Lossless pixels have to be exact. Lossy ones have to be within 1 of `djxl`'s.
 
 ## Licence
