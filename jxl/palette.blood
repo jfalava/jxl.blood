@@ -9,8 +9,9 @@ priv const MAX_COLORS: u64 = 4096
 priv const CLASS_ENDS: [u32; 6] = [0, 1, 2, 3, 7, 15]
 priv const CLASSES: u64 = 7
 
-/// Writes red, green, blue and any alpha as one sub-image, with a palette when that is smaller.
-priv fn write_picture(move planes: Vec<Plane>, mut w: BitWriter) {
+/// Writes three colors and any alpha as one sub-image, with a palette when that is smaller. `color` is as
+/// for `write_planes`.
+priv fn write_picture(move planes: Vec<Plane>, color: bool, mut w: BitWriter) {
     let best = BitWriter.new()
     let size = std.u64.MAX
     if find_palette(planes) is .Some(palette) {
@@ -18,13 +19,13 @@ priv fn write_picture(move planes: Vec<Plane>, mut w: BitWriter) {
         size = best.bytes.len()
     }
     let direct = BitWriter.new()
-    write_planes(move planes, true, size, mut direct)
+    write_planes(move planes, color, size, mut direct)
     w.append(if direct.bytes.len() < size { direct } else { best })
 }
 
 /// The colors of a picture, the most common first, or `.None` with one color or too many.
-priv fn find_palette(planes: Vec<Plane>) -> Option<Vec<u32>> {
-    let counts = Map.new<u32, u32>()
+priv fn find_palette(planes: Vec<Plane>) -> Option<Vec<u64>> {
+    let counts = Map.new<u64, u32>()
     let last = color_at(planes, 0)
     let run: u32 = 0
     for i in 0..planes[0].px.len() {
@@ -39,27 +40,24 @@ priv fn find_palette(planes: Vec<Plane>) -> Option<Vec<u32>> {
     }
     counts.insert(last, (counts.lookup(last) ?? 0) + run)
     if counts.len() < 2 || counts.len() > MAX_COLORS { return .None }
-    // How rare in the high half, and the color in the low one.
-    let order: Vec<u64> = []
-    for color in counts.keys_view() {
-        order.push(((std.u32.MAX - (counts.lookup(color) ?? 0)).to_u64() << 32) | color.to_u64())
-    }
+    let order: Vec<(u32, u64)> = []
+    for color in counts.keys_view() { order.push((std.u32.MAX - (counts.lookup(color) ?? 0), color)) }
     order.sort()
-    let palette: Vec<u32> = []
-    for o in order { palette.push((o & 0xffff_ffff).to_u32()) }
+    let palette: Vec<u64> = []
+    for (_, color) in order { palette.push(color) }
     .Some(palette)
 }
 
 /// All channels of a pixel in one number, the first one lowest.
 @inline
-priv fn color_at(planes: Vec<Plane>, i: u64) -> u32 {
-    let out: u32 = 0
-    for c in 0..planes.len() { out |= planes[c].px[i].to_u32() << (8 * c.to_u32()) }
+priv fn color_at(planes: Vec<Plane>, i: u64) -> u64 {
+    let out: u64 = 0
+    for c in 0..planes.len() { out |= (planes[c].px[i] + 32_768).to_u64() << (16 * c.to_u32()) }
     out
 }
 
 @inline
-priv fn channel(color: u32, c: u64) -> i32 { ((color >> (8 * c.to_u32())) & 255).to_i32() }
+priv fn channel(color: u64, c: u64) -> i32 { ((color >> (16 * c.to_u32())) & 65_535).to_i32() - 32_768 }
 
 priv fn class_of(index: u32) -> u64 {
     let c: u64 = 0
@@ -68,7 +66,7 @@ priv fn class_of(index: u32) -> u64 {
 }
 
 /// Writes the palette as a plane with a row per channel, then the plane of indices into it.
-priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u32>, mut w: BitWriter) {
+priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, mut w: BitWriter) {
     let colors = palette.len()
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
@@ -125,7 +123,7 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u32>, mut w: BitWriter) {
     write_tree(tree, mut w)
 
     let tokens: Vec<u32> = []
-    let index_of = Map.new<u32, u32>()
+    let index_of = Map.new<u64, u32>()
     let entries: Vec<i32> = []
     for i in 0..colors { index_of.insert(palette[i], i.to_u32()) }
     for c in 0..planes.len() {

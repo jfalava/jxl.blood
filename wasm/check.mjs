@@ -41,6 +41,9 @@ function picture(w, h, { texture = 0, clear = false } = {}) {
   return { w, h, channels, pixels, file: png(w, h, channels, pixels) };
 }
 
+/** A color that slowly changes from pixel to pixel. */
+const wash = (x, y) => [x % 256, (y * 5) % 256, (x + y) % 256];
+
 /** An ICC profile with Display P3's primaries and one curve for all channels. */
 function profile(curve) {
   const fixed = (numbers) => {
@@ -234,6 +237,32 @@ for (const [w, h] of SIZES) {
   const score = decoded ? psnr(source, decoded) : 0;
   check("thin lines", problem ?? (score < 30.2 && `${score.toFixed(1)} dB, expected 30.2`));
   checkDecoder("thin lines", file, source, decoded);
+}
+
+// A page of letters, the same few again and again, above a picture. The letters cross groups, and are
+// stored apart from the blocks. Within blocks, they score 32.9 dB, and the files take 42 and 37 kB.
+for (const clear of [false, true]) {
+  const [w, h, channels] = [600, 300, clear ? 4 : 3];
+  const pixels = Buffer.alloc(w * h * channels, 255);
+  let seed = 1;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const letters = Array.from({ length: 30 }, () => Array.from({ length: 7 * 9 }, () => random(5)));
+  for (let i = 0; i < w * h; i++) pixels.set(Math.floor(i / w) < 272 ? [250, 245, 235] : wash(i % w, Math.floor(i / w)), i * channels);
+  for (let n = 0; n < 13 * 40; n++) {
+    letters[random(30)].forEach((ink, i) => {
+      const [x, y] = [(n % 40) * 14 + 14 + (i % 7), Math.floor(n / 40) * 20 + 10 + Math.floor(i / 7)];
+      if (ink < 2) pixels.set(ink ? [20, 30, 160] : [120, 125, 190], (y * w + x) * channels);
+    });
+  }
+  // Rounded corners.
+  if (clear) for (const at of [0, w - 1, (h - 1) * w, h * w - 1]) pixels[at * channels + 3] = 60;
+  const source = { w, h, channels, pixels };
+  const file = convert(module, png(w, h, channels, pixels));
+  const { decoded, problem } = decode(file, source);
+  const score = decoded ? psnr(source, decoded, { y1: 272 }) : 0;
+  const name = `letters${clear ? " with alpha" : ""}`;
+  check(name, problem ?? (score < 45 ? `${score.toFixed(1)} dB, expected 45` : file.length > 12_000 && `${file.length} bytes, expected 12000`));
+  checkDecoder(name, file, source, decoded);
 }
 
 // Drawings made of the same few shapes over and over, lossless. The color counts are described in

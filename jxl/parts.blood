@@ -1,0 +1,385 @@
+/// Finds small shapes on flat ground, such as the letters of a screenshot, and stores each different one
+/// once. After the idea of libjxl's enc_patch_dictionary.cc, but it compares exact colors.
+namespace jxl
+
+/// The longest side of a part.
+priv const MOST_SIDE: u64 = 128
+/// How often a part has to appear.
+priv const LEAST_USES: u64 = 1
+/// How far a color can be from the ground, in any of red, green and blue, and still count as ground.
+priv const GROUND_REACH: i32 = 8
+/// How many pixels around flat ground can count as ground.
+priv const GROUND_STEPS: u64 = 60
+/// How many pixels all parts need together, or storing them takes more than it saves.
+priv const LEAST_AREA: u64 = 256
+/// The longest side of the picture that holds the parts, which is one group.
+priv const PARTS_SIDE: u64 = 1024
+
+/// Marks a pixel as ground, whose color is in the low bits.
+priv const GROUND: u32 = 1 << 24
+/// Marks a pixel as belonging to a shape, whose number is in the low bits.
+priv const SHAPE: u32 = 1 << 31
+
+/// A shape: its colors row by row, with `GROUND` in the high bits, or 0 where it has no pixel.
+priv struct Part {
+    priv w: u64,
+    priv h: u64,
+    priv ground: u32,
+    priv colors: Vec<u32>,
+    /// Where it appears: `y << 32 | x`, in reading order.
+    priv places: Vec<u64>,
+    /// Where it is in the picture that holds all parts.
+    priv x0: u64,
+    priv y0: u64,
+}
+
+/// The parts of a picture, and the picture that holds them: how X, Y and B differ from the ground.
+pub struct Parts {
+    priv parts: Vec<Part>,
+    priv w: u64,
+    priv h: u64,
+    /// Y, then X, then how much more B has than Y, all in `steps` of X, Y and B.
+    priv planes: Vec<Plane>,
+    priv steps: [f32; 3],
+    /// For each group of the frame, the parts in it: which one, and where.
+    priv of_group: Vec<Vec<(u64, u64)>>,
+}
+
+@inline
+priv fn rgb_at(rgba: [u8], i: u64) -> u32 {
+    rgba[i * 4].to_u32() | rgba[i * 4 + 1].to_u32() << 8 | rgba[i * 4 + 2].to_u32() << 16
+}
+
+@inline
+priv fn is_near(a: u32, b: u32, reach: i32) -> bool {
+    for shift in [0u32, 8, 16] {
+        if ((a >> shift & 255).to_i32() - (b >> shift & 255).to_i32()).abs() > reach { return false }
+    }
+    true
+}
+
+/// Marks the ground: flat areas, and the pixels around them of about the same color. Returns nothing if
+/// less than a sixth of the picture is flat. Photos stay under that, even with an empty sky.
+priv fn find_ground(rgba: [u8], w: u64, h: u64) -> Option<Vec<u32>> {
+    let (across, down) = (w / 4, h / 4)
+    if across < 3 || down < 3 { return .None }
+    let flat = Vec.filled<bool>(across * down, false)
+    let cells: u64 = 0
+    for cy in 1..down - 1 {
+        for cx in 1..across - 1 {
+            let at = cy * 4 * w + cx * 4
+            let color = rgb_at(rgba, at)
+            let same_all = for i in 1..16u64 {
+                if rgb_at(rgba, at + i / 4 * w + i % 4) != color { break false }
+            } else { true }
+            if !same_all { continue }
+            // The first pixels of the cells around it, of which one can differ.
+            let others: u64 = 0
+            for i in 0..9u64 {
+                if rgb_at(rgba, at + i / 3 * 4 * w + i % 3 * 4 - 4 * w - 4) != color { others += 1 }
+            }
+            if others > 1 { continue }
+            flat[cy * across + cx] = true
+            cells += 1
+        }
+    }
+    if cells * 6 < across * down { return .None }
+
+    let marks = Vec.filled<u32>(w * h, 0)
+    let edge: Vec<u64> = []
+    for cy in 1..down - 1 {
+        for cx in 1..across - 1 {
+            let cell = cy * across + cx
+            if !flat[cell] { continue }
+            let at = cy * 4 * w + cx * 4
+            let mark = GROUND | rgb_at(rgba, at)
+            let inside = flat[cell - 1] && flat[cell + 1] && flat[cell - across] && flat[cell + across]
+                && flat[cell - across - 1] && flat[cell - across + 1] && flat[cell + across - 1] && flat[cell + across + 1]
+            for i in 0..16u64 {
+                marks[at + i / 4 * w + i % 4] = mark
+                if !inside { edge.push(at + i / 4 * w + i % 4) }
+            }
+        }
+    }
+    for _ in 0..GROUND_STEPS {
+        let next: Vec<u64> = []
+        for at in edge {
+            let mark = marks[at]
+            let (x, y) = (at % w, at / w)
+            for ny in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) {
+                for nx in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
+                    let n = ny * w + nx
+                    if marks[n] != 0 || !is_near(mark, rgb_at(rgba, n), GROUND_REACH) { continue }
+                    marks[n] = mark
+                    next.push(n)
+                }
+            }
+        }
+        edge = move next
+        if edge.len() == 0 { break }
+    }
+    .Some(marks)
+}
+
+/// The different shapes that stand on ground of one color, with every place they appear in.
+priv fn find_shapes(rgba: [u8], w: u64, h: u64, mut marks: Vec<u32>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let known = Map.new<u64, u64>()
+    let left: Vec<u64> = []
+    let mark = SHAPE
+    for start in 0..w * h {
+        if marks[start] != 0 { continue }
+        mark += 1
+        marks[start] = mark
+        left.push(start)
+        let (x0, x1) = (start % w, start % w)
+        let (y0, y1) = (start / w, start / w)
+        let ground: u32 = 0
+        let usable = true
+        while left.len() > 0 {
+            let at = left.pop() ?? 0
+            let (x, y) = (at % w, at / w)
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x)
+            y1 = std.num.max(y1, y)
+            for ny in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) {
+                for nx in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
+                    let n = ny * w + nx
+                    let m = marks[n]
+                    if m == 0 {
+                        marks[n] = mark
+                        left.push(n)
+                    } else if m < SHAPE {
+                        if ground == 0 { ground = m }
+                        if m != ground { usable = false }
+                    }
+                }
+            }
+        }
+        let (pw, ph) = (x1 - x0 + 1, y1 - y0 + 1)
+        if !usable || ground == 0 || pw > MOST_SIDE || ph > MOST_SIDE { continue }
+        let colors = Vec.with_capacity<u32>(pw * ph)
+        let key = mixed(mixed(ground.to_u64(), pw), ph)
+        for i in 0..pw * ph {
+            let at = (y0 + i / pw) * w + x0 + i % pw
+            let color = if marks[at] == mark { GROUND | rgb_at(rgba, at) } else { 0 }
+            colors.push(color)
+            key = mixed(key, color.to_u64())
+        }
+        if !is_drawn(colors, ground) { continue }
+        let place = y0 << 32 | x0
+        if known.lookup(key) is .Some(n) {
+            // Different shapes with the same key are too rare to handle: the later one isn't stored.
+            if out[n].w == pw && out[n].ground == ground && equal(out[n].colors, colors) { out[n].places.push(place) }
+        } else {
+            known.insert(key, out.len())
+            out.push(Part { w: pw, h: ph, ground, colors: move colors, places: [place], x0: 0, y0: 0 })
+        }
+    }
+    out
+}
+
+/// Whether a shape is worth storing exactly: small photos have too many colors, and specks at the edge of
+/// overexposed areas hardly differ from them.
+priv fn is_drawn(colors: Vec<u32>, ground: u32) -> bool {
+    let sorted: Vec<u32> = []
+    let stands_out = false
+    for c in colors {
+        if c == 0 { continue }
+        sorted.push(c)
+        if !is_near(c, ground, LEAST_CONTRAST) { stands_out = true }
+    }
+    if !stands_out { return false }
+    sorted.sort()
+    let different: u64 = 1
+    for i in 1..sorted.len() {
+        if sorted[i] != sorted[i - 1] { different += 1 }
+    }
+    different * COLOR_PIXELS <= sorted.len() + SPARE_COLORS
+}
+
+/// By how much some pixel of a shape has to differ from the ground.
+priv const LEAST_CONTRAST: i32 = 48
+/// A shape can have this many different colors, and one more for each few pixels.
+priv const SPARE_COLORS: u64 = 64
+priv const COLOR_PIXELS: u64 = 2
+
+priv fn equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn mixed(key: u64, v: u64) -> u64 {
+    let k = (key ^ v) * 0x9e37_79b9_7f4a_7c15
+    k ^ (k >> 32)
+}
+
+/// Finds the parts worth storing, and lays them out in a picture of their own, in rows of about equal
+/// height.
+priv fn find_parts(rgba: [u8], w: u64, h: u64, space: Space, distance: f32) -> Option<Parts> {
+    let .Some(marks) = find_ground(rgba, w, h) else { return .None }
+    let found = find_shapes(rgba, w, h, mut marks)
+    let order: Vec<u64> = []
+    let area: u64 = 0
+    let widest: u64 = 0
+    for i in 0..found.len() {
+        if found[i].places.len() < LEAST_USES { continue }
+        order.push((MOST_SIDE - found[i].h) << 48 | (MOST_SIDE - found[i].w) << 40 | i)
+        area += found[i].w * found[i].h
+        widest = std.num.max(widest, found[i].w)
+    }
+    if area < LEAST_AREA { return .None }
+    order.sort()
+    let side = std.num.clamp(std.f32.sqrt(area.to_f32() * 1.05).to_u64() + 1, widest, PARTS_SIDE)
+
+    let parts: Vec<Part> = []
+    let (x, y, row) = (0u64, 0u64, 0u64)
+    for o in order {
+        let p = std.mem.replace<Part>(mut found[o & 0xff_ffff_ffff], Part { w: 0, h: 0, ground: 0, colors: [], places: [], x0: 0, y0: 0 })
+        if x + p.w > side {
+            y += row
+            x = 0
+            row = 0
+        }
+        if y + p.h > PARTS_SIDE { break }
+        p.x0 = x
+        p.y0 = y
+        x += p.w
+        row = std.num.max(row, p.h)
+        parts.push(move p)
+    }
+    let out = Parts {
+        parts: move parts, w: side, h: y + row, planes: [], steps: part_steps(distance),
+        of_group: [],
+    }
+    for _ in 0..3 { out.planes.push(Plane { w: out.w, h: out.h, px: Vec.filled<i32>(out.w * out.h, 0) }) }
+    for p in out.parts {
+        let ground = xyb_of(space, p.ground)
+        for i in 0..p.colors.len() {
+            if p.colors[i] == 0 { continue }
+            let color = xyb_of(space, p.colors[i])
+            let at = (p.y0 + i / p.w) * out.w + p.x0 + i % p.w
+            let luma = round_away((color[1] - ground[1]) / out.steps[1])
+            out.planes[0].px[at] = luma
+            out.planes[1].px[at] = round_away((color[0] - ground[0]) / out.steps[0])
+            out.planes[2].px[at] = round_away((color[2] - ground[2]) / out.steps[2]) - luma
+        }
+    }
+    let across = (w + GROUP - 1) / GROUP
+    for _ in 0..across * ((h + GROUP - 1) / GROUP) { out.of_group.push([]) }
+    for n in 0..out.parts.len() {
+        let (pw, ph) = (out.parts[n].w, out.parts[n].h)
+        for place in out.parts[n].places {
+            let (px, py) = (place & 0xffff_ffff, place >> 32)
+            for gy in py / GROUP..(py + ph - 1) / GROUP + 1 {
+                for gx in px / GROUP..(px + pw - 1) / GROUP + 1 { out.of_group[gy * across + gx].push((n, place)) }
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// How finely to store X, Y and B. What gets lost ends up in the blocks.
+priv fn part_steps(distance: f32) -> [f32; 3] {
+    let luma = (1.0 + 80.0 * distance) / 4096.0
+    [as_half((1.0 + 92.0 * distance) / 65536.0 * 128.0) / 128.0, as_half(luma * 128.0) / 128.0, as_half(luma * 128.0) / 128.0]
+}
+
+/// Takes the parts out of a group that was just loaded.
+pub fn Parts.take_out(p: Parts, index: u64, mut g: Group) {
+    let (left, top) = (g.bx * 8, g.by * 8)
+    for (n, place) in p.of_group[index] {
+        let part = p.parts[n]
+        let (px, py) = (place & 0xffff_ffff, place >> 32)
+        for i in 0..part.colors.len() {
+            let (x, y) = (px + i % part.w, py + i / part.w)
+            if part.colors[i] == 0 || x < left || y < top || x >= left + GROUP || y >= top + GROUP { continue }
+            let from = (part.y0 + i / part.w) * p.w + part.x0 + i % part.w
+            let to = (y - top) * GROUP + x - left
+            let luma = p.planes[0].px[from]
+            g.px[to] -= p.planes[1].px[from].to_f32() * p.steps[0]
+            g.px[PLANE + to] -= luma.to_f32() * p.steps[1]
+            g.px[2 * PLANE + to] -= (p.planes[2].px[from] + luma).to_f32() * p.steps[2]
+        }
+    }
+}
+
+/// Writes the frame that holds the parts. It isn't shown.
+pub fn Parts.write_frame(p: Parts, alpha: bool, mut out: BitWriter) {
+    out.write(1, 0) // frame header with explicit fields
+    out.write(2, 2) // only for later frames
+    out.write(1, 1) // modular
+    out.write(2, 0) // no flags
+    out.write(2, 0) // no upsampling
+    if alpha { out.write(2, 0) } // nor of alpha
+    out.write(2, 3) // groups of 1024
+    out.write(1, 1) // its own size
+    write_extent(p.w, mut out)
+    write_extent(p.h, mut out)
+    out.write(2, PARTS_PLACE)
+    out.write(1, 1) // kept as X, Y and B
+    out.write(2, 0) // no name
+    write_filters(0, mut out)
+
+    let s = BitWriter.new()
+    s.write(1, 0) // own steps
+    for step in p.steps { s.write(16, half_bits(step * 128.0)) }
+    s.write(1, 0) // no shared tree
+    let planes = p.planes.clone()
+    if alpha { planes.push(Plane { w: p.w, h: p.h, px: Vec.filled<i32>(p.w * p.h, 0) }) }
+    write_picture(move planes, false, mut s)
+    write_sections([move s], mut out)
+}
+
+/// Which of the four places for stored frames it goes to.
+priv const PARTS_PLACE: u64 = 3
+
+/// Writes where the parts go, for the frame that uses them.
+pub fn Parts.write_places(p: Parts, alpha: bool, mut w: BitWriter) {
+    let tokens: Vec<u32> = [word(0, p.parts.len().to_u32())]
+    for part in p.parts {
+        tokens.push(word(1, PARTS_PLACE.to_u32()))
+        tokens.push(word(3, part.x0.to_u32()))
+        tokens.push(word(3, part.y0.to_u32()))
+        tokens.push(word(2, part.w.to_u32() - 1))
+        tokens.push(word(2, part.h.to_u32() - 1))
+        tokens.push(word(7, part.places.len().to_u32() - 1))
+        let (x, y) = (0i32, 0i32)
+        for i in 0..part.places.len() {
+            let to_x = (part.places[i] & 0xffff_ffff).to_i32()
+            let to_y = (part.places[i] >> 32).to_i32()
+            if i == 0 {
+                tokens.push(word(4, to_x.to_u32()))
+                tokens.push(word(4, to_y.to_u32()))
+            } else {
+                tokens.push(word(6, pack_signed(to_x - x)))
+                tokens.push(word(6, pack_signed(to_y - y)))
+            }
+            x = to_x
+            y = to_y
+            tokens.push(word(5, 2)) // added to the color
+            if alpha { tokens.push(word(5, 0)) } // and alpha stays
+        }
+    }
+    w.write(1, 0) // no LZ77
+    write_coded(tokens, 10, mut w)
+}
+
+/// The bits of a positive number with 5 bits of exponent and 10 of mantissa.
+priv fn half_bits(v: f32) -> u64 {
+    let exponent = std.num.clamp(std.f32.floor(std.f32.log2(v)), -14.0, 15.0)
+    let mantissa = (v / std.f32.exp2(exponent) * 1024.0 + 0.5).to_u64()
+    // A mantissa that rounds up to 2 carries over into the exponent.
+    ((exponent + 14.0).to_u64() << 10) + mantissa
+}
+
+/// The value that those bits stand for.
+priv fn as_half(v: f32) -> f32 {
+    let bits = half_bits(v)
+    (1024 + bits % 1024).to_f32() / 1024.0 * std.f32.exp2((bits / 1024).to_f32() - 15.0)
+}

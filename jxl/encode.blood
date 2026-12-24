@@ -70,7 +70,7 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
     let sections: Vec<BitWriter> = []
     if w <= EXACT_GROUP && h <= EXACT_GROUP {
         global.write(1, 0) // no shared tree
-        write_picture(group_planes(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), mut global)
+        write_picture(group_planes(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), true, mut global)
         sections.push(move global)
     } else {
         // A shared tree of one leaf, which only the empty sub-image refers to.
@@ -88,7 +88,7 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
         for gy in 0..(h + EXACT_GROUP - 1) / EXACT_GROUP {
             for gx in 0..(w + EXACT_GROUP - 1) / EXACT_GROUP {
                 let s = BitWriter.new()
-                write_picture(group_planes(rgba, w, h, EXACT_GROUP, gx, gy, 0, if alpha { 4 } else { 3 }), mut s)
+                write_picture(group_planes(rgba, w, h, EXACT_GROUP, gx, gy, 0, if alpha { 4 } else { 3 }), true, mut s)
                 sections.push(move s)
             }
         }
@@ -118,11 +118,13 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let weights = weights()
     let plan = new_plan(w, h)
     let g = new_group()
+    let parts = find_parts(rgba, w, h, space, distance)
+    if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
     // One setting for the whole image, so every group has to be seen before the first is coded.
     let blue = BlueEdges { step: 0.0, exposed: 0.0 }
     for i in 0..group_count(plan) {
-        load_group(rgba, w, h, space, plan, i, mut g)
+        load_group(rgba, w, h, space, parts, plan, i, mut g)
         find_blue_edges(g, mut blue)
     }
     let p = params(distance, b_scale_for(blue))
@@ -134,7 +136,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let ac: Vec<Vec<Vec<u32>>> = [[]]
     if grouped && !alpha { ac.push([]) }
     for i in 0..group_count(plan) {
-        load_group(rgba, w, h, space, plan, i, mut g)
+        load_group(rgba, w, h, space, parts, plan, i, mut g)
         measure(mut g, distance)
         plan_group(g, weights.inverse, p, mut plan)
         code_group(g, weights, p, mut plan, mut ac)
@@ -155,7 +157,9 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let ac_codes: Vec<Codes> = []
     for streams in ac { ac_codes.push(codes_for(streams, 64)) }
     let sections: Vec<BitWriter> = []
-    let global = dc_global(p, dc.len(), dc_codes)
+    let global = BitWriter.new()
+    if parts is .Some(found) { found.write_places(alpha, mut global) }
+    write_dc_global(p, dc.len(), dc_codes, mut global)
     if alpha {
         if grouped { write_empty(mut global) } else { write_planes(group_planes(rgba, w, h, GROUP, 0, 0, 3, 4), false, std.u64.MAX, mut global) }
     }
@@ -173,7 +177,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
         }
     }
 
-    write_lossy_header(p, ac.len(), alpha, mut out)
+    write_lossy_header(p, ac.len(), alpha, parts is .Some(_), mut out)
     write_sections(move sections, mut out)
 }
 
@@ -237,12 +241,12 @@ priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, co
     w.write(1, 1) // default color transform
 }
 
-priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, mut w: BitWriter) {
+priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, mut w: BitWriter) {
     w.write(1, 0) // frame header with explicit fields
     w.write(2, 0) // regular frame
     w.write(1, 0) // VarDCT
     w.write(2, 2) // flags follow, minus 17
-    w.write(8, 128 - 17) // no smoothing of block means
+    w.write(8, 128 - 17 + (if parts { 2 } else { 0 })) // no smoothing of block means, and maybe parts to add
     w.write(2, 0) // no upsampling
     if alpha { w.write(2, 0) } // nor of alpha
     w.write(3, p.x_scale.to_u64())
@@ -262,12 +266,28 @@ priv fn write_frame_end(epf_iters: u32, alpha: bool, mut w: BitWriter) {
     if alpha { w.write(2, 0) } // alpha too
     w.write(1, 1) // last frame
     w.write(2, 0) // no name
+    write_filters(epf_iters, mut w)
+}
+
+/// The very last fields.
+priv fn write_filters(epf_iters: u32, mut w: BitWriter) {
     w.write(1, 0) // loop filter with explicit fields
     w.write(1, 0) // no gaborish
     w.write(2, epf_iters.to_u64())
     if epf_iters > 0 { w.write(3, 0) } // default sharpness, weights and sigma
     w.write(2, 0) // no loop filter extensions
     w.write(2, 0) // no frame extensions
+}
+
+/// A side of a frame with its own size.
+priv fn write_extent(n: u64, mut w: BitWriter) {
+    if n < 256 {
+        w.write(2, 0)
+        w.write(8, n)
+    } else {
+        w.write(2, 1)
+        w.write(11, n - 256)
+    }
 }
 
 priv fn write_sizes(sections: Vec<BitWriter>, mut w: BitWriter) {
@@ -299,8 +319,7 @@ priv const BLOCK_CONTEXTS: [u8; 39] = [
     2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3,
 ]
 
-priv fn dc_global(p: Params, dc_groups: u64, codes: Codes) -> BitWriter {
-    let w = BitWriter.new()
+priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWriter) {
     w.write(1, 1) // default DC weights
     let scale = p.global_scale.to_u64()
     if scale < 2049 {
@@ -344,7 +363,6 @@ priv fn dc_global(p: Params, dc_groups: u64, codes: Codes) -> BitWriter {
     write_tree(tokens, mut w)
     w.write(1, 0) // no LZ77
     write_codes(codes, identity(45), mut w)
-    w
 }
 
 priv fn identity(n: u64) -> Vec<u8> {

@@ -47,9 +47,33 @@ priv fn cube_root(v: simd<f32, 8>) -> simd<f32, 8> {
 priv const BIAS: f32 = 0.0037930733
 priv const BIAS_ROOT: f32 = 0.1559542
 
+/// Turns light into X, Y and B.
+@inline(always)
+priv fn to_xyb(mix: [f32; 9], red: simd<f32, 8>, green: simd<f32, 8>, blue: simd<f32, 8>) -> [simd<f32, 8>; 3] {
+    // Colors far outside sRGB can come out below zero. `cube_root` needs more than zero.
+    let least = splat(1.0e-30)
+    let l = std.simd.f32x8.max(red * splat(mix[0]) + green * splat(mix[1]) + blue * splat(mix[2]) + splat(BIAS), least)
+    let m = std.simd.f32x8.max(red * splat(mix[3]) + green * splat(mix[4]) + blue * splat(mix[5]) + splat(BIAS), least)
+    let s = std.simd.f32x8.max(red * splat(mix[6]) + green * splat(mix[7]) + blue * splat(mix[8]) + splat(BIAS), least)
+    let lr = cube_root(l) - splat(BIAS_ROOT)
+    let mr = cube_root(m) - splat(BIAS_ROOT)
+    [(lr - mr) * splat(0.5), (lr + mr) * splat(0.5), cube_root(s) - splat(BIAS_ROOT)]
+}
+
+/// X, Y and B of one color, with red in the lowest byte, then green and blue.
+priv fn xyb_of(space: Space, color: u32) -> [f32; 3] {
+    let red = space.linear[(color & 255).to_u64()]
+    let green = space.linear[256 + (color >> 8 & 255).to_u64()]
+    let blue = space.linear[512 + (color >> 16 & 255).to_u64()]
+    let out = to_xyb(space.mix, splat(red), splat(green), splat(blue))
+    [out[0].to_array()[0], out[1].to_array()[0], out[2].to_array()[0]]
+}
+
 /// Fills `g` with the pixels of group `index`, repeating the last row and column of the image up
 /// to whole blocks.
-priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, plan: Plan, index: u64, mut g: Group) {
+///
+/// `parts` are taken out.
+priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, parts: Option<Parts>, plan: Plan, index: u64, mut g: Group) {
     let across = (plan.bw + SIDE - 1) / SIDE
     g.bx = index % across * SIDE
     g.by = index / across * SIDE
@@ -71,22 +95,12 @@ priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, plan: Plan, index: 
                 gr[i] = linear[256 + rgba[at + 1].to_u64()]
                 b[i] = linear[512 + rgba[at + 2].to_u64()]
             }
-            let red = std.simd.f32x8.from_array(r)
-            let green = std.simd.f32x8.from_array(gr)
-            let blue = std.simd.f32x8.from_array(b)
-            // Colors far outside sRGB can come out below zero. `cube_root` needs more than zero.
-            let least = splat(1.0e-30)
-            let l = std.simd.f32x8.max(red * splat(mix[0]) + green * splat(mix[1]) + blue * splat(mix[2]) + splat(BIAS), least)
-            let m = std.simd.f32x8.max(red * splat(mix[3]) + green * splat(mix[4]) + blue * splat(mix[5]) + splat(BIAS), least)
-            let s = std.simd.f32x8.max(red * splat(mix[6]) + green * splat(mix[7]) + blue * splat(mix[8]) + splat(BIAS), least)
-            let lr = cube_root(l) - splat(BIAS_ROOT)
-            let mr = cube_root(m) - splat(BIAS_ROOT)
+            let out = to_xyb(mix, std.simd.f32x8.from_array(r), std.simd.f32x8.from_array(gr), std.simd.f32x8.from_array(b))
             let at = y * GROUP + bx * 8
-            std.simd.f32x8.store_slice((lr - mr) * splat(0.5), mut g.px, at)
-            std.simd.f32x8.store_slice((lr + mr) * splat(0.5), mut g.px, PLANE + at)
-            std.simd.f32x8.store_slice(cube_root(s) - splat(BIAS_ROOT), mut g.px, 2 * PLANE + at)
+            for c in 0..3u64 { std.simd.f32x8.store_slice(out[c], mut g.px, c * PLANE + at) }
         }
     }
+    if parts is .Some(p) { p.take_out(index, mut g) }
 }
 
 priv const LN2: f32 = 0.6931472
