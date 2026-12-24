@@ -2,7 +2,7 @@
 /// After libjxl-tiny's enc_group.cc and enc_ac_strategy.cc.
 namespace jxl
 
-/// Everything that depends only on the distance.
+/// Everything that depends only on the distance, and how sharp the image's blue is.
 @derive(Copy)
 priv struct Params {
     priv distance: f32,
@@ -11,11 +11,13 @@ priv struct Params {
     /// `global_scale` as a fraction, and the resulting DC step.
     priv scale: f32,
     priv scale_dc: f32,
+    /// How finely to quantize X and B: the step shrinks by 1.25 for each one above 2.
     priv x_scale: u32,
+    priv b_scale: u32,
     priv epf_iters: u32,
 }
 
-priv fn params(distance: f32) -> Params {
+priv fn params(distance: f32, b_scale: u32) -> Params {
     let bent = 2.9 * std.f32.pow(distance / 2.9, 0.57)
     let dc = std.num.min(1.12 / std.num.clamp(bent, 0.5 * distance, distance), 50.0)
     let wanted = std.num.clamp(65536.0 * 0.8 / (distance * 5.0), 1.0, 32768.0).to_u32()
@@ -30,7 +32,7 @@ priv fn params(distance: f32) -> Params {
     if distance >= 0.7 { epf_iters += 1 }
     if distance >= 1.5 { epf_iters += 1 }
     if distance >= 4.0 { epf_iters += 1 }
-    Params { distance, global_scale, quant_dc, scale, scale_dc: quant_dc.to_f32() * scale, x_scale, epf_iters }
+    Params { distance, global_scale, quant_dc, scale, scale_dc: quant_dc.to_f32() * scale, x_scale, b_scale, epf_iters }
 }
 
 /// What the DC groups code later, for the whole image.
@@ -50,6 +52,8 @@ priv struct Plan {
 }
 
 priv const COVERED: u8 = 255
+
+priv fn group_count(plan: Plan) -> u64 { ((plan.bw + SIDE - 1) / SIDE) * ((plan.bh + SIDE - 1) / SIDE) }
 
 priv fn new_plan(w: u64, h: u64) -> Plan {
     let bw = (w + 7) / 8
@@ -212,6 +216,7 @@ priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut
     let nonzeros = [[0u32; 3072]; 2]
     let blocks = plan.bw * plan.bh
     let x_boost = std.f32.pow(1.25, p.x_scale.to_f32() - 2.0)
+    let b_boost = std.f32.pow(1.25, p.b_scale.to_f32() - 2.0)
     let coeffs = [[0.0f32; 128]; 3]
     let quantized = [[0.0f32; 128]; 3]
     for row in 0..g.bh {
@@ -243,7 +248,7 @@ priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut
                 coeffs[2][i] -= fb * y
             }
             quantize(coeffs[0], inverse, shape, 0, step * x_boost, mut quantized[0])
-            quantize(coeffs[2], inverse, shape, 2, step, mut quantized[2])
+            quantize(coeffs[2], inverse, shape, 2, step * b_boost, mut quantized[2])
 
             for n in 0..ac.len() {
                 for c in [1u64, 0, 2] {

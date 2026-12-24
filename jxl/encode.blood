@@ -106,9 +106,17 @@ priv fn group_planes(rgba: [u8], w: u64, h: u64, gx: u64, gy: u64, c0: u64, c1: 
 
 /// Appends a frame of quantized DCT coefficients.
 priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, alpha: bool, mut out: BitWriter) {
-    let p = params(distance)
     let inverse = inverse_weights()
     let plan = new_plan(w, h)
+    let g = new_group()
+
+    // One setting for the whole image, so every group has to be seen before the first is coded.
+    let blue = BlueEdges { step: 0.0, exposed: 0.0 }
+    for i in 0..group_count(plan) {
+        load_group(rgba, w, h, space, plan, i, mut g)
+        find_blue_edges(g, mut blue)
+    }
+    let p = params(distance, b_scale_for(blue))
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
     // With alpha, two passes would show nothing until the second: libjxl draws no preview once
@@ -116,26 +124,15 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let grouped = w > GROUP || h > GROUP
     let ac: Vec<Vec<Vec<u32>>> = [[]]
     if grouped && !alpha { ac.push([]) }
-    let g = new_group()
-    let by: u64 = 0
-    while by < plan.bh {
-        let bx: u64 = 0
-        while bx < plan.bw {
-            g.bx = bx
-            g.by = by
-            g.bw = std.num.min(SIDE, plan.bw - bx)
-            g.bh = std.num.min(SIDE, plan.bh - by)
-            load_group(rgba, w, h, space, mut g)
-            measure(mut g, distance)
-            plan_group(g, inverse, p, mut plan)
-            code_group(g, inverse, p, mut plan, mut ac)
-            bx += SIDE
-        }
-        by += SIDE
+    for i in 0..group_count(plan) {
+        load_group(rgba, w, h, space, plan, i, mut g)
+        measure(mut g, distance)
+        plan_group(g, inverse, p, mut plan)
+        code_group(g, inverse, p, mut plan, mut ac)
     }
 
     let dc: Vec<Vec<u32>> = []
-    by = 0
+    let by: u64 = 0
     while by < plan.bh {
         let bx: u64 = 0
         while bx < plan.bw {
@@ -240,7 +237,7 @@ priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, mut w: BitWriter
     w.write(2, 0) // no upsampling
     if alpha { w.write(2, 0) } // nor of alpha
     w.write(3, p.x_scale.to_u64())
-    w.write(3, 2) // B scale
+    w.write(3, p.b_scale.to_u64())
     w.write(2, passes - 1)
     if passes == 2 {
         w.write(2, 0) // neither marked as enough for a smaller picture

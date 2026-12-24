@@ -152,6 +152,17 @@ for (const [w, h] of SIZES) {
   check("70% of a file", problem ?? (worst < PARTIAL_FLOOR && `worst tile ${worst.toFixed(1)} dB, expected ${PARTIAL_FLOOR}`));
 }
 
+// Rings of pure blue on black. Without finer steps for blue they score 22.9 dB, with them 23.7.
+{
+  const [w, h] = [128, 128];
+  const pixels = Buffer.alloc(w * h * 3);
+  for (let i = 0; i < w * h; i++) pixels[i * 3 + 2] = Math.hypot((i % w) - 64, Math.floor(i / w) - 64) % 9 < 3 ? 255 : 0;
+  const source = { w, h, channels: 3, pixels };
+  const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
+  const score = decoded ? psnr(source, decoded, { c0: 2 }) : 0;
+  check("blue edges", problem ?? (score < 23.3 && `${score.toFixed(1)} dB, expected 23.3`));
+}
+
 // Display P3, which has a name in the file, and its primaries with a curve that needs the profile
 // stored. The sRGB values expected for the color 200, 100, 50 are Little CMS's; reading it as sRGB is 15 off.
 for (const [name, curve, expected] of [

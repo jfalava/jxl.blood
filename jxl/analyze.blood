@@ -47,9 +47,14 @@ priv fn cube_root(v: simd<f32, 8>) -> simd<f32, 8> {
 priv const BIAS: f32 = 0.0037930733
 priv const BIAS_ROOT: f32 = 0.1559542
 
-/// Fills `g` with the pixels of the group at block (`g.bx`, `g.by`), repeating the last row and
-/// column of the image up to whole blocks.
-priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, mut g: Group) {
+/// Fills `g` with the pixels of group `index`, repeating the last row and column of the image up
+/// to whole blocks.
+priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, plan: Plan, index: u64, mut g: Group) {
+    let across = (plan.bw + SIDE - 1) / SIDE
+    g.bx = index % across * SIDE
+    g.by = index / across * SIDE
+    g.bw = std.num.min(SIDE, plan.bw - g.bx)
+    g.bh = std.num.min(SIDE, plan.bh - g.by)
     let linear = space.linear
     let mix = space.mix
     let x0 = g.bx * 8
@@ -105,6 +110,52 @@ priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
     for x in 0..w { out[x + 1] = px[at + x] }
     out[w + 1] = px[at + w - 1]
     out
+}
+
+/// The sharpest edges in blue, which the eye model misses. After libjxl's enc_frame.cc.
+@derive(Copy)
+priv struct BlueEdges {
+    /// Largest change of B minus Y between neighbors.
+    priv step: f32,
+    /// Largest change of B where Y does little to hide it, times how far B stands out.
+    priv exposed: f32,
+}
+
+priv fn find_blue_edges(g: Group, mut found: BlueEdges) {
+    let step = splat(found.step)
+    let exposed = splat(found.exposed)
+    let w = g.bw * 8
+    for y in 0..g.bh * 8 {
+        let at = y * GROUP
+        let up = (if y > 0 { y - 1 } else { y }) * GROUP
+        let luma = padded_row(g.px, PLANE + at, w)
+        let blue = padded_row(g.px, 2 * PLANE + at, w)
+        for bx in 0..g.bw {
+            let x = bx * 8
+            let l = std.simd.f32x8.load_slice(luma, x + 1)
+            let b = std.simd.f32x8.load_slice(blue, x + 1)
+            let b_left = std.simd.f32x8.load_slice(blue, x)
+            let b_up = std.simd.f32x8.load_slice(g.px, 2 * PLANE + up + x)
+            let gap = b - l
+            step = std.simd.f32x8.max(step, std.simd.f32x8.abs(gap - (b_left - std.simd.f32x8.load_slice(luma, x))))
+            step = std.simd.f32x8.max(step, std.simd.f32x8.abs(gap - (b_up - std.simd.f32x8.load_slice(g.px, PLANE + up + x))))
+            let change = std.simd.f32x8.abs(b - b_left) + std.simd.f32x8.abs(b - b_up)
+            exposed = std.simd.f32x8.max(exposed, (b - l * splat(1.2)) * change)
+        }
+    }
+    let steps = step.to_array()
+    let exposures = exposed.to_array()
+    for i in 0..8 {
+        found.step = std.num.max(found.step, steps[i])
+        found.exposed = std.num.max(found.exposed, exposures[i])
+    }
+}
+
+/// For `Params.b_scale`.
+priv fn b_scale_for(found: BlueEdges) -> u32 {
+    if found.step <= 0.28 { return 2 }
+    let scale: u32 = if found.step > 0.38 { 4 } else if found.step > 0.33 { 3 } else { 2 }
+    if found.exposed >= 0.13 { scale + 1 } else { scale }
 }
 
 /// Fills `g.field` and `g.masking` from local contrast.
