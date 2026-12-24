@@ -9,8 +9,9 @@ import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
 import { convert } from "./convert.mjs";
 
-// Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048).
-const SIZES = [[1, 1], [1, 9], [9, 1], [16, 16], [63, 65], [65, 63], [256, 256], [257, 255], [255, 257], [513, 300], [2048, 40], [2049, 40], [40, 2049]];
+// Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
+// have groups of 1024 and DC groups of 8192.
+const SIZES = [[1, 1], [1, 9], [9, 1], [16, 16], [63, 65], [65, 63], [256, 256], [257, 255], [255, 257], [513, 300], [2048, 40], [2049, 40], [40, 2049], [1024, 9], [1025, 9], [9, 8193]];
 // Each quality with the lowest PSNR to accept, about 1 dB under what libjxl-tiny's C++ encoder
 // scores on the hardest of these pictures (16x16, mostly a hard blue edge). 100 is lossless.
 const QUALITIES = [[100, Infinity], [95, 28], [90, 26], [50, 23], [0, 17]];
@@ -196,6 +197,29 @@ for (const [w, h] of SIZES) {
   const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
   const score = decoded ? psnr(source, decoded) : 0;
   check("thin lines", problem ?? (score < 30.2 && `${score.toFixed(1)} dB, expected 30.2`));
+}
+
+// Drawings made of the same few shapes over and over, lossless. The color counts are described in
+// different ways. With a palette and copies the files take 26, 68 and 76 kB, without either 599, 1178
+// and 898.
+for (const [colors, channels, limit] of [[2, 3, 30_000], [300, 4, 80_000], [4000, 3, 90_000]]) {
+  const [w, h] = [1100, 300];
+  let seed = 1;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const palette = Array.from({ length: colors }, () => [random(256), random(256), random(256), random(256)]);
+  const shapes = Array.from({ length: 40 }, () => Array.from({ length: 150 }, () => (random(3) ? 0 : random(colors))));
+  const text = Array.from({ length: 110 * 20 }, () => shapes[random(40)]);
+  const pixels = Buffer.alloc(w * h * channels);
+  for (let i = 0; i < w * h; i++) {
+    const [x, y] = [i % w, Math.floor(i / w)];
+    const color = palette[text[Math.floor(y / 15) * 110 + Math.floor(x / 10)][(y % 15) * 10 + (x % 10)]];
+    pixels.set(color.slice(0, channels), i * channels);
+  }
+  const source = { w, h, channels, pixels };
+  const file = convert(module, png(w, h, channels, pixels), { quality: 100 });
+  const { decoded, problem } = decode(file, source);
+  const exact = decoded && psnr(source, decoded, { c1: channels }) === Infinity;
+  check(`${colors} colors`, problem ?? (!exact ? "pixels changed" : file.length > limit && `${file.length} bytes, expected ${limit}`));
 }
 
 // Display P3, which has a name in the file, and its primaries with a curve that needs the profile

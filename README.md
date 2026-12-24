@@ -84,8 +84,9 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
   made of lookup tables.
 - At the same visual quality, files are larger than those of libjxl's `cjxl` at its default effort. In
   my tests that was about 7% for photos and 19% for screenshots. Text drawings came out level.
-- Lossless mode has no palette or repeat matching, so lossless WebP is about half the size for flat
-  screenshots. Photos come out smaller than PNG.
+- Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
+  23% larger, and 9% smaller in total.
+- Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
 
 ## Test
 

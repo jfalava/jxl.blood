@@ -4,6 +4,8 @@ namespace jxl
 
 /// Blocks per side of a DC group.
 priv const DC_SIDE: u64 = 256
+/// Pixels per side of a group when they are kept exact.
+priv const EXACT_GROUP: u64 = 1024
 
 @derive(Eq, Show, Copy)
 pub enum Error {
@@ -59,32 +61,34 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
     out.write(1, 0) // not YCbCr
     out.write(2, 0) // no upsampling
     if alpha { out.write(2, 0) } // nor of alpha
-    out.write(2, 1) // groups of 256
+    out.write(2, 3) // groups of 1024
     out.write(2, 0) // one pass
     write_frame_end(0, alpha, mut out)
 
     let global = BitWriter.new()
     global.write(1, 1) // default DC weights
     let sections: Vec<BitWriter> = []
-    if w <= GROUP && h <= GROUP {
+    if w <= EXACT_GROUP && h <= EXACT_GROUP {
         global.write(1, 0) // no shared tree
-        write_planes(group_planes(rgba, w, h, 0, 0, 0, if alpha { 4 } else { 3 }), true, mut global)
+        write_picture(group_planes(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), mut global)
         sections.push(move global)
     } else {
         // A shared tree of one leaf, which only the empty sub-image refers to.
         global.write(1, 1)
-        write_tree([word(1, 0), word(2, ZERO), word(3, 0), word(4, 0), word(5, 0)], mut global)
+        let leaf: Vec<u32> = []
+        write_leaf(ZERO, 0, mut leaf)
+        write_tree(leaf, mut global)
         global.write(1, 0) // no LZ77
-        write_codes(codes_for([], 1), identity(1), mut global)
+        write_coded([], 1, mut global)
         write_empty(mut global)
         sections.push(move global)
         // DC groups, then the AC global section.
-        let side = DC_SIDE * 8
+        let side = EXACT_GROUP * 8
         for _ in 0..((w + side - 1) / side) * ((h + side - 1) / side) + 1 { sections.push(BitWriter.new()) }
-        for gy in 0..(h + GROUP - 1) / GROUP {
-            for gx in 0..(w + GROUP - 1) / GROUP {
+        for gy in 0..(h + EXACT_GROUP - 1) / EXACT_GROUP {
+            for gx in 0..(w + EXACT_GROUP - 1) / EXACT_GROUP {
                 let s = BitWriter.new()
-                write_planes(group_planes(rgba, w, h, gx, gy, 0, if alpha { 4 } else { 3 }), true, mut s)
+                write_picture(group_planes(rgba, w, h, EXACT_GROUP, gx, gy, 0, if alpha { 4 } else { 3 }), mut s)
                 sections.push(move s)
             }
         }
@@ -93,11 +97,11 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
 }
 
 /// Channels `c0..c1` of the pixels in one group.
-priv fn group_planes(rgba: [u8], w: u64, h: u64, gx: u64, gy: u64, c0: u64, c1: u64) -> Vec<Plane> {
-    let x0 = gx * GROUP
-    let y0 = gy * GROUP
-    let pw = std.num.min(GROUP, w - x0)
-    let ph = std.num.min(GROUP, h - y0)
+priv fn group_planes(rgba: [u8], w: u64, h: u64, side: u64, gx: u64, gy: u64, c0: u64, c1: u64) -> Vec<Plane> {
+    let x0 = gx * side
+    let y0 = gy * side
+    let pw = std.num.min(side, w - x0)
+    let ph = std.num.min(side, h - y0)
     let planes: Vec<Plane> = []
     for c in c0..c1 {
         let px = Vec.with_capacity<i32>(pw * ph)
@@ -153,7 +157,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let sections: Vec<BitWriter> = []
     let global = dc_global(p, dc.len(), dc_codes)
     if alpha {
-        if grouped { write_empty(mut global) } else { write_planes(group_planes(rgba, w, h, 0, 0, 3, 4), false, mut global) }
+        if grouped { write_empty(mut global) } else { write_planes(group_planes(rgba, w, h, GROUP, 0, 0, 3, 4), false, std.u64.MAX, mut global) }
     }
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
@@ -163,7 +167,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
             let s = coded(ac[n][k], ac_codes[n])
             if alpha && grouped {
                 let across = (w + GROUP - 1) / GROUP
-                write_planes(group_planes(rgba, w, h, k % across, k / across, 3, 4), false, mut s)
+                write_planes(group_planes(rgba, w, h, GROUP, k % across, k / across, 3, 4), false, std.u64.MAX, mut s)
             }
             sections.push(move s)
         }

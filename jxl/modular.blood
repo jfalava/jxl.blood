@@ -14,11 +14,15 @@ priv const ERROR_STEPS: [i32; 33] = [
 
 /// Properties a tree can split on, and the predictors its leaves use.
 priv const CHANNEL: u32 = 0
+priv const TOP: u32 = 6
+priv const LEFT: u32 = 7
 priv const ERROR: u32 = 15
 priv const ZERO: u32 = 0
+priv const GRADIENT: u32 = 5
 priv const WEIGHTED: u32 = 6
 
-/// A tree node still to write: channels `c0..c1`, and which of the split points apply.
+/// A tree node still to write: which channels it covers, and which split points still apply. In a
+/// palette's tree, the classes of the left and the top neighbor.
 @derive(Copy)
 priv struct Branch { priv c0: u64, priv c1: u64, priv s0: u64, priv s1: u64 }
 
@@ -32,8 +36,8 @@ priv fn write_empty(mut w: BitWriter) {
 }
 
 /// Writes planes of equal size as one sub-image. With `color`, the first three are red, green and
-/// blue, and are stored as differences.
-priv fn write_planes(move planes: Vec<Plane>, color: bool, mut w: BitWriter) {
+/// blue, and are stored as differences. `rival` is as for `write_values`.
+priv fn write_planes(move planes: Vec<Plane>, color: bool, rival: u64, mut w: BitWriter) {
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
     if color {
@@ -79,11 +83,7 @@ priv fn write_planes(move planes: Vec<Plane>, color: bool, mut w: BitWriter) {
             queue.push(Branch { c0: b.c0, c1: b.c1, s0: b.s0, s1: mid })
             continue
         }
-        tree.push(word(1, 0)) // a leaf
-        tree.push(word(2, if flat { ZERO } else { WEIGHTED }))
-        tree.push(word(3, if flat { pack_signed(planes[b.c0].px[0]) } else { 0 }))
-        tree.push(word(4, 0)) // steps of 1
-        tree.push(word(5, 0))
+        write_leaf(if flat { ZERO } else { WEIGHTED }, if flat { planes[b.c0].px[0] } else { 0 }, mut tree)
         contexts[b.c0 * 34 + b.s0] = leaves
         leaves += 1
     }
@@ -98,12 +98,50 @@ priv fn write_planes(move planes: Vec<Plane>, color: bool, mut w: BitWriter) {
             code_weighted(planes[c], steps, of_plane, mut tokens)
         }
     }
-    let histograms = Vec.filled<Histogram>(leaves.to_u64(), no_counts())
+    write_values(tokens, leaves.to_u64(), planes[0].w, if is_repetitive(tokens) { rival } else { 0 }, mut w)
+}
+
+/// Writes the values of a sub-image after their codes. If they take fewer than `rival` bytes, tries
+/// to make them smaller still, with copies in place of runs that repeat earlier ones.
+priv fn write_values(tokens: Vec<u32>, contexts: u64, width: u64, rival: u64, mut w: BitWriter) {
+    let plain = BitWriter.new()
+    plain.write(1, 0) // no LZ77
+    write_coded(tokens, contexts, mut plain)
+    if plain.bytes.len() < rival {
+        let copied = BitWriter.new()
+        write_copy_header(mut copied)
+        write_coded(with_copies(tokens, width, contexts), contexts + 1, mut copied)
+        if copied.bytes.len() < plain.bytes.len() { plain = move copied }
+    }
+    w.append(plain)
+}
+
+/// Whether three in four values equal the one before. Photos stay under that: copies would make them
+/// up to 2% smaller, but the search takes several times as long as everything else.
+priv fn is_repetitive(tokens: Vec<u32>) -> bool {
+    let equal: u64 = 0
+    for i in 1..tokens.len() {
+        if same(tokens[i], tokens[i - 1]) { equal += 1 }
+    }
+    equal * 4 >= tokens.len() * 3
+}
+
+/// Writes the codes for some tokens, then the tokens.
+priv fn write_coded(tokens: Vec<u32>, contexts: u64, mut w: BitWriter) {
+    let histograms = Vec.filled<Histogram>(contexts, no_counts())
     count_tokens(tokens, mut histograms)
     let codes = build_codes(mut histograms)
-    w.write(1, 0) // no LZ77
-    write_codes(codes, identity(leaves.to_u64()), mut w)
+    write_codes(codes, identity(contexts), mut w)
     write_tokens(tokens, codes, mut w)
+}
+
+/// A leaf that predicts `value`, plus what `predictor` says.
+priv fn write_leaf(predictor: u32, value: i32, mut tree: Vec<u32>) {
+    tree.push(word(1, 0)) // a leaf
+    tree.push(word(2, predictor))
+    tree.push(word(3, pack_signed(value)))
+    tree.push(word(4, 0)) // steps of 1
+    tree.push(word(5, 0))
 }
 
 priv fn write_split(property: u32, above: i32, mut tree: Vec<u32>) {
@@ -113,12 +151,8 @@ priv fn write_split(property: u32, above: i32, mut tree: Vec<u32>) {
 
 /// Writes the tokens that spell a context tree, with their codes.
 priv fn write_tree(tokens: Vec<u32>, mut w: BitWriter) {
-    let histograms = Vec.filled<Histogram>(6, no_counts())
-    count_tokens(tokens, mut histograms)
-    let codes = build_codes(mut histograms)
     w.write(1, 0) // no LZ77
-    write_codes(codes, identity(6), mut w)
-    write_tokens(tokens, codes, mut w)
+    write_coded(tokens, 6, mut w)
 }
 
 priv fn is_flat(p: Plane) -> bool {
