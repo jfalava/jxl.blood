@@ -3,6 +3,6 @@ Package {
     name: "bjxl"
     src: "."
     entry: "bjxl.main"
-    deps: [Dep { name: "jxl" }, Dep { name: "convert" }]
+    deps: [Dep { name: "jxl" }, Dep { name: "jxl.convert" }]
     caps: [.Env, .Fs, .Stdio]
 }

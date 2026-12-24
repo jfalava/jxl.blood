@@ -1,5 +1,5 @@
 /// EXIF orientation: finding it in a file, and applying it to pixels.
-namespace convert
+namespace jxl.convert
 
 priv const ORIENTATION_TAG: u32 = 0x0112
 priv const SHORT: u32 = 3

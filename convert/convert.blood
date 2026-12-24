@@ -1,4 +1,4 @@
-namespace convert
+namespace jxl.convert
 
 /// Re-encodes a JPEG, PNG, WebP, GIF, BMP, QOI or PPM file as JPEG XL. Transparent pixels are
 /// composited onto white, EXIF orientation is applied, and the image shrinks to fit `max_side`

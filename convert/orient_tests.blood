@@ -1,4 +1,4 @@
-namespace convert
+namespace jxl.convert
 
 /// EXIF data holding one unrelated tag, then the orientation.
 priv fn exif(value: u8, big: bool) -> Vec<u8> {

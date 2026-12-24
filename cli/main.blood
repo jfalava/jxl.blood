@@ -10,7 +10,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let max_side = if a.len() > 3 { std.num.parse_u64(a[3])? } else { 0 }
         if !(quality >= 0.0 && quality <= 100.0) || max_side > 65_535 { return complain(USAGE, 2) }
         let file = std.sys.Fs.read(a[0])?
-        let out = convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()))?
+        let out = jxl.convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()))?
         std.sys.Fs.write(a[1], out)?
         0
     } catch {
