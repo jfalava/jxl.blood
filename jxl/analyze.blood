@@ -160,45 +160,6 @@ priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
     out
 }
 
-/// The sharpest edges in blue, which the eye model misses. After libjxl's enc_frame.cc.
-@derive(Copy)
-priv struct BlueEdges {
-    /// Largest change of B minus Y between neighbors.
-    priv step: f32,
-    /// Largest change of B where Y does little to hide it, times how far B stands out.
-    priv exposed: f32,
-}
-
-priv fn find_blue_edges(g: Group, mut found: BlueEdges) {
-    let step = splat(found.step)
-    let exposed = splat(found.exposed)
-    let w = g.bw * 8
-    for y in 0..g.bh * 8 {
-        let at = y * GROUP
-        let up = (if y > 0 { y - 1 } else { y }) * GROUP
-        let luma = padded_row(g.px, PLANE + at, w)
-        let blue = padded_row(g.px, 2 * PLANE + at, w)
-        for bx in 0..g.bw {
-            let x = bx * 8
-            let l = std.simd.f32x8.load_slice(luma, x + 1)
-            let b = std.simd.f32x8.load_slice(blue, x + 1)
-            let b_left = std.simd.f32x8.load_slice(blue, x)
-            let b_up = std.simd.f32x8.load_slice(g.px, 2 * PLANE + up + x)
-            let gap = b - l
-            step = std.simd.f32x8.max(step, std.simd.f32x8.abs(gap - (b_left - std.simd.f32x8.load_slice(luma, x))))
-            step = std.simd.f32x8.max(step, std.simd.f32x8.abs(gap - (b_up - std.simd.f32x8.load_slice(g.px, PLANE + up + x))))
-            let change = std.simd.f32x8.abs(b - b_left) + std.simd.f32x8.abs(b - b_up)
-            exposed = std.simd.f32x8.max(exposed, (b - l * splat(1.2)) * change)
-        }
-    }
-    let steps = step.to_array()
-    let exposures = exposed.to_array()
-    for i in 0..8 {
-        found.step = std.num.max(found.step, steps[i])
-        found.exposed = std.num.max(found.exposed, exposures[i])
-    }
-}
-
 /// Contrast in brightness: that of all blocks, and of those with a hard edge.
 @derive(Copy)
 priv struct Contrast { priv all: f32, priv hard: f32 }
@@ -220,13 +181,6 @@ priv fn add_contrast(g: Group, mut sum: Contrast) {
 /// Whether most of the contrast is in hard edges. On 15 photos they had up to 0.48 of it, and on 12
 /// pages of text and drawings, with noise or without, from 0.79 on.
 priv fn is_hard_edged(sum: Contrast) -> bool { sum.hard > sum.all * 0.65 }
-
-/// For `Params.b_scale`.
-priv fn b_scale_for(found: BlueEdges) -> u32 {
-    if found.step <= 0.28 { return 2 }
-    let scale: u32 = if found.step > 0.38 { 4 } else if found.step > 0.33 { 3 } else { 2 }
-    if found.exposed >= 0.13 { scale + 1 } else { scale }
-}
 
 /// Fills `g.field` and `g.masking` from local contrast.
 priv fn measure(mut g: Group, distance: f32) {
@@ -386,8 +340,10 @@ priv fn chroma_factors(g: Group, inverse: [f32], tx: u64, ty: u64) -> (i32, i32)
             n += 64.0
         }
     }
-    let x = -xy.reduce_add() / (xx.reduce_add() + n * 0.0005)
-    let b = -by.reduce_add() / (bb.reduce_add() + n * 0.0005)
+    // Just enough below to not divide by zero. More would pull the factors to zero where contrast is low,
+    // and pure blue has little in Y but over twice as much in B.
+    let x = -xy.reduce_add() / (xx.reduce_add() + n * 0.000001)
+    let b = -by.reduce_add() / (bb.reduce_add() + n * 0.000001)
     (std.num.clamp(round_away(x), -128, 127), std.num.clamp(round_away(b), -128, 127))
 }
 

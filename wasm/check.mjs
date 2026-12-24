@@ -210,7 +210,8 @@ for (const [w, h] of SIZES) {
   check("70% of a file", problem ?? (worst < PARTIAL_FLOOR && `worst tile ${worst.toFixed(1)} dB, expected ${PARTIAL_FLOOR}`));
 }
 
-// Rings of pure blue on black. Without finer steps for blue they score 29.5 dB, with them 31.3.
+// Rings of pure blue on black. They score 32.5 dB. With blue hardly predicted from the brightness they score
+// 26.6 dB, and with their edges in transforms of several blocks 25.0.
 {
   const [w, h] = [128, 176];
   const pixels = Buffer.alloc(w * h * 3);
@@ -219,7 +220,7 @@ for (const [w, h] of SIZES) {
     pixels.set(y < 128 ? [0, 0, Math.hypot(x - 64, y - 64) % 9 < 3 ? 255 : 0] : wash(x, y), i * 3);
   }
   const source = { w, h, channels: 3, pixels };
-  const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels), { quality: 95 }), source);
+  const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
   const score = decoded ? psnr(source, decoded, { y1: 128, c0: 2 }) : 0;
   check("blue edges", problem ?? (score < 30 && `${score.toFixed(1)} dB, expected 30`));
 }

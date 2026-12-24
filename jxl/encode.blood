@@ -148,16 +148,17 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let parts = find_parts(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
-    // One setting for the whole image, so every group has to be seen before the first is coded.
-    let blue = BlueEdges { step: 0.0, exposed: 0.0 }
+    // Some settings are for the whole image, so every group has to be seen before the first is coded.
     let contrast = Contrast { all: 0.0, hard: 0.0 }
-    for i in 0..group_count(plan) {
-        load_group(rgba, w, h, space, parts, plan, i, mut g)
-        find_blue_edges(g, mut blue)
-        if parts is .None { add_contrast(g, mut contrast) }
+    if parts is .None {
+        for i in 0..group_count(plan) {
+            load_group(rgba, w, h, space, parts, plan, i, mut g)
+            add_contrast(g, mut contrast)
+        }
     }
     // Blur would only hurt the sharp edges of drawn pages.
-    let p = params(distance, b_scale_for(blue), parts is .None && !is_hard_edged(contrast))
+    let drawn = is_hard_edged(contrast)
+    let p = params(distance, parts is .None && !drawn, drawn)
     let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
@@ -300,7 +301,7 @@ priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, mut
     w.write(2, 0) // no upsampling
     if alpha { w.write(2, 0) } // nor of alpha
     w.write(3, p.x_scale.to_u64())
-    w.write(3, p.b_scale.to_u64())
+    w.write(3, 2) // B as finely as usual
     w.write(2, passes - 1)
     if passes == 2 {
         w.write(2, 0) // neither marked as enough for a smaller picture

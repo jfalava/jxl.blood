@@ -140,9 +140,10 @@ exactly if that is smaller, and then it has no such preview.
   effort. Over 15 photos they were 1% larger by SSIMULACRA2 and 3% smaller by Butteraugli.
 - Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
   that was 60% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
-  44%. It needs flat ground: a page with faint noise behind the text was 7% larger.
-- Fine detail in pure blue gets blurrier than from `cjxl`. Blue rings on black scored 24 dB at quality 90,
-  where `cjxl` scored 36.
+  44%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at
+  worst.
+- The same quality number gives sharp drawings fewer bytes than in `cjxl`, and less detail. Blue rings on
+  black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
 - Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors take longer, because
   the encoder also tries to store them exactly: 3.3 s for a page of 2600x2200 pixels.
 - Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
