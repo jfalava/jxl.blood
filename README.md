@@ -59,7 +59,7 @@ there.
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.4.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.5.0 --path jxl
 ```
 
 ```blood
@@ -83,7 +83,7 @@ time.
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.4.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.5.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
