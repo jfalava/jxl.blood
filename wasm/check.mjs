@@ -41,7 +41,7 @@ function picture(w, h, { texture = 0, clear = false } = {}) {
   return { w, h, channels, pixels, file: png(w, h, channels, pixels) };
 }
 
-/** A color that slowly changes from pixel to pixel. */
+/** A color that slowly changes from pixel to pixel. A strip of these keeps a drawing from being stored exactly. */
 const wash = (x, y) => [x % 256, (y * 5) % 256, (x + y) % 256];
 
 /** An ICC profile with Display P3's primaries and one curve for all channels. */
@@ -212,29 +212,32 @@ for (const [w, h] of SIZES) {
 
 // Rings of pure blue on black. Without finer steps for blue they score 23.8 dB, with them 25.1.
 {
-  const [w, h] = [128, 128];
+  const [w, h] = [128, 176];
   const pixels = Buffer.alloc(w * h * 3);
-  for (let i = 0; i < w * h; i++) pixels[i * 3 + 2] = Math.hypot((i % w) - 64, Math.floor(i / w) - 64) % 9 < 3 ? 255 : 0;
+  for (let i = 0; i < w * h; i++) {
+    const [x, y] = [i % w, Math.floor(i / w)];
+    pixels.set(y < 128 ? [0, 0, Math.hypot(x - 64, y - 64) % 9 < 3 ? 255 : 0] : wash(x, y), i * 3);
+  }
   const source = { w, h, channels: 3, pixels };
   const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
-  const score = decoded ? psnr(source, decoded, { c0: 2 }) : 0;
+  const score = decoded ? psnr(source, decoded, { y1: 128, c0: 2 }) : 0;
   check("blue edges", problem ?? (score < 24.5 && `${score.toFixed(1)} dB, expected 24.5`));
 }
 
 // Thin lines and dots on flat color, as in text and drawings. With whole blocks alone these score
 // 29.3 dB, and with transforms that split them 31.1.
 {
-  const [w, h] = [300, 200];
+  const [w, h] = [300, 240];
   const pixels = Buffer.alloc(w * h * 3);
   for (let i = 0; i < w * h; i++) {
     const [x, y] = [i % w, Math.floor(i / w)];
     const ink = (x + 2 * y) % 37 < 2 || x % 29 === 0 || y % 31 === 7 || (x % 13 === 5 && y % 11 === 3);
-    pixels.set(ink ? [30, 30, 30] : x < 150 ? [255, 255, 255] : [250, 210, 60], i * 3);
+    pixels.set(y >= 200 ? wash(x, y) : ink ? [30, 30, 30] : x < 150 ? [255, 255, 255] : [250, 210, 60], i * 3);
   }
   const source = { w, h, channels: 3, pixels };
   const file = convert(module, png(w, h, 3, pixels));
   const { decoded, problem } = decode(file, source);
-  const score = decoded ? psnr(source, decoded) : 0;
+  const score = decoded ? psnr(source, decoded, { y1: 200 }) : 0;
   check("thin lines", problem ?? (score < 30.2 && `${score.toFixed(1)} dB, expected 30.2`));
   checkDecoder("thin lines", file, source, decoded);
 }
@@ -287,6 +290,8 @@ for (const [colors, channels, limit] of [[2, 3, 30_000], [300, 4, 80_000], [4000
   const exact = decoded && psnr(source, decoded, { c1: channels }) === Infinity;
   check(`${colors} colors`, problem ?? (!exact ? "pixels changed" : file.length > limit && `${file.length} bytes, expected ${limit}`));
   checkDecoder(`${colors} colors`, file, source, decoded, true);
+  // Asked for less, it still makes the exact file, because that is smaller.
+  check(`${colors} colors at quality 80`, Buffer.compare(file, convert(module, png(w, h, channels, pixels), { quality: 80 })) && "a different file");
 }
 
 // Display P3, which has a name in the file, and its primaries with a curve that needs the profile
@@ -296,8 +301,9 @@ for (const [name, curve, expected] of [
   ["a stored profile", [1.8], [225, 113, 49]],
 ]) {
   const icc = profile(curve);
-  const source = { w: 16, h: 16, channels: 3, pixels: Buffer.alloc(768, Buffer.from([200, 100, 50])) };
-  const file = png(16, 16, 3, source.pixels, icc);
+  const source = { w: 128, h: 80, channels: 3, pixels: Buffer.alloc(128 * 80 * 3, Buffer.from([200, 100, 50])) };
+  for (let i = 128 * 16; i < 128 * 80; i++) source.pixels.set(wash(i % 128, Math.floor(i / 128)), i * 3);
+  const file = png(128, 80, 3, source.pixels, icc);
   const lossy = convert(module, file);
   const { decoded, problem } = decode(lossy, source, "--color_space=RGB_D65_SRG_Rel_SRG");
   const seen = decoded && [...decoded.subarray(0, 3)];

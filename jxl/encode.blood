@@ -28,7 +28,7 @@ pub fn distance_for_quality(quality: f32) -> f32 {
 /// Display P3 or Adobe RGB, and read pixels with any other profile as sRGB.
 ///
 /// `distance` is the visual error to aim for: 1 is hard to notice, higher is smaller, and 0 keeps
-/// every pixel exact. Alpha is always exact, and left out when every pixel is opaque. Above 256
+/// every pixel exact. So does any distance when the exact file is smaller, as for many screenshots. Alpha is always exact, and left out when every pixel is opaque. Above 256
 /// pixels on a side, a partly loaded lossy file without alpha shows the whole picture: blurred,
 /// then coarse, then final.
 pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
@@ -39,9 +39,20 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> 
     let alpha = for i in 0..w * h {
         if rgba[i * 4 + 3] != 255 { break true }
     } else { false }
+    let out = encode_as(rgba, w, h, distance, icc, alpha)
+    if distance > 0.0 && has_few_colors(rgba) {
+        // Screenshots and drawings are often smaller when they are exact.
+        let exact = encode_as(rgba, w, h, 0.0, icc, alpha)
+        if exact.len() <= out.len() { return exact }
+    }
+    out
+}
+
+/// A file with a frame that is exact if `distance` is 0.
+priv fn encode_as(rgba: [u8], w: u64, h: u64, distance: f32, icc: [u8], alpha: bool) -> Vec<u8> {
     let (space, colors) = colors_of(icc, distance == 0.0)
     let out = BitWriter.new()
-    write_image_header(width, height, distance > 0.0, alpha, colors, mut out)
+    write_image_header(w.to_u32(), h.to_u32(), distance > 0.0, alpha, colors, mut out)
     if colors == .Profile { write_profile(icc, mut out) }
     out.align()
     if distance > 0.0 {
@@ -50,6 +61,20 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> 
         encode_lossless(rgba, w, h, alpha, mut out)
     }
     out.finish()
+}
+
+/// Whether a picture has at most `MAX_COLORS` colors, as few photos do.
+priv fn has_few_colors(rgba: [u8]) -> bool {
+    let seen = Map.new<u32, bool>()
+    let last = std.u32.MAX
+    for i in 0..rgba.len() / 4 {
+        let color = rgb_at(rgba, i)
+        if color == last { continue }
+        last = color
+        seen.insert(color, true)
+        if seen.len() > MAX_COLORS { return false }
+    }
+    true
 }
 
 /// Appends a frame of exact pixels: one sub-image per group, after sections that stay empty.
