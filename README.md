@@ -72,7 +72,7 @@ memory until it is done. From Blood you can take one at a time.
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.8.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.9.0 --path jxl
 ```
 
 ```blood
@@ -110,7 +110,7 @@ API. Blood 0.0.21 can't hide the other public names, which can change at any tim
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.8.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.9.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
