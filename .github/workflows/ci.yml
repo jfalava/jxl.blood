@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Keep in step with `toolchain` in workspace.blood.
+      BLOOD_VERSION: 0.0.21
+      BLOOD_SHA256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood, wasm-ld and djxl
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y clang lld libjxl-tools
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: mkdir out
+      - run: blood build bjxl.main -o out/bjxl
+      - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
+      - run: node wasm/check.mjs out/jxl.wasm
