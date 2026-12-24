@@ -24,6 +24,7 @@ Add `--opt z` to the second build for a module about a fifth smaller after gzip.
 ```sh
 out/bjxl photo.jpg photo.jxl          # quality 90
 out/bjxl photo.jpg small.jxl 80 1920  # quality 80, longest side 1920
+out/bjxl logo.png logo.jxl 100        # lossless
 ```
 
 ```js
@@ -43,7 +44,7 @@ blood pkg add github:jfalava/jxl.blood@v0.1.0 --path jxl
 ```
 
 ```blood
-/// Four bytes per pixel. Alpha is ignored.
+/// Four bytes per pixel: red, green, blue, alpha.
 fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
     jxl.encode(rgba, width, height, jxl.distance_for_quality(90.0))?
 }
@@ -61,7 +62,7 @@ blood pkg add github:jfalava/jxl.blood@v0.1.0 --path convert --name jxl.convert
 ## Progressive loading
 
 A decoder that draws partly loaded files shows the whole picture early, for images above 256 pixels
-on a side: blurred first, then with coarse detail everywhere, then final. A 2268x1512 photo at
+on a side and without transparency: blurred first, then with coarse detail everywhere, then final. A 2268x1512 photo at
 quality 90 appears after 25% of the file. This makes files 4 to 8% larger than a single pass at
 quality 30 and up, and as much as 15% at quality 0. The final pixels are the same.
 
@@ -70,14 +71,13 @@ quality 30 and up, and as much as 15% at quality 0. The final pixels are the sam
 | Package | What it does |
 | --- | --- |
 | `jxl` | RGBA pixels to a JPEG XL codestream. No dependencies. |
-| `jxl.convert` (in `convert/`) | Image file to JPEG XL: decode, flatten, shrink, turn upright, encode. |
+| `jxl.convert` (in `convert/`) | Image file to JPEG XL: decode, shrink, turn upright, encode. |
 | `bjxl` (in `cli/`) | The command-line tool. |
 | `jxl.wasm` (in `wasm/`) | The WebAssembly export and its JavaScript loader. |
 
 ## Limits
 
-- No transparency: transparent pixels are composited onto white.
-- No lossless mode.
+- Pixels are read as 8-bit, so a 16-bit PNG loses its extra precision even at quality 100.
 - Color profiles are ignored, so wide-gamut images are read as sRGB.
 - Saturated blue detail loses more than red or green, as it does in libjxl-tiny.
 

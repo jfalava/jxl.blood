@@ -1,11 +1,10 @@
 namespace jxl.convert
 
-/// Re-encodes a JPEG, PNG, WebP, GIF, BMP, QOI or PPM file as JPEG XL. Transparent pixels are
-/// composited onto white, EXIF orientation is applied, and the image shrinks to fit `max_side`
-/// (0 keeps its size). Color profiles are ignored.
+/// Re-encodes a JPEG, PNG, WebP, GIF, BMP, QOI or PPM file as JPEG XL. EXIF orientation is
+/// applied, and the image shrinks to fit `max_side` (0 keeps its size). Color profiles are ignored.
 pub fn convert(file: [u8], max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
     let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
-    let picture = image.flatten_rgba(image.decode(file, caps)?, 0x00ff_ffff)?
+    let picture = image.decode(file, caps)?
     let long = std.num.max(picture.w, picture.h)
     if max_side != 0 && long > max_side {
         picture = image.resample(picture, fit(picture.w, max_side, long), fit(picture.h, max_side, long), .Lanczos)?

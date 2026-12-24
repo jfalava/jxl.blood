@@ -9,33 +9,108 @@ priv const DC_SIDE: u64 = 256
 pub enum Error {
     /// Width and height must be 1 to 65,535, and `rgba` exactly four bytes per pixel.
     BadSize,
-    /// Distance must be 0.1 to 15.
+    /// Distance must be 0, or 0.1 to 15.
     BadDistance,
 }
 
-/// Turns a 0 to 100 quality into a distance, on libjxl's scale: 90 is 1.0, 95 is 0.55.
+/// Turns a 0 to 100 quality into a distance, on libjxl's scale: 90 is 1.0, 95 is 0.55, and 100 is
+/// 0, for lossless.
 pub fn distance_for_quality(quality: f32) -> f32 {
     let q = std.num.clamp(quality, 0.0, 100.0)
+    if q == 100.0 { return 0.0 }
     if q >= 30.0 { 0.1 + (100.0 - q) * 0.09 } else { std.num.min(6.4 + std.f32.pow(2.5, (30.0 - q) / 5.0) / 6.25, 15.0) }
 }
 
 /// Encodes sRGB pixels, left to right and top to bottom, as a bare JPEG XL codestream.
-/// `distance` is the visual error to aim for: 1 is hard to notice, higher is smaller.
-/// Alpha is ignored, so composite transparent pixels first. Above 256 pixels on a side, a partly
-/// loaded file shows the whole picture: blurred, then coarse, then final.
+/// `distance` is the visual error to aim for: 1 is hard to notice, higher is smaller, and 0 keeps
+/// every pixel exact. Alpha is always exact, and left out when every pixel is opaque. Above 256
+/// pixels on a side, a partly loaded lossy file without alpha shows the whole picture: blurred,
+/// then coarse, then final.
 pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fails { Error } {
     let w = width.to_u64()
     let h = height.to_u64()
     if w == 0 || h == 0 || w > 65_535 || h > 65_535 || rgba.len() != w * h * 4 { fail Error.BadSize }
-    if !(distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
+    if !(distance == 0.0 || distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
+    let alpha = for i in 0..w * h {
+        if rgba[i * 4 + 3] != 255 { break true }
+    } else { false }
+    let out = BitWriter.new()
+    write_image_header(width, height, distance > 0.0, alpha, mut out)
+    if distance > 0.0 {
+        encode_lossy(rgba, w, h, distance, alpha, mut out)
+    } else {
+        encode_lossless(rgba, w, h, alpha, mut out)
+    }
+    out.finish()
+}
+
+/// Appends a frame of exact pixels: one sub-image per group, after sections that stay empty.
+priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWriter) {
+    out.write(1, 0) // frame header with explicit fields
+    out.write(2, 0) // regular frame
+    out.write(1, 1) // modular
+    out.write(2, 0) // no flags
+    out.write(1, 0) // not YCbCr
+    out.write(2, 0) // no upsampling
+    if alpha { out.write(2, 0) } // nor of alpha
+    out.write(2, 1) // groups of 256
+    out.write(2, 0) // one pass
+    write_frame_end(0, alpha, mut out)
+
+    let global = BitWriter.new()
+    global.write(1, 1) // default DC weights
+    global.write(1, 0) // no shared tree
+    let sections: Vec<BitWriter> = []
+    if w <= GROUP && h <= GROUP {
+        write_planes(group_planes(rgba, w, h, 0, 0, 0, if alpha { 4 } else { 3 }), true, mut global)
+        sections.push(move global)
+    } else {
+        write_plain_header(mut global)
+        sections.push(move global)
+        // DC groups, then the AC global section.
+        let side = DC_SIDE * 8
+        for _ in 0..((w + side - 1) / side) * ((h + side - 1) / side) + 1 { sections.push(BitWriter.new()) }
+        for gy in 0..(h + GROUP - 1) / GROUP {
+            for gx in 0..(w + GROUP - 1) / GROUP {
+                let s = BitWriter.new()
+                write_planes(group_planes(rgba, w, h, gx, gy, 0, if alpha { 4 } else { 3 }), true, mut s)
+                sections.push(move s)
+            }
+        }
+    }
+    write_sections(move sections, mut out)
+}
+
+/// Channels `c0..c1` of the pixels in one group.
+priv fn group_planes(rgba: [u8], w: u64, h: u64, gx: u64, gy: u64, c0: u64, c1: u64) -> Vec<Plane> {
+    let x0 = gx * GROUP
+    let y0 = gy * GROUP
+    let pw = std.num.min(GROUP, w - x0)
+    let ph = std.num.min(GROUP, h - y0)
+    let planes: Vec<Plane> = []
+    for c in c0..c1 {
+        let px = Vec.with_capacity<i32>(pw * ph)
+        for y in y0..y0 + ph {
+            for x in x0..x0 + pw { px.push(rgba[(y * w + x) * 4 + c].to_i32()) }
+        }
+        planes.push(Plane { w: pw, h: ph, px: move px })
+    }
+    planes
+}
+
+/// Appends a frame of quantized DCT coefficients.
+priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, alpha: bool, mut out: BitWriter) {
     let p = params(distance)
     let inverse = inverse_weights()
     let linear = srgb_table()
     let plan = new_plan(w, h)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
+    // With alpha, two passes would show nothing until the second: libjxl draws no preview once
+    // alpha is complete, and an invisible one before.
+    let grouped = w > GROUP || h > GROUP
     let ac: Vec<Vec<Vec<u32>>> = [[]]
-    if plan.bw > SIDE || plan.bh > SIDE { ac.push([]) }
+    if grouped && !alpha { ac.push([]) }
     let g = new_group()
     let by: u64 = 0
     while by < plan.bh {
@@ -69,15 +144,29 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fai
     let ac_codes: Vec<Codes> = []
     for streams in ac { ac_codes.push(codes_for(streams, 64)) }
     let sections: Vec<BitWriter> = []
-    sections.push(dc_global(p, dc.len(), dc_codes))
+    let global = dc_global(p, dc.len(), dc_codes)
+    if alpha {
+        if grouped { write_plain_header(mut global) } else { write_planes(group_planes(rgba, w, h, 0, 0, 3, 4), false, mut global) }
+    }
+    sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
     sections.push(ac_global(ac[0].len(), ac_codes))
     for n in 0..ac.len() {
-        for tokens in ac[n] { sections.push(coded(tokens, ac_codes[n])) }
+        for k in 0..ac[n].len() {
+            let s = coded(ac[n][k], ac_codes[n])
+            if alpha && grouped {
+                let across = (w + GROUP - 1) / GROUP
+                write_planes(group_planes(rgba, w, h, k % across, k / across, 3, 4), false, mut s)
+            }
+            sections.push(move s)
+        }
     }
 
-    let out = BitWriter.new()
-    write_headers(width, height, p, ac.len(), mut out)
+    write_lossy_header(p, ac.len(), alpha, mut out)
+    write_sections(move sections, mut out)
+}
+
+priv fn write_sections(move sections: Vec<BitWriter>, mut out: BitWriter) {
     if sections.len() == 4 {
         // A single group is one section, joined without padding.
         let joined = BitWriter.new()
@@ -87,7 +176,6 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fai
     for s in mut sections { s.align() }
     write_sizes(sections, mut out)
     for s in sections { out.bytes.append_copy(s.bytes) }
-    out.finish()
 }
 
 priv fn codes_for(sections: Vec<Vec<u32>>, contexts: u64) -> Codes {
@@ -116,22 +204,37 @@ priv fn write_side(n: u32, mut w: BitWriter) {
     }
 }
 
-priv fn write_headers(width: u32, height: u32, p: Params, passes: u64, mut w: BitWriter) {
+priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, mut w: BitWriter) {
     w.write(16, 0x0aff) // signature
     w.write(1, 0) // sides aren't both small multiples of 8
     write_side(height, mut w)
     w.write(3, 0) // no fixed aspect ratio
     write_side(width, mut w)
-    w.write(1, 1) // default metadata: 8-bit sRGB, coded as XYB
+    if lossy && !alpha {
+        w.write(1, 1) // default metadata: 8-bit sRGB, coded as XYB
+    } else {
+        w.write(1, 0) // metadata with explicit fields
+        w.write(1, 0) // no orientation, preview or animation
+        w.write(3, 0) // 8-bit whole numbers
+        w.write(1, 1) // 16 bits are enough to decode with
+        w.write(2, if alpha { 1 } else { 0 }) // extra channels
+        if alpha { w.write(1, 1) } // 8-bit alpha, not premultiplied
+        w.write(1, if lossy { 1 } else { 0 }) // coded as XYB
+        w.write(1, 1) // sRGB
+        w.write(2, 0) // no extensions
+    }
     w.write(1, 1) // default color transform
     w.align()
+}
 
+priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, mut w: BitWriter) {
     w.write(1, 0) // frame header with explicit fields
     w.write(2, 0) // regular frame
     w.write(1, 0) // VarDCT
     w.write(2, 2) // flags follow, minus 17
     w.write(8, 128 - 17) // no smoothing of block means
     w.write(2, 0) // no upsampling
+    if alpha { w.write(2, 0) } // nor of alpha
     w.write(3, p.x_scale.to_u64())
     w.write(3, 2) // B scale
     w.write(2, passes - 1)
@@ -139,14 +242,20 @@ priv fn write_headers(width: u32, height: u32, p: Params, passes: u64, mut w: Bi
         w.write(2, 0) // neither marked as enough for a smaller picture
         w.write(2, LATE_BITS.to_u64())
     }
+    write_frame_end(p.epf_iters, alpha, mut w)
+}
+
+/// The fields after the passes, which both kinds of frame share.
+priv fn write_frame_end(epf_iters: u32, alpha: bool, mut w: BitWriter) {
     w.write(1, 0) // covers the whole image
     w.write(2, 0) // replaces what is below
+    if alpha { w.write(2, 0) } // alpha too
     w.write(1, 1) // last frame
     w.write(2, 0) // no name
     w.write(1, 0) // loop filter with explicit fields
     w.write(1, 0) // no gaborish
-    w.write(2, p.epf_iters.to_u64())
-    if p.epf_iters > 0 { w.write(3, 0) } // default sharpness, weights and sigma
+    w.write(2, epf_iters.to_u64())
+    if epf_iters > 0 { w.write(3, 0) } // default sharpness, weights and sigma
     w.write(2, 0) // no loop filter extensions
     w.write(2, 0) // no frame extensions
 }
@@ -221,13 +330,8 @@ priv fn dc_global(p: Params, dc_groups: u64, codes: Codes) -> BitWriter {
         let value = if i == 1 { pack_signed(1 + dc_groups.to_i32()) } else { TREE_VALUES[i] }
         tokens.push(word(TREE_CONTEXTS[i].to_u32(), value))
     }
-    let histograms = Vec.filled<Histogram>(6, no_counts())
-    count_tokens(tokens, mut histograms)
-    let tree = build_codes(mut histograms)
     w.write(1, 1) // has a tree
-    w.write(1, 0) // no LZ77
-    write_codes(tree, identity(6), mut w)
-    write_tokens(tokens, tree, mut w)
+    write_tree(tokens, mut w)
     w.write(1, 0) // no LZ77
     write_codes(codes, identity(45), mut w)
     w

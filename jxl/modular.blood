@@ -1,0 +1,236 @@
+/// Lossless coding of whole numbers, for alpha and for images at distance 0. Each value is
+/// predicted from its neighbors, and how far off the last predictions were picks its histogram.
+/// After libjxl's modular mode: context_predict.h and enc_ma.cc.
+namespace jxl
+
+/// A rectangle of one channel, row by row.
+priv struct Plane { priv w: u64, priv h: u64, priv px: Vec<i32> }
+
+/// Split points for the largest recent prediction error, in eighths.
+priv const ERROR_STEPS: [i32; 33] = [
+    -500, -392, -255, -191, -127, -95, -63, -47, -31, -23, -15, -11, -7, -4, -3, -1,
+    0, 1, 3, 5, 7, 11, 15, 23, 31, 47, 63, 95, 127, 191, 255, 392, 500,
+]
+
+/// Properties a tree can split on, and the predictors its leaves use.
+priv const CHANNEL: u32 = 0
+priv const ERROR: u32 = 15
+priv const ZERO: u32 = 0
+priv const WEIGHTED: u32 = 6
+
+/// A tree node still to write: channels `c0..c1`, and which of the split points apply.
+@derive(Copy)
+priv struct Branch { priv c0: u64, priv c1: u64, priv s0: u64, priv s1: u64 }
+
+/// Writes a sub-image header without transforms, sharing nothing with other sub-images.
+priv fn write_plain_header(mut w: BitWriter) {
+    w.write(1, 0) // own tree
+    w.write(1, 1) // default weights
+    w.write(2, 0) // no transforms
+}
+
+/// Writes planes of equal size as one sub-image. With `color`, the first three are red, green and
+/// blue, and are stored as differences.
+priv fn write_planes(move planes: Vec<Plane>, color: bool, mut w: BitWriter) {
+    if color {
+        w.write(1, 0) // own tree
+        w.write(1, 1) // default weights
+        w.write(2, 1) // one transform
+        w.write(2, 0) // color
+        w.write(5, 0) // from the first channel
+        w.write(2, 0) // YCoCg
+        split_color(mut planes)
+    } else {
+        write_plain_header(mut w)
+    }
+
+    // Few values can't pay for many histograms.
+    let n = planes[0].px.len()
+    let stride: u64 = if n >= 16_384 { 1 } else if n >= 4096 { 2 } else if n >= 1024 { 4 } else if n >= 256 { 8 } else { 40 }
+    let steps: Vec<i32> = []
+    for i in 0..ERROR_STEPS.len() {
+        if i % stride == 16 % stride && stride < 40 { steps.push(ERROR_STEPS[i]) }
+    }
+
+    // The tree goes out breadth first, and its leaves number the contexts in that order.
+    let tree: Vec<u32> = []
+    let contexts = Vec.filled<u32>(planes.len() * 34, 0)
+    let leaves: u32 = 0
+    let queue: Vec<Branch> = [Branch { c0: 0, c1: planes.len(), s0: 0, s1: steps.len() }]
+    let next: u64 = 0
+    while next < queue.len() {
+        let b = queue[next]
+        next += 1
+        // The first child is for values above the split point.
+        if b.c1 - b.c0 > 1 {
+            let mid = (b.c0 + b.c1) / 2
+            write_split(CHANNEL, mid.to_i32() - 1, mut tree)
+            queue.push(Branch { c0: mid, c1: b.c1, s0: b.s0, s1: b.s1 })
+            queue.push(Branch { c0: b.c0, c1: mid, s0: b.s0, s1: b.s1 })
+            continue
+        }
+        let flat = is_flat(planes[b.c0])
+        if b.s1 > b.s0 && !flat {
+            let mid = (b.s0 + b.s1) / 2
+            write_split(ERROR, steps[mid], mut tree)
+            queue.push(Branch { c0: b.c0, c1: b.c1, s0: mid + 1, s1: b.s1 })
+            queue.push(Branch { c0: b.c0, c1: b.c1, s0: b.s0, s1: mid })
+            continue
+        }
+        tree.push(word(1, 0)) // a leaf
+        tree.push(word(2, if flat { ZERO } else { WEIGHTED }))
+        tree.push(word(3, if flat { pack_signed(planes[b.c0].px[0]) } else { 0 }))
+        tree.push(word(4, 0)) // steps of 1
+        tree.push(word(5, 0))
+        contexts[b.c0 * 34 + b.s0] = leaves
+        leaves += 1
+    }
+    write_tree(tree, mut w)
+
+    let tokens: Vec<u32> = []
+    for c in 0..planes.len() {
+        let of_plane = contexts[c * 34..(c + 1) * 34]
+        if is_flat(planes[c]) {
+            for _ in 0..n { tokens.push(word(of_plane[0], 0)) }
+        } else {
+            code_weighted(planes[c], steps, of_plane, mut tokens)
+        }
+    }
+    let histograms = Vec.filled<Histogram>(leaves.to_u64(), no_counts())
+    count_tokens(tokens, mut histograms)
+    let codes = build_codes(mut histograms)
+    w.write(1, 0) // no LZ77
+    write_codes(codes, identity(leaves.to_u64()), mut w)
+    write_tokens(tokens, codes, mut w)
+}
+
+priv fn write_split(property: u32, above: i32, mut tree: Vec<u32>) {
+    tree.push(word(1, property + 1))
+    tree.push(word(0, pack_signed(above)))
+}
+
+/// Writes the tokens that spell a context tree, with their codes.
+priv fn write_tree(tokens: Vec<u32>, mut w: BitWriter) {
+    let histograms = Vec.filled<Histogram>(6, no_counts())
+    count_tokens(tokens, mut histograms)
+    let codes = build_codes(mut histograms)
+    w.write(1, 0) // no LZ77
+    write_codes(codes, identity(6), mut w)
+    write_tokens(tokens, codes, mut w)
+}
+
+priv fn is_flat(p: Plane) -> bool {
+    for v in p.px {
+        if v != p.px[0] { return false }
+    }
+    true
+}
+
+/// Red, green and blue to luma and two differences, reversibly.
+priv fn split_color(mut planes: Vec<Plane>) {
+    for i in 0..planes[0].px.len() {
+        let co = planes[0].px[i] - planes[2].px[i]
+        let base = planes[2].px[i] + (co >> 1)
+        let cg = planes[1].px[i] - base
+        planes[0].px[i] = base + (cg >> 1)
+        planes[1].px[i] = co
+        planes[2].px[i] = cg
+    }
+}
+
+/// `2^24 / (i + 1)`.
+priv fn reciprocals() -> [u32; 64] {
+    let out = [0u32; 64]
+    for i in 0..64u32 { out[i] = (1u32 << 24) / (i + 1) }
+    out
+}
+
+/// About `limit * 2^24 / (error + 1)`, as the decoder rounds it.
+@inline
+priv fn trust(error: u32, limit: u32, reciprocal: [u32; 64]) -> u32 {
+    let log = floor_log2(error + 1)
+    let shift = if log > 5 { log - 5 } else { 0 }
+    4 + ((limit * reciprocal[error >> shift]) >> shift)
+}
+
+@inline
+priv fn further(a: i32, b: i32) -> i32 { if b.abs() > a.abs() { b } else { a } }
+
+/// Appends the differences from the weighted prediction: four predictors, averaged by how well
+/// each did nearby. All sums are in eighths, and must match the decoder's to the bit.
+priv fn code_weighted(p: Plane, steps: Vec<i32>, contexts: [u32], mut tokens: Vec<u32>) {
+    let w = p.w
+    let px = p.px
+    // Context by recent error, from -512 to 511.
+    let context_of = [0u32; 1024]
+    for i in 0..1024u64 {
+        let above: u64 = 0
+        while above < steps.len() && i.to_i32() - 512 > steps[above] { above += 1 }
+        context_of[i] = contexts[above]
+    }
+    let reciprocal = reciprocals()
+    let limits: [u32; 4] = [13, 12, 12, 12]
+    // For the row above and this one: each predictor's errors, and those of the average.
+    let row = w + 2
+    let misses = Vec.filled<u32>(8 * row, 0)
+    let errors = Vec.filled<i32>(2 * row, 0)
+    for y in 0..p.h {
+        let here = if y % 2 == 1 { 0 } else { row }
+        let above = row - here
+        for x in 0..w {
+            let at = y * w + x
+            let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
+            let top = if y > 0 { px[at - w] } else { left }
+            let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
+            let i_n = above + x
+            let i_ne = if x + 1 < w { i_n + 1 } else { i_n }
+            let i_nw = if x > 0 { i_n - 1 } else { i_n }
+
+            let e_w = if x > 0 { errors[here + x - 1] } else { 0 }
+            let e_n = errors[i_n]
+            let e_nw = errors[i_nw]
+            let e_ne = errors[i_ne]
+            let recent = further(further(further(e_w, e_n), e_nw), e_ne)
+            let n8 = top * 8
+            let w8 = left * 8
+            let ne8 = right * 8
+            let guesses: [i32; 4] = [
+                w8 + ne8 - n8,
+                n8 - (((e_n + e_w + e_ne) * 16) >> 5),
+                w8 - (((e_n + e_w + e_nw) * 10) >> 5),
+                n8 - ((e_nw * 7 + e_n * 7 + e_ne * 7) >> 5),
+            ]
+            let weights = [0u32; 4]
+            let total: u32 = 0
+            for k in 0..4u64 {
+                let m = k * 2 * row
+                weights[k] = trust(misses[m + i_n] + misses[m + i_ne] + misses[m + i_nw], limits[k], reciprocal)
+                total += weights[k]
+            }
+            let drop = floor_log2(total) - 4
+            total = 0
+            for k in 0..4u64 {
+                weights[k] >>= drop
+                total += weights[k]
+            }
+            let sum = (total >> 1).to_i64() - 1
+            for k in 0..4u64 { sum += guesses[k].to_i64() * weights[k].to_i64() }
+            let guess = ((sum * reciprocal[(total - 1).to_u64()].to_i64()) >> 24).to_i32()
+            // Unless the errors around agree in sign, stay between the neighbors.
+            if ((e_n ^ e_w) | (e_n ^ e_nw)) <= 0 {
+                guess = std.num.clamp(guess, std.num.min(w8, std.num.min(ne8, n8)), std.num.max(w8, std.num.max(ne8, n8)))
+            }
+            let v = px[at]
+            let context = context_of[(std.num.clamp(recent, -512, 511) + 512).to_u64()]
+            tokens.push(word(context, pack_signed(v - ((guess + 3) >> 3))))
+
+            errors[here + x] = guess - v * 8
+            for k in 0..4u64 {
+                let m = k * 2 * row
+                let miss = (((guesses[k] - v * 8).abs() + 3) >> 3).to_u32()
+                misses[m + here + x] = miss
+                misses[m + above + x + 1] += miss
+            }
+        }
+    }
+}

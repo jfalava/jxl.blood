@@ -14,8 +14,8 @@ test "rejects sizes that don't match the pixels" {
     }
 }
 
-test "rejects distances outside 0.1 to 15" {
-    for distance in [0.0f32, 0.09f32, 15.1f32, std.f32.NAN] {
+test "rejects distances other than 0 and 0.1 to 15" {
+    for distance in [-1.0f32, 0.01f32, 0.09f32, 15.1f32, std.f32.NAN] {
         let refused = try {
             encode(gray(1), 1, 1, distance)?
             false
@@ -28,9 +28,10 @@ test "rejects distances outside 0.1 to 15" {
 
 test "every quality gives a distance the encoder accepts" {
     for q in 0..101u32 { assert encode(gray(1), 1, 1, distance_for_quality(q.to_f32()))?.len() > 0 }
-    // cjxl's -q 90 and -q 95.
+    // cjxl's -q 90, -q 95 and -q 100.
     assert (distance_for_quality(90.0) - 1.0).abs() < 0.001
     assert (distance_for_quality(95.0) - 0.55).abs() < 0.001
+    assert distance_for_quality(100.0) == 0.0
 }
 
 test "starts with the signature and the size" {

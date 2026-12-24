@@ -1,4 +1,4 @@
-/// Image file in, JPEG XL out: decodes, flattens, shrinks and encodes.
+/// Image file in, JPEG XL out: decodes, shrinks, turns upright and encodes.
 Package {
     name: "jxl.convert"
     src: "."

@@ -1,6 +1,6 @@
 This package is a port of libjxl-tiny (https://github.com/libjxl/libjxl-tiny), and `tables.blood`
-holds its constant tables. `entropy.blood` also follows parts of libjxl
-(https://github.com/libjxl/libjxl), under the same licence and patent grant. libjxl-tiny's licence and patent grant follow.
+holds its constant tables. `entropy.blood` and `modular.blood` also follow
+parts of libjxl (https://github.com/libjxl/libjxl), under the same licence and patent grant. libjxl-tiny's licence and patent grant follow.
 
 Copyright (c) the JPEG XL Project Authors.
 All rights reserved.
