@@ -21,12 +21,15 @@ pub fn distance_for_quality(quality: f32) -> f32 {
     if q >= 30.0 { 0.1 + (100.0 - q) * 0.09 } else { std.num.min(6.4 + std.f32.pow(2.5, (30.0 - q) / 5.0) / 6.25, 15.0) }
 }
 
-/// Encodes sRGB pixels, left to right and top to bottom, as a bare JPEG XL codestream.
+/// Encodes pixels, left to right and top to bottom, as a bare JPEG XL codestream. `icc` is their
+/// color profile, or empty for sRGB. Lossy files need one made of primaries and curves, such as
+/// Display P3 or Adobe RGB, and read pixels with any other profile as sRGB.
+///
 /// `distance` is the visual error to aim for: 1 is hard to notice, higher is smaller, and 0 keeps
 /// every pixel exact. Alpha is always exact, and left out when every pixel is opaque. Above 256
 /// pixels on a side, a partly loaded lossy file without alpha shows the whole picture: blurred,
 /// then coarse, then final.
-pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fails { Error } {
+pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
     let w = width.to_u64()
     let h = height.to_u64()
     if w == 0 || h == 0 || w > 65_535 || h > 65_535 || rgba.len() != w * h * 4 { fail Error.BadSize }
@@ -34,10 +37,13 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fai
     let alpha = for i in 0..w * h {
         if rgba[i * 4 + 3] != 255 { break true }
     } else { false }
+    let (space, colors) = colors_of(icc, distance == 0.0)
     let out = BitWriter.new()
-    write_image_header(width, height, distance > 0.0, alpha, mut out)
+    write_image_header(width, height, distance > 0.0, alpha, colors, mut out)
+    if colors == .Profile { write_profile(icc, mut out) }
+    out.align()
     if distance > 0.0 {
-        encode_lossy(rgba, w, h, distance, alpha, mut out)
+        encode_lossy(rgba, w, h, distance, space, alpha, mut out)
     } else {
         encode_lossless(rgba, w, h, alpha, mut out)
     }
@@ -99,10 +105,9 @@ priv fn group_planes(rgba: [u8], w: u64, h: u64, gx: u64, gy: u64, c0: u64, c1: 
 }
 
 /// Appends a frame of quantized DCT coefficients.
-priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, alpha: bool, mut out: BitWriter) {
+priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, alpha: bool, mut out: BitWriter) {
     let p = params(distance)
     let inverse = inverse_weights()
-    let linear = srgb_table()
     let plan = new_plan(w, h)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
@@ -120,7 +125,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, alpha: bool, mut
             g.by = by
             g.bw = std.num.min(SIDE, plan.bw - bx)
             g.bh = std.num.min(SIDE, plan.bh - by)
-            load_group(rgba, w, h, linear, mut g)
+            load_group(rgba, w, h, space, mut g)
             measure(mut g, distance)
             plan_group(g, inverse, p, mut plan)
             code_group(g, inverse, p, mut plan, mut ac)
@@ -204,13 +209,13 @@ priv fn write_side(n: u32, mut w: BitWriter) {
     }
 }
 
-priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, mut w: BitWriter) {
+priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, colors: Colors, mut w: BitWriter) {
     w.write(16, 0x0aff) // signature
     w.write(1, 0) // sides aren't both small multiples of 8
     write_side(height, mut w)
     w.write(3, 0) // no fixed aspect ratio
     write_side(width, mut w)
-    if lossy && !alpha {
+    if lossy && !alpha && colors == .Srgb {
         w.write(1, 1) // default metadata: 8-bit sRGB, coded as XYB
     } else {
         w.write(1, 0) // metadata with explicit fields
@@ -220,11 +225,10 @@ priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, mu
         w.write(2, if alpha { 1 } else { 0 }) // extra channels
         if alpha { w.write(1, 1) } // 8-bit alpha, not premultiplied
         w.write(1, if lossy { 1 } else { 0 }) // coded as XYB
-        w.write(1, 1) // sRGB
+        write_colors(colors, mut w)
         w.write(2, 0) // no extensions
     }
     w.write(1, 1) // default color transform
-    w.align()
 }
 
 priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, mut w: BitWriter) {

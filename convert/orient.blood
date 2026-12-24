@@ -1,50 +1,12 @@
-/// EXIF orientation: finding it in a file, and applying it to pixels.
+/// EXIF orientation: reading it, and applying it to pixels.
 namespace jxl.convert
 
 priv const ORIENTATION_TAG: u32 = 0x0112
 priv const SHORT: u32 = 3
 
-/// The EXIF orientation of a JPEG, PNG or WebP file, 1 to 8. It is 1, for upright, when the file
-/// has none or its EXIF data is damaged.
-priv fn orientation(file: [u8]) -> u32 {
-    if starts(file, 0, b"\xff\xd8") { return jpeg_orientation(file) }
-    // PNG chunks: length, name, data, checksum. WebP chunks: name, length, data, padding to even.
-    if starts(file, 0, b"\x89PNG") {
-        let at: u64 = 8
-        while at + 8 <= file.len() {
-            let size = number(file, at, 4, true).to_u64()
-            if starts(file, at + 4, b"eXIf") { return tiff_orientation(cut(file, at + 8, size)) }
-            at += 12 + size
-        }
-    } else if starts(file, 0, b"RIFF") && starts(file, 8, b"WEBP") {
-        let at: u64 = 12
-        while at + 8 <= file.len() {
-            let size = number(file, at + 4, 4, false).to_u64()
-            if starts(file, at, b"EXIF") { return tiff_orientation(cut(file, at + 8, size)) }
-            at += 8 + size + size % 2
-        }
-    }
-    1
-}
-
-/// Reads the segments before the first scan.
-priv fn jpeg_orientation(file: [u8]) -> u32 {
-    let at: u64 = 2
-    while at + 4 <= file.len() && file[at] == 0xff {
-        let marker = file[at + 1]
-        if marker == 0xff {
-            at += 1 // padding
-            continue
-        }
-        if marker == 0xda || marker == 0xd9 { break }
-        // The size counts its own two bytes.
-        let size = number(file, at + 2, 2, true).to_u64()
-        if size < 2 { break }
-        if marker == 0xe1 && starts(file, at + 4, b"Exif\x00\x00") { return tiff_orientation(cut(file, at + 4, size - 2)) }
-        at += 2 + size
-    }
-    1
-}
+/// The EXIF orientation of a file, 1 to 8. It is 1, for upright, when the file has none or its
+/// EXIF data is damaged.
+priv fn orientation(file: [u8]) -> u32 { tiff_orientation(block(file, 0xe1, b"Exif\x00\x00", b"eXIf", b"EXIF")) }
 
 /// Looks the tag up in the first directory of EXIF data, which is a TIFF file, sometimes prefixed.
 priv fn tiff_orientation(exif: [u8]) -> u32 {
@@ -63,23 +25,6 @@ priv fn tiff_orientation(exif: [u8]) -> u32 {
         }
     }
     1
-}
-
-priv fn starts(bytes: [u8], at: u64, prefix: [u8]) -> bool {
-    if at + prefix.len() > bytes.len() { return false }
-    for i in 0..prefix.len() {
-        if bytes[at + i] != prefix[i] { return false }
-    }
-    true
-}
-
-/// `size` bytes from `at`, or as many as there are.
-priv fn cut(bytes: [u8], at: u64, size: u64) -> [u8] { bytes[at..std.num.min(at + size, bytes.len())] }
-
-priv fn number(bytes: [u8], at: u64, size: u64, big: bool) -> u32 {
-    let n: u32 = 0
-    for i in 0..size { n = (n << 8) | bytes[if big { at + i } else { at + size - 1 - i }].to_u32() }
-    n
 }
 
 /// Turns and mirrors stored pixels the way `orientation` says to show them.

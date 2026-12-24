@@ -1,0 +1,24 @@
+namespace jxl.convert
+
+test "finds the color profile in JPEG, PNG and WebP files" {
+    let icc = b"any bytes will do"
+    let n = icc.len().to_u8()
+    // Two segments, the second one first, after an unrelated one with the same marker.
+    let jpeg = joined([
+        b"\xff\xd8\xff\xe2\x00\x04ab",
+        b"\xff\xe2\x00", [n - 3 + 16], b"ICC_PROFILE\x00\x02\x02", b" bytes will do",
+        b"\xff\xe2\x00\x13", b"ICC_PROFILE\x00\x01\x02", b"any",
+        b"\xff\xda",
+    ])
+    assert profile(jpeg) == icc
+    let packed = std.compress.deflate.deflate_zlib(icc)
+    let png = joined([b"\x89PNG\r\n\x1a\n\x00\x00\x00", [packed.len().to_u8() + 6], b"iCCPname\x00\x00", packed.clone()])
+    assert profile(png) == icc
+    let webp = joined([b"RIFF\x00\x00\x00\x00WEBPVP8X\x01\x00\x00\x00\x00\x00ICCP", [n], b"\x00\x00\x00", b"any bytes will do"])
+    assert profile(webp) == icc
+
+    // One segment missing, and damaged zlib data.
+    assert profile(jpeg[..30]).len() == 0
+    assert profile(png[..png.len() - 5]).len() == 0
+    assert profile(b"\xff\xd8\xff\xda").len() == 0
+}

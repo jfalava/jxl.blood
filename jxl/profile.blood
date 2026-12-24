@@ -1,0 +1,300 @@
+/// ICC color profiles: turning their colors into the encoder's, and storing them in a file.
+/// The stored form is libjxl's icc_codec_common.cc.
+namespace jxl
+
+/// How to read the pixels: linear light for each byte of red, then green, then blue, and how much
+/// of each goes into the eye's long, medium and short wavelength responses.
+priv struct Space { priv linear: [f32; 768], priv mix: [f32; 9] }
+
+/// How a file says which colors it holds. Decoders without color management can only show the named
+/// ones properly.
+@derive(Eq, Copy)
+priv enum Colors { Srgb, DisplayP3, AdobeRgb, Profile }
+
+priv const SRGB_MIX: [f32; 9] = [
+    0.3, 0.622, 0.078,
+    0.23, 0.692, 0.078,
+    0.24342269, 0.20476745, 0.55180986,
+]
+priv const P3_MIX: [f32; 9] = [
+    0.339759, 0.574587, 0.085652,
+    0.251075, 0.663267, 0.085651,
+    0.278703, 0.115253, 0.605826,
+]
+priv const ADOBE_MIX: [f32; 9] = [
+    0.419472, 0.49919, 0.081336,
+    0.321593, 0.597065, 0.081335,
+    0.340356, 0.084129, 0.575297,
+]
+
+/// Linear sRGB from the XYZ with a D50 white that profiles use.
+priv const XYZ_TO_SRGB: [f32; 9] = [
+    3.1338561, -1.6168667, -0.4906146,
+    -0.9787684, 1.9161415, 0.033454,
+    0.0719453, -0.2289914, 1.4052427,
+]
+
+/// Red, green and blue on the same curve, sRGB's or a plain power.
+priv fn space_with(mix: [f32; 9], power: Option<f64>) -> Space {
+    let linear = [0.0f32; 768]
+    for i in 0..768u64 {
+        let v = (i % 256).to_f64() / 255.0
+        linear[i] = (if power is .Some(p) {
+            std.f64.pow(v, p)
+        } else if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32()
+    }
+    Space { linear, mix }
+}
+
+/// How to read pixels with this profile, and how to describe them. An unusable profile means sRGB.
+priv fn colors_of(icc: [u8], lossless: bool) -> (Space, Colors) {
+    let srgb = space_with(SRGB_MIX, .None)
+    if space_of(icc) is .Some(found) {
+        if alike(found, srgb) { return (srgb, .Srgb) }
+        if alike(found, space_with(P3_MIX, .None)) { return (found, .DisplayP3) }
+        if alike(found, space_with(ADOBE_MIX, .Some(563.0 / 256.0))) { return (found, .AdobeRgb) }
+        return (found, .Profile)
+    }
+    // Lossless files keep the numbers in the pixels, whatever they mean.
+    (srgb, if lossless && is_rgb_profile(icc) { .Profile } else { .Srgb })
+}
+
+/// Whether the two give nearly the same color for every pixel.
+priv fn alike(a: Space, b: Space) -> bool {
+    for i in 0..768u64 {
+        if (a.linear[i] - b.linear[i]).abs() > 0.0005 { return false }
+    }
+    for i in 0..9u64 {
+        if (a.mix[i] - b.mix[i]).abs() > 0.002 { return false }
+    }
+    true
+}
+
+/// Big-endian number of `size` bytes, or 0 past the end.
+priv fn big_endian(bytes: [u8], at: u64, size: u64) -> u32 {
+    if at + size > bytes.len() { return 0 }
+    let n: u32 = 0
+    for i in 0..size { n = (n << 8) | bytes[at + i].to_u32() }
+    n
+}
+
+/// Signed fixed point with 16 bits after the point.
+priv fn fixed(bytes: [u8], at: u64) -> f32 { big_endian(bytes, at, 4).to_i32().to_f32() / 65536.0 }
+
+priv fn has(bytes: [u8], at: u64, text: [u8]) -> bool {
+    if at + text.len() > bytes.len() { return false }
+    for i in 0..text.len() {
+        if bytes[at + i] != text[i] { return false }
+    }
+    true
+}
+
+/// Whether this is a whole profile for RGB pixels whose tags all lie inside it.
+priv fn is_rgb_profile(icc: [u8]) -> bool {
+    if icc.len() < 144 || big_endian(icc, 0, 4).to_u64() != icc.len() { return false }
+    if !has(icc, 16, b"RGB ") || !has(icc, 36, b"acsp") { return false }
+    let tags = big_endian(icc, 128, 4).to_u64()
+    if tags == 0 || 132 + tags * 12 > icc.len() { return false }
+    for i in 0..tags {
+        let at = 132 + i * 12
+        if big_endian(icc, at + 4, 4).to_u64() + big_endian(icc, at + 8, 4).to_u64() > icc.len() { return false }
+    }
+    true
+}
+
+/// The contents of a tag, empty when missing.
+priv fn tag(icc: [u8], name: [u8]) -> [u8] {
+    for i in 0..big_endian(icc, 128, 4).to_u64() {
+        let at = 132 + i * 12
+        if has(icc, at, name) {
+            let start = big_endian(icc, at + 4, 4).to_u64()
+            return icc[start..start + big_endian(icc, at + 8, 4).to_u64()]
+        }
+    }
+    icc[0..0]
+}
+
+/// How to read pixels in a profile made of three primaries and three curves. `.None` for any
+/// other kind, such as one with lookup tables only, and for light far beyond white, or not a number.
+priv fn space_of(icc: [u8]) -> Option<Space> {
+    if !is_rgb_profile(icc) || !has(icc, 20, b"XYZ ") { return .None }
+    let primaries = [tag(icc, b"rXYZ"), tag(icc, b"gXYZ"), tag(icc, b"bXYZ")]
+    let curves = [tag(icc, b"rTRC"), tag(icc, b"gTRC"), tag(icc, b"bTRC")]
+    let out = Space { linear: [0.0f32; 768], mix: [0.0f32; 9] }
+    for c in 0..3u64 {
+        if !has(primaries[c], 0, b"XYZ ") || primaries[c].len() < 20 { return .None }
+        for i in 0..256u64 {
+            let light = curve(curves[c], i.to_f32() / 255.0) ?? return .None
+            if !(light.abs() <= 2.0) { return .None }
+            out.linear[c * 256 + i] = light
+        }
+        for row in 0..3u64 {
+            for k in 0..3u64 {
+                for xyz in 0..3u64 {
+                    out.mix[row * 3 + c] += SRGB_MIX[row * 3 + k] * XYZ_TO_SRGB[k * 3 + xyz] * fixed(primaries[c], 8 + xyz * 4)
+                }
+            }
+            if !(out.mix[row * 3 + c].abs() <= 2.0) { return .None }
+        }
+    }
+    .Some(out)
+}
+
+/// Linear light for a value from 0 to 1 on a profile's curve.
+priv fn curve(c: [u8], v: f32) -> Option<f32> {
+    if has(c, 0, b"curv") {
+        let n = big_endian(c, 8, 4).to_u64()
+        if n == 0 { return .Some(v) }
+        if 12 + n * 2 > c.len() { return .None }
+        if n == 1 { return .Some(std.f32.pow(v, big_endian(c, 12, 2).to_f32() / 256.0)) }
+        let at = v * (n - 1).to_f32()
+        let i = std.num.min(at.to_u64(), n - 2)
+        let low = big_endian(c, 12 + i * 2, 2).to_f32()
+        let high = big_endian(c, 14 + i * 2, 2).to_f32()
+        return .Some((low + (high - low) * (at - i.to_f32())) / 65535.0)
+    }
+    if !has(c, 0, b"para") { return .None }
+    let kind = big_endian(c, 8, 2)
+    let sizes: [u64; 5] = [1, 3, 4, 5, 7]
+    if kind > 4 || 12 + sizes[kind] * 4 > c.len() { return .None }
+    // In order: gamma, a, b, c, d, e, f.
+    let p = [0.0f32; 7]
+    for i in 0..sizes[kind] { p[i] = fixed(c, 12 + i * 4) }
+    if kind == 0 { return .Some(std.f32.pow(v, p[0])) }
+    let power = std.f32.pow(std.num.max(p[1] * v + p[2], 0.0), p[0])
+    .Some(match kind {
+        1 => power,
+        2 => power + p[3],
+        3 => if v >= p[4] { power } else { p[3] * v },
+        _ => if v >= p[4] { power + p[5] } else { p[3] * v + p[6] },
+    })
+}
+
+/// What most profiles' first 128 bytes hold.
+priv fn usual_header(icc: [u8]) -> [u8; 128] {
+    let out = [0u8; 128]
+    for i in 0..4u64 {
+        out[i] = icc[i]
+        out[80 + i] = icc[4 + i]
+    }
+    out[8] = 4
+    let text = b"mntrRGB XYZ "
+    for i in 0..12u64 { out[12 + i] = text[i] }
+    let magic = b"acsp"
+    for i in 0..4u64 { out[36 + i] = magic[i] }
+    let white: [u8; 10] = [246, 214, 0, 1, 0, 0, 0, 0, 211, 45]
+    for i in 0..10u64 { out[70 + i] = white[i] }
+    let maker = if icc[40] == 'A' {
+        b"\x00PPL"
+    } else if icc[40] == 'M' {
+        b"\x00SFT"
+    } else if icc[40] == 'S' && icc[41] == 'G' {
+        b"\x00\x00I "
+    } else if icc[40] == 'S' && icc[41] == 'U' {
+        b"\x00\x00NW"
+    } else {
+        b"\x00\x00\x00\x00"
+    }
+    for i in 0..4u64 { out[40 + i] = maker[i] }
+    out
+}
+
+/// Stores a profile: its header as differences from the usual one, and the rest as it is.
+priv fn write_profile(icc: [u8], mut w: BitWriter) {
+    let commands: Vec<u8> = [0, 1] // no tag list, then plain bytes
+    push_varint(icc.len() - 128, mut commands)
+    let bytes: Vec<u8> = []
+    push_varint(icc.len(), mut bytes)
+    push_varint(commands.len(), mut bytes)
+    bytes.append_copy(commands)
+    let usual = usual_header(icc)
+    for i in 0..icc.len() { bytes.push(if i < 128 { icc[i].wrapping_sub(usual[i]) } else { icc[i] }) }
+
+    let n = bytes.len()
+    if n < 273 {
+        w.write(2, 2)
+        w.write(8, n - 17)
+    } else {
+        w.write(2, 3)
+        w.write(12, n & 4095)
+        n >>= 12
+        while n > 0 {
+            w.write(1, 1)
+            w.write(8, n & 255)
+            n >>= 8
+        }
+        w.write(1, 0)
+    }
+    let tokens: Vec<u32> = []
+    for i in 0..bytes.len() {
+        // Text, small numbers and curves differ, and the two bytes before tell which this is.
+        let context = if i <= 128 { 0 } else { 1 + byte_kind(bytes[i - 1]) + near_kind(bytes[i - 2]) * 8 }
+        tokens.push(word(context, bytes[i].to_u32()))
+    }
+    let histograms = Vec.filled<Histogram>(41, no_counts())
+    count_tokens(tokens, mut histograms)
+    let codes = build_codes(mut histograms)
+    w.write(1, 0) // no LZ77
+    write_codes(codes, identity(41), mut w)
+    write_tokens(tokens, codes, mut w)
+}
+
+/// The color fields of the image header, up to the profile, which comes after the header.
+priv fn write_colors(colors: Colors, mut w: BitWriter) {
+    if colors == .Srgb {
+        w.write(1, 1) // default
+        return
+    }
+    w.write(1, 0) // explicit fields
+    w.write(1, if colors == .Profile { 1 } else { 0 }) // a profile follows
+    w.write(2, 0) // RGB
+    if colors == .Profile { return }
+    w.write(2, 1) // D65 white
+    w.write(2, 2) // primaries and curve below: values above 1, in 4 more bits
+    if colors == .DisplayP3 {
+        w.write(4, 11 - 2) // P3 primaries
+        w.write(1, 0) // a named curve
+        w.write(2, 2)
+        w.write(4, 13 - 2) // sRGB's
+    } else {
+        w.write(4, 2 - 2) // red, green and blue as x and y, in millionths
+        for v in [640_000u64, 330_000u64, 210_000u64, 710_000u64, 150_000u64, 60_000u64] {
+            let n = v * 2 // the low bit is the sign
+            if n < 524_288 {
+                w.write(2, 0)
+                w.write(19, n)
+            } else if n < 1_048_576 {
+                w.write(2, 1)
+                w.write(19, n - 524_288)
+            } else {
+                w.write(2, 2)
+                w.write(20, n - 1_048_576)
+            }
+        }
+        w.write(1, 1) // a power curve
+        w.write(24, 4_547_069) // 256 / 563, in ten-millionths
+    }
+    w.write(2, 1) // relative rendering intent
+}
+
+/// Seven bits at a time, lowest first.
+priv fn push_varint(n: u64, mut out: Vec<u8>) {
+    let rest = n
+    while rest > 127 {
+        out.push((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    out.push(rest.to_u8())
+}
+
+priv fn byte_kind(b: u8) -> u32 {
+    if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { return 0 }
+    if b >= '0' && b <= '9' || b == '.' || b == ',' { return 1 }
+    if b < 16 { return if b == 0 { 2 } else if b == 1 { 3 } else { 4 } }
+    if b == 255 { 6 } else if b > 240 { 5 } else { 7 }
+}
+
+priv fn near_kind(b: u8) -> u32 {
+    let kind = byte_kind(b)
+    if kind < 2 { kind } else if b < 16 { 2 } else if b > 240 { 3 } else { 4 }
+}

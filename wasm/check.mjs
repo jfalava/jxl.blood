@@ -35,7 +35,42 @@ function picture(w, h, { texture = 0, clear = false } = {}) {
   return { w, h, channels, pixels, file: png(w, h, channels, pixels) };
 }
 
-function png(w, h, channels, pixels) {
+/** An ICC profile with Display P3's primaries and one curve for all channels. */
+function profile(curve) {
+  const fixed = (numbers) => {
+    const out = Buffer.alloc(numbers.length * 4);
+    numbers.forEach((n, i) => out.writeInt32BE(Math.round(n * 65536), i * 4));
+    return out;
+  };
+  const xyz = (...numbers) => Buffer.concat([Buffer.from("XYZ \0\0\0\0"), fixed(numbers)]);
+  const text = Buffer.from("mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS\0\0\0\x02\0\0\0\x1c\0P\0\0");
+  const white = [0.9642, 1, 0.8249];
+  const parametric = Buffer.concat([Buffer.from(`para\0\0\0\0\0${curve.length === 1 ? "\0" : "\x03"}\0\0`), fixed(curve)]);
+  const tags = {
+    desc: text, cprt: text, wtpt: xyz(...white),
+    rXYZ: xyz(0.51512, 0.2412, -0.00105), gXYZ: xyz(0.29198, 0.69225, 0.04189), bXYZ: xyz(0.1571, 0.06657, 0.78407),
+    rTRC: parametric, gTRC: parametric, bTRC: parametric,
+  };
+  const names = Object.keys(tags);
+  const table = Buffer.alloc(4 + names.length * 12);
+  table.writeUInt32BE(names.length);
+  let end = 128 + table.length;
+  names.forEach((name, i) => {
+    table.write(name, 4 + i * 12);
+    table.writeUInt32BE(end, 8 + i * 12);
+    table.writeUInt32BE(tags[name].length, 12 + i * 12);
+    end += tags[name].length;
+  });
+  const header = Buffer.alloc(128);
+  header.writeUInt32BE(end);
+  header.writeUInt32BE(0x04300000, 8);
+  header.write("mntrRGB XYZ ", 12);
+  header.write("acsp", 36);
+  fixed(white).copy(header, 68);
+  return Buffer.concat([header, table, ...Object.values(tags)]);
+}
+
+function png(w, h, channels, pixels, icc) {
   const chunk = (name, data) => {
     const body = Buffer.concat([Buffer.from(name), data]);
     const out = Buffer.alloc(body.length + 8);
@@ -50,7 +85,7 @@ function png(w, h, channels, pixels) {
   const row = w * channels;
   const rows = Buffer.alloc((row + 1) * h);
   for (let y = 0; y < h; y++) pixels.copy(rows, y * (row + 1) + 1, y * row, (y + 1) * row);
-  return Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
+  return Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", header), ...(icc ? [chunk("iCCP", Buffer.concat([Buffer.from("P\0\0"), deflateSync(icc)]))] : []), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "jxl-"));
@@ -115,6 +150,25 @@ for (const [w, h] of SIZES) {
     for (let x0 = 0; x0 < 1024; x0 += 256) worst = Math.min(worst, psnr(source, decoded, { x0, y0, x1: x0 + 256, y1: y0 + 256 }));
   }
   check("70% of a file", problem ?? (worst < PARTIAL_FLOOR && `worst tile ${worst.toFixed(1)} dB, expected ${PARTIAL_FLOOR}`));
+}
+
+// Display P3, which has a name in the file, and its primaries with a curve that needs the profile
+// stored. The sRGB values expected for the color 200, 100, 50 are Little CMS's; reading it as sRGB is 15 off.
+for (const [name, curve, expected] of [
+  ["Display P3", [2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045], [215, 93, 31]],
+  ["a stored profile", [1.8], [225, 113, 49]],
+]) {
+  const icc = profile(curve);
+  const source = { w: 16, h: 16, channels: 3, pixels: Buffer.alloc(768, Buffer.from([200, 100, 50])) };
+  const file = png(16, 16, 3, source.pixels, icc);
+  const { decoded, problem } = decode(convert(module, file), source, "--color_space=RGB_D65_SRG_Rel_SRG");
+  const seen = decoded && [...decoded.subarray(0, 3)];
+  check(`colors in ${name}`, problem ?? (seen.some((v, c) => Math.abs(v - expected[c]) > 5) && `${seen}, expected ${expected}`));
+
+  const back = join(dir, "back.icc");
+  const exact = decode(convert(module, file, { quality: 100 }), source, `--icc_out=${back}`);
+  const kept = name === "Display P3" || (exact.decoded && readFileSync(back).equals(icc));
+  check(`lossless with ${name}`, exact.problem ?? (psnr(source, exact.decoded) < Infinity ? "pixels changed" : !kept && "profile changed"));
 }
 
 rmSync(dir, { recursive: true });

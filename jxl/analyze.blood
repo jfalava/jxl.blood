@@ -30,16 +30,6 @@ priv fn new_group() -> Group {
     }
 }
 
-/// Linear light for each sRGB byte.
-priv fn srgb_table() -> [f32; 256] {
-    let t = [0.0f32; 256]
-    for i in 0..256u64 {
-        let v = i.to_f64() / 255.0
-        t[i] = (if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32()
-    }
-    t
-}
-
 @inline(always)
 priv fn cube_root(v: simd<f32, 8>) -> simd<f32, 8> {
     // Halley steps from an estimate that divides the exponent by three.
@@ -59,7 +49,9 @@ priv const BIAS_ROOT: f32 = 0.1559542
 
 /// Fills `g` with the pixels of the group at block (`g.bx`, `g.by`), repeating the last row and
 /// column of the image up to whole blocks.
-priv fn load_group(rgba: [u8], w: u64, h: u64, linear: [f32; 256], mut g: Group) {
+priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, mut g: Group) {
+    let linear = space.linear
+    let mix = space.mix
     let x0 = g.bx * 8
     let y0 = g.by * 8
     for y in 0..g.bh * 8 {
@@ -71,15 +63,17 @@ priv fn load_group(rgba: [u8], w: u64, h: u64, linear: [f32; 256], mut g: Group)
             for i in 0..8 {
                 let at = (row + std.num.min(x0 + bx * 8 + i, w - 1)) * 4
                 r[i] = linear[rgba[at]]
-                gr[i] = linear[rgba[at + 1]]
-                b[i] = linear[rgba[at + 2]]
+                gr[i] = linear[256 + rgba[at + 1].to_u64()]
+                b[i] = linear[512 + rgba[at + 2].to_u64()]
             }
             let red = std.simd.f32x8.from_array(r)
             let green = std.simd.f32x8.from_array(gr)
             let blue = std.simd.f32x8.from_array(b)
-            let l = red * splat(0.3) + green * splat(0.622) + blue * splat(0.078) + splat(BIAS)
-            let m = red * splat(0.23) + green * splat(0.692) + blue * splat(0.078) + splat(BIAS)
-            let s = red * splat(0.24342269) + green * splat(0.20476745) + blue * splat(0.55180986) + splat(BIAS)
+            // Colors far outside sRGB can come out below zero. `cube_root` needs more than zero.
+            let least = splat(1.0e-30)
+            let l = std.simd.f32x8.max(red * splat(mix[0]) + green * splat(mix[1]) + blue * splat(mix[2]) + splat(BIAS), least)
+            let m = std.simd.f32x8.max(red * splat(mix[3]) + green * splat(mix[4]) + blue * splat(mix[5]) + splat(BIAS), least)
+            let s = std.simd.f32x8.max(red * splat(mix[6]) + green * splat(mix[7]) + blue * splat(mix[8]) + splat(BIAS), least)
             let lr = cube_root(l) - splat(BIAS_ROOT)
             let mr = cube_root(m) - splat(BIAS_ROOT)
             let at = y * GROUP + bx * 8

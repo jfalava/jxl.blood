@@ -1,0 +1,93 @@
+/// Finding EXIF data and color profiles in JPEG, PNG and WebP files.
+namespace jxl.convert
+
+/// Real profiles are at most a few megabytes, and those are for printers.
+priv const MAX_PROFILE: u64 = 4_194_304
+
+/// The ICC color profile of a file, empty when it has none or it can't be unpacked.
+priv fn profile(file: [u8]) -> Vec<u8> {
+    let stored = block(file, 0xe2, b"ICC_PROFILE\x00\x01", b"iCCP", b"ICCP")
+    let out: Vec<u8> = []
+    if starts(file, 0, b"\xff\xd8") {
+        // Split over segments that carry their number, from 1, and how many there are.
+        if stored.len() < 14 { return out }
+        for i in 1..stored[13].to_u64() + 1 {
+            let prefix: [u8; 13] = ['I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', 0, i.to_u8()]
+            let part = jpeg_segment(file, 0xe2, prefix)
+            if part.len() < 14 || out.len() + part.len() > MAX_PROFILE { return [] }
+            out.append_copy(std.slice.to_vec(part[14..]))
+        }
+    } else if starts(file, 0, b"\x89PNG") {
+        // A name that ends in 0, the compression method, which is always 0, and zlib data.
+        let name: u64 = 0
+        while name < stored.len() && stored[name] != 0 { name += 1 }
+        if name + 2 > stored.len() { return out }
+        let options = std.compress.deflate.Options { max_out: MAX_PROFILE }
+        out = try { std.compress.deflate.inflate_zlib(stored[name + 2..], options)? } catch {
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge => return [],
+            std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return [],
+        }
+    } else {
+        out = std.slice.to_vec(stored)
+    }
+    out
+}
+
+/// The first block of metadata with the given name: a JPEG segment, by marker and first bytes, or
+/// a PNG or WebP chunk. Empty when there is none, and short when the file ends inside it.
+priv fn block(file: [u8], marker: u8, prefix: [u8], png: [u8], webp: [u8]) -> [u8] {
+    if starts(file, 0, b"\xff\xd8") { return jpeg_segment(file, marker, prefix) }
+    // PNG chunks: length, name, data, checksum. WebP chunks: name, length, data, padding to even.
+    if starts(file, 0, b"\x89PNG") {
+        let at: u64 = 8
+        while at + 8 <= file.len() {
+            let size = number(file, at, 4, true).to_u64()
+            if starts(file, at + 4, png) { return cut(file, at + 8, size) }
+            at += 12 + size
+        }
+    } else if starts(file, 0, b"RIFF") && starts(file, 8, b"WEBP") {
+        let at: u64 = 12
+        while at + 8 <= file.len() {
+            let size = number(file, at + 4, 4, false).to_u64()
+            if starts(file, at, webp) { return cut(file, at + 8, size) }
+            at += 8 + size + size % 2
+        }
+    }
+    file[0..0]
+}
+
+/// The contents, `prefix` included, of the first such segment before the first scan.
+priv fn jpeg_segment(file: [u8], marker: u8, prefix: [u8]) -> [u8] {
+    let at: u64 = 2
+    while at + 4 <= file.len() && file[at] == 0xff {
+        let found = file[at + 1]
+        if found == 0xff {
+            at += 1 // padding
+            continue
+        }
+        if found == 0xda || found == 0xd9 { break }
+        // The size counts its own two bytes.
+        let size = number(file, at + 2, 2, true).to_u64()
+        if size < 2 { break }
+        if found == marker && starts(file, at + 4, prefix) { return cut(file, at + 4, size - 2) }
+        at += 2 + size
+    }
+    file[0..0]
+}
+
+priv fn starts(bytes: [u8], at: u64, prefix: [u8]) -> bool {
+    if at + prefix.len() > bytes.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[at + i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// `size` bytes from `at`, or as many as there are.
+priv fn cut(bytes: [u8], at: u64, size: u64) -> [u8] { bytes[at..std.num.min(at + size, bytes.len())] }
+
+priv fn number(bytes: [u8], at: u64, size: u64, big: bool) -> u32 {
+    let n: u32 = 0
+    for i in 0..size { n = (n << 8) | bytes[if big { at + i } else { at + size - 1 - i }].to_u32() }
+    n
+}

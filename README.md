@@ -44,9 +44,9 @@ blood pkg add github:jfalava/jxl.blood@v0.1.0 --path jxl
 ```
 
 ```blood
-/// Four bytes per pixel: red, green, blue, alpha.
+/// Four bytes per pixel: red, green, blue, alpha. The empty bytes mean sRGB, or hold an ICC profile.
 fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
-    jxl.encode(rgba, width, height, jxl.distance_for_quality(90.0))?
+    jxl.encode(rgba, width, height, jxl.distance_for_quality(90.0), b"")?
 }
 ```
 
@@ -78,7 +78,9 @@ quality 30 and up, and as much as 15% at quality 0. The final pixels are the sam
 ## Limits
 
 - Pixels are read as 8-bit, so a 16-bit PNG loses its extra precision even at quality 100.
-- Color profiles are ignored, so wide-gamut images are read as sRGB.
+- Color profiles come from ICC data in JPEG, PNG and WebP files. PNG's `gAMA`, `cHRM` and `cICP`
+  chunks are ignored. Lossy files read pixels as sRGB when the profile is for gray or CMYK, or is
+  made of lookup tables.
 - Saturated blue detail loses more than red or green, as it does in libjxl-tiny.
 
 ## Test
