@@ -116,14 +116,14 @@ priv fn write_values(tokens: Vec<u32>, contexts: u64, width: u64, rival: u64, mu
     w.append(plain)
 }
 
-/// Whether three in four values equal the one before. Photos stay under that: copies would make them
+/// Whether two in three values equal the one before. Photos stay under that: copies would make them
 /// up to 2% smaller, but the search takes several times as long as everything else.
 priv fn is_repetitive(tokens: Vec<u32>) -> bool {
     let equal: u64 = 0
     for i in 1..tokens.len() {
         if same(tokens[i], tokens[i - 1]) { equal += 1 }
     }
-    equal * 4 >= tokens.len() * 3
+    equal * 3 >= tokens.len() * 2
 }
 
 /// Writes the codes for some tokens, then the tokens.
