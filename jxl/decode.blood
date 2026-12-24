@@ -1,4 +1,4 @@
-/// Decodes still pictures. Refuses what few of them have, such as noise or splines.
+/// Decodes pictures and animations. Refuses what few of them have, such as noise or splines.
 namespace jxl
 
 @derive(Eq, Show, Copy)
@@ -26,70 +26,131 @@ pub struct Info {
     pub height: u32,
     /// The color profile in the file, or empty for sRGB.
     pub icc: Vec<u8>,
+    /// Whether the file is an animation, for [[frames]].
+    pub animated: bool,
 }
 
 /// Reads the size and the profile of a file, without decoding its pixels.
 pub fn probe(file: [u8], max_pixels: u64) -> Info fails { DecodeError } {
     let (header, _) = open(file, max_pixels)?
     let (width, height) = shown_size(header)
-    Info { width, height, icc: header.icc }
+    Info { width, height, icc: header.icc, animated: header.clock is .Some(_) }
 }
 
-/// Decodes a file of up to `max_pixels` pixels. Values of more than 8 bits are rounded to 8.
+/// Decodes a file of up to `max_pixels` pixels. Values of more than 8 bits are rounded to 8. Of an
+/// animation, this is the first frame.
 pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
+    let all = frames(file, max_pixels)?
+    let .Some(first) = all.next()? else { fail .Malformed }
+    Picture { rgba: first.rgba, width: all.width, height: all.height, icc: all.icc }
+}
+
+/// The frames of an animation, decoded one by one with [[Frames.next]]. A still picture has one.
+pub struct Frames {
+    /// The size of every frame.
+    pub width: u32,
+    pub height: u32,
+    /// The color profile of the pixels, or empty for sRGB.
+    pub icc: Vec<u8>,
+    /// How many times to play them, or 0 for no end.
+    pub loops: u32,
+    priv header: Header,
+    priv max_pixels: u64,
+    priv colors: Option<Unspace>,
+    priv r: BitReader,
+    /// Frames that later ones take parts from or go on top of, in the same four places.
+    priv stored: Vec<Content>,
+    priv pictures: Vec<Canvas>,
+    /// The means of the blocks of the next frame, if they come first.
+    priv means: Vec<f32>,
+    priv done: bool,
+}
+
+pub struct Shown {
+    /// Four bytes per pixel: red, green, blue, alpha.
+    pub rgba: Vec<u8>,
+    /// How long to show it.
+    pub milliseconds: f64,
+}
+
+/// Starts decoding a file with frames of up to `max_pixels` pixels.
+pub fn frames(file: [u8], max_pixels: u64) -> Frames fails { DecodeError } {
     let (header, r) = open(file, max_pixels)?
     let (width, height) = shown_size(header)
     let icc = header.icc.clone()
     let colors = colors_for(header, mut icc)
-    // Frames that later ones take parts from or go on top of, in the same four places, and the means of
-    // blocks.
-    let stored: Vec<Content> = [Content.empty(), Content.empty(), Content.empty(), Content.empty()]
-    let pictures: Vec<Canvas> = [Canvas.empty(), Canvas.empty(), Canvas.empty(), Canvas.empty()]
-    let means: Vec<f32> = []
+    let loops = if header.clock is .Some(clock) { clock.loops } else { 1 }
+    Frames {
+        width, height, icc, loops, header, max_pixels, colors, r,
+        stored: [Content.empty(), Content.empty(), Content.empty(), Content.empty()],
+        pictures: [Canvas.empty(), Canvas.empty(), Canvas.empty(), Canvas.empty()],
+        means: [], done: false,
+    }
+}
+
+/// How many times [[Frames.next]] returns a frame of this file, without decoding any.
+pub fn count_frames(file: [u8], max_pixels: u64) -> u32 fails { DecodeError } {
+    let (header, r) = open(file, max_pixels)?
+    if header.clock is .None { return 1 }
+    count_shown(header, max_pixels, mut r)?
+}
+
+/// Decodes the next frame to show, with all that goes on top of each other for it. `.None` after the
+/// last one.
+pub fn Frames.next(mut f: Frames) -> Option<Shown> fails { DecodeError } {
+    if f.done { return .None }
     let drawn: u64 = 0
     while drawn < MOST_DRAWN {
-        let frame = read_frame_header(header, max_pixels, mut r)?
-        drawn += FRAME_COST + std.num.max(frame.shown.0 * frame.shown.1, header.width * header.height)
-        let content = read_frame(header, frame, stored, std.mem.replace<Vec<f32>>(mut means, []), mut r)?
-        r.align()?
-        if header.lossy || !frame.whole { finish_colors(frame, mut content) }
-        apply_patches(header, frame, stored, mut content)
+        let frame = read_frame_header(f.header, f.max_pixels, mut f.r)?
+        drawn += FRAME_COST + std.num.max(frame.shown.0 * frame.shown.1, f.header.width * f.header.height)
+        let content = read_frame(f.header, frame, f.stored, std.mem.replace<Vec<f32>>(mut f.means, []), mut f.r)?
+        f.r.align()?
+        if f.header.lossy || !frame.whole { finish_colors(frame, mut content) }
+        apply_patches(f.header, frame, f.stored, mut content)
         match frame.role {
             .Parts(place) => {
-                stored[place] = move content
-                pictures[place] = Canvas.empty()
+                f.stored[place] = move content
+                f.pictures[place] = Canvas.empty()
             },
             .Means => {
                 for row in 0..3 * frame.height {
                     let from = row / frame.height * content.sheet.size + row % frame.height * content.sheet.stride
-                    for x in 0..frame.width { means.push(content.sheet.px[from + x]) }
+                    for x in 0..frame.width { f.means.push(content.sheet.px[from + x]) }
                 }
             },
             .Picture => {
-                let rgba = if frame.last && !frame.layered { draw_whole(header, frame, colors, move content) } else {
-                    let picture = values_of(header, frame, colors, move content)
+                let ends = frame.last || frame.ticks > 0
+                let rgba: Vec<u8> = []
+                if !frame.kept && !frame.layered {
+                    rgba = draw_whole(f.header, frame, f.colors, move content)
+                } else {
+                    let picture = values_of(f.header, frame, f.colors, move content)
                     if frame.layered {
                         // Parts can't be below, as they aren't red, green and blue yet.
-                        if stored[frame.color.below].channels.len() > 0 || stored[frame.alpha.below].channels.len() > 0 { fail .Malformed }
-                        picture = put_layer(header, frame, picture, mut pictures)
+                        if f.stored[frame.color.below].channels.len() > 0 || f.stored[frame.alpha.below].channels.len() > 0 { fail .Malformed }
+                        picture = put_layer(f.header, frame, picture, mut f.pictures)
                     }
-                    if !frame.last {
-                        stored[frame.place] = Content.empty()
-                        pictures[frame.place] = move picture
-                        continue
+                    if ends { rgba = bytes_of(f.header, picture) }
+                    if frame.kept {
+                        f.stored[frame.place] = Content.empty()
+                        f.pictures[frame.place] = move picture
                     }
-                    bytes_of(header, picture)
                 }
-                let upright = turn(move rgba, header.width.to_u32(), header.height.to_u32(), header.orientation)
-                return Picture { rgba: move upright, width, height, icc: move icc }
+                if !ends { continue }
+                f.done = frame.last
+                let tick = if f.header.clock is .Some(clock) { clock.milliseconds } else { 0.0 }
+                return .Some(Shown {
+                    rgba: turn(move rgba, f.header.width.to_u32(), f.header.height.to_u32(), f.header.orientation),
+                    milliseconds: frame.ticks.to_f64() * tick,
+                })
             },
         }
     }
     fail .Unsupported
 }
 
-/// How many pixels the frames of a file can have in all before the last one, and what each counts for
-/// besides. The limit is for files that would only take time.
+/// How many pixels the frames that make up one picture can have in all before the last one, and what each
+/// counts for besides. The limit is for files that would only take time.
 priv const MOST_DRAWN: u64 = 536_870_912
 priv const FRAME_COST: u64 = 65_536
 

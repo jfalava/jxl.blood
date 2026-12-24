@@ -14,6 +14,17 @@ priv struct Header {
     priv bits: u32,
     priv alpha_bits: u32,
     priv icc: Vec<u8>,
+    priv clock: Option<Clock>,
+}
+
+/// How to play an animation.
+@derive(Copy)
+priv struct Clock {
+    /// How long a tick is.
+    priv milliseconds: f64,
+    priv loops: u32,
+    /// Whether each frame has a time code, which nothing here needs.
+    priv coded: bool,
 }
 
 /// Width and height once upright.
@@ -78,7 +89,7 @@ priv fn read_side(small: bool, mut r: BitReader) -> u64 {
 priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { DecodeError } {
     let _ = r.read(16) // signature
     let (height, width) = read_size_header(mut r)
-    let out = Header { width, height, orientation: 1, lossy: true, gray: false, alpha: false, bits: 8, alpha_bits: 8, icc: [] }
+    let out = Header { width, height, orientation: 1, lossy: true, gray: false, alpha: false, bits: 8, alpha_bits: 8, icc: [], clock: .None }
     let colors = srgb_meaning()
     if r.read(1) == 0 { // else default metadata
         let more = r.read(1) == 1
@@ -86,7 +97,7 @@ priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { D
             out.orientation = r.read(3).to_u32() + 1
             if r.read(1) == 1 { let _ = read_size_header(mut r) } // the size to show it at
             r.expect(1, 0)? // no preview
-            r.expect(1, 0)? // no animation
+            if r.read(1) == 1 { out.clock = .Some(read_clock(mut r)) }
         }
         out.bits = read_depth(mut r)?
         let _ = r.read(1) // whether 16 bits are enough to decode with
@@ -116,6 +127,14 @@ priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { D
     out.icc = profile_for(colors, mut r)?
     r.check()?
     out
+}
+
+priv fn read_clock(mut r: BitReader) -> Clock {
+    // Ticks per second, as a fraction.
+    let above = r.pick([(0, 100), (0, 1000), (10, 1), (30, 1)])
+    let below = r.pick([(0, 1), (0, 1001), (8, 1), (10, 1)])
+    let loops = r.pick([(0, 0), (3, 0), (16, 0), (32, 0)]).to_u32()
+    Clock { milliseconds: 1000.0 * below.to_f64() / above.to_f64(), loops, coded: r.read(1) == 1 }
 }
 
 /// Bits per value, which have to be whole numbers.

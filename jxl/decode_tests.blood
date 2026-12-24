@@ -75,11 +75,11 @@ test "says why it can't decode a file" {
     assert refusal(file, 599) == .Some(.TooLarge)
     assert refusal(b"", 600) == .Some(.Malformed)
     assert refusal(b"\x89PNG\r\n\x1a\n", 600) == .Some(.Malformed)
-    let animated = BitWriter.new()
-    animated.write(16, 0x0aff)
-    animated.write(9, 0b001_00000_1) // 8x8
-    animated.write(8, 0b1_0_0_000_1_0) // the last bit written means animation
-    assert refusal(animated.finish(), 600) == .Some(.Unsupported)
+    let previewed = BitWriter.new()
+    previewed.write(16, 0x0aff)
+    previewed.write(9, 0b001_00000_1) // 8x8
+    previewed.write(7, 0b1_0_000_1_0) // the last bit written means a preview
+    assert refusal(previewed.finish(), 600) == .Some(.Unsupported)
     for n in 2..file.len() { assert refusal(file[..n], 600) == .Some(.Malformed) }
 }
 

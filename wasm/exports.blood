@@ -16,8 +16,8 @@ pub fn c_convert(file: [u8], max_side: u32, quality: f32, mut out: [u8]) -> i32 
     bytes.len().to_i32()
 }
 
-/// `jxl.probe` for JavaScript. Stores the width, the height and the length of the profile in `info`.
-/// Returns 0, or -1 when the file is damaged or no JPEG XL file, -2 when the decoder can't read what
+/// `jxl.probe` for JavaScript. Stores the width, the height, the length of the profile, and 1 if the file
+/// is an animation in `info`. Returns 0, or -1 when the file is damaged or no JPEG XL file, -2 when the decoder can't read what
 /// is in it, -3 when it has more than `max_pixels` pixels.
 @export("jxl_probe")
 pub fn c_probe(file: [u8], max_pixels: u32, mut info: [u32]) -> i32 {
@@ -29,6 +29,7 @@ pub fn c_probe(file: [u8], max_pixels: u32, mut info: [u32]) -> i32 {
     info[0] = found.width
     info[1] = found.height
     info[2] = found.icc.len().to_u32()
+    info[3] = if found.animated { 1 } else { 0 }
     0
 }
 
@@ -45,4 +46,38 @@ pub fn c_decode(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8]) -> i
     for i in 0..picture.rgba.len() { rgba[i] = picture.rgba[i] }
     for i in 0..picture.icc.len() { icc[i] = picture.icc[i] }
     picture.icc.len().to_i32()
+}
+
+/// `jxl.count_frames` for JavaScript, or a number below 0 as `jxl_probe` returns.
+@export("jxl_count_frames")
+pub fn c_count_frames(file: [u8], max_pixels: u32) -> i32 {
+    try { jxl.count_frames(file, max_pixels.to_u64())?.to_i32() } catch {
+        jxl.DecodeError.Malformed => -1,
+        jxl.DecodeError.Unsupported => -2,
+        jxl.DecodeError.TooLarge => -3,
+    }
+}
+
+/// Decodes all frames for JavaScript, one after another into `rgba`, once `jxl_count_frames` has told how
+/// many there are. Stores how many milliseconds to show each in `times`, and in `loops` how often to
+/// play them. Returns the same as `jxl_decode`.
+@export("jxl_decode_frames")
+pub fn c_decode_frames(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8], mut times: [f64], mut loops: [u32]) -> i32 {
+    try {
+        let frames = jxl.frames(file, max_pixels.to_u64())?
+        let at: u64 = 0
+        for time in mut times {
+            let .Some(shown) = frames.next()? else { return -1 }
+            for i in 0..shown.rgba.len() { rgba[at + i] = shown.rgba[i] }
+            at += shown.rgba.len()
+            time = shown.milliseconds
+        }
+        for i in 0..frames.icc.len() { icc[i] = frames.icc[i] }
+        loops[0] = frames.loops
+        frames.icc.len().to_i32()
+    } catch {
+        jxl.DecodeError.Malformed => -1,
+        jxl.DecodeError.Unsupported => -2,
+        jxl.DecodeError.TooLarge => -3,
+    }
 }

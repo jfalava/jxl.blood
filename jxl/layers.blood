@@ -52,7 +52,7 @@ priv fn put_layer(header: Header, frame: Frame, layer: Canvas, mut stored: Vec<C
     let from = frame.color.below
     let out = if stored[from].px.len() == 0 {
         Canvas { px: Vec.filled<f32>(4 * w * h, 0.0), w, h }
-    } else if frame.last && frame.alpha.below == from || frame.place == from {
+    } else if frame.last && frame.alpha.below == from || frame.kept && frame.place == from {
         std.mem.replace<Canvas>(mut stored[from], Canvas.empty())
     } else { Canvas { px: stored[from].px.clone(), w, h } }
     if header.alpha && frame.alpha.below != from {

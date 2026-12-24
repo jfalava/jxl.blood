@@ -28,8 +28,11 @@ priv struct Frame {
     priv color: Blending,
     priv alpha: Blending,
     priv last: bool,
-    /// Where to keep the picture so far for later frames, if this isn't the last one.
+    /// Whether to keep the picture so far for later frames, and where.
+    priv kept: bool,
     priv place: u64,
+    /// How long to show the picture so far. The next frame goes on top at once if this is 0.
+    priv ticks: u64,
     /// Whether parts of stored frames get added.
     priv patches: bool,
     /// Whether the frame before has the means of the blocks, and else whether to even them out.
@@ -80,7 +83,7 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
     r.need(flags & ~162u64 == 0)?
     let out = Frame {
         role: .Picture, whole, width: header.width, height: header.height, larger: 1, shown: (header.width, header.height),
-        layered: false, x: 0, y: 0, last: true, place: 0,
+        layered: false, x: 0, y: 0, last: true, kept: false, place: 0, ticks: 0,
         color: Blending { mode: .Replace, below: 0, limit: false }, alpha: Blending { mode: .Replace, below: 0, limit: false },
         patches: flags & 2 != 0, means_apart: flags & 32 != 0, even_out: flags & 160 == 0,
         side: GROUP, x_scale: if header.lossy { 3 } else { 2 }, b_scale: 2, ycc: false, thin: false, thinned: [(0, 0); 3], unit: (8, 8),
@@ -131,10 +134,15 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
         out.color = read_blending(header.alpha, partial, mut r)?
         if header.alpha { out.alpha = read_blending(true, partial, mut r)? }
         out.layered = out.layered || out.color.mode != .Replace || out.alpha.mode != .Replace
+        if header.clock is .Some(clock) {
+            out.ticks = r.pick([(0, 0), (0, 1), (8, 0), (32, 0)])
+            if clock.coded { let _ = r.read(32) }
+        }
         out.last = r.read(1) == 1
         if !out.last {
             out.place = r.read(2)
-            if out.color.mode == .Replace && !partial { r.expect(1, 0)? } // not stored as X, Y and B
+            out.kept = out.ticks == 0 || out.place != 0
+            if out.kept && out.color.mode == .Replace && !partial { r.expect(1, 0)? } // not stored as X, Y and B
         }
         out.width = count_for(out.width, out.larger)
         out.height = count_for(out.height, out.larger)
@@ -217,6 +225,25 @@ priv fn read_filters(whole: bool, mut r: BitReader) -> Filters fails { DecodeErr
     out
 }
 
+/// Counts the pictures that an animation shows.
+priv fn count_shown(header: Header, max_pixels: u64, mut r: BitReader) -> u32 fails { DecodeError } {
+    let shown: u32 = 0
+    loop {
+        let frame = read_frame_header(header, max_pixels, mut r)?
+        let _ = read_sections(section_count(frame), mut r)?
+        if frame.role != .Picture { continue }
+        if frame.last || frame.ticks > 0 { shown += 1 }
+        if frame.last { return shown }
+    }
+}
+
+/// How many parts a frame comes in.
+priv fn section_count(frame: Frame) -> u64 {
+    let groups = count_for(frame.width, frame.side) * count_for(frame.height, frame.side)
+    if groups == 1 && frame.passes.len() == 1 { return 1 }
+    2 + count_for(frame.width, frame.side * 8) * count_for(frame.height, frame.side * 8) + groups * frame.passes.len()
+}
+
 /// How many squares cover a length.
 @inline
 priv fn count_for(length: u64, side: u64) -> u64 { (length + side - 1) / side }
@@ -295,8 +322,8 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     let groups = across * count_for(h, side)
     let dc_across = count_for(w, side * 8)
     let dc_groups = dc_across * count_for(h, side * 8)
-    let one = groups == 1 && frame.passes.len() == 1
-    let sections = read_sections(if one { 1 } else { 2 + dc_groups + groups * frame.passes.len() }, mut r)?
+    let sections = read_sections(section_count(frame), mut r)?
+    let one = sections.len() == 1
 
     let patches: Vec<Patch> = if frame.patches { read_patches(header, w, h, stored, mut sections[0])? } else { [] }
     let steps = read_mean_steps(mut sections[0])?

@@ -4,12 +4,13 @@
 // `cjxl` as well.
 // Usage: npm install --no-save jxl-oxide-wasm@0.12.6 && node wasm/check.mjs out/jxl.wasm out/bjxl
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -431,6 +432,49 @@ for (const [name, w, h, base64] of [
   const { decoded, problem } = djxl(file, source);
   check(name, problem);
   checkDecoder(name, file, source, decoded);
+}
+
+// A lossless animation. Its first frame has no time of its own, so the second goes on top at once. The
+// third says to be stored in place 0, which means nowhere for a frame with a time. The hashes are of what
+// libjxl's C API decodes, because `djxl` only writes the first frame.
+{
+  const file = Buffer.from(
+    "AAAADEpYTCANCocKAAAAFGZ0eXBqeGwgAAAAAGp4bCAAAAAJanhsbAoAAABwanhscAAAAAD/CgMF/+0CAGqxJggAAMGAQAAAADgBSyg1xj4MCgomgAXSogYZ" +
+      "Y8yZuRgIAIIEDFZoA2QICb+l5RDvPj6sfobzyoBGrJh8AfAEefeiMK3NFaNYIiHyTEj0tYk1z2lWyt7oULICAAAAw2p4bHAAAAABCIAYQIACCBEWFAwIBAgA" +
+      "mAJLKLBtvB2F8bZFYV4UxqegoOCINEIkAiMFjkLDhnKMiqowHUbEEAVijJE0BZkRjqFjtGN0Y7BgjNIFBAoAXHgA2J8w/8CMQQMdEEqb2qTlqYTT6VzfA72c" +
+      "vQYTmuQGMIYjofYroYwcRjOiycoGjgspu1Q/xA2VRrfAUSpaDoQy1ZMMSqB6REOZi0zr1jYAZmxD5R1b/uEyE+DOgpU1QQX5vLGJAg4EAAAA4Gp4bHAAAAAC" +
+      "CIBgoEACCQCzBAAAGAwIBAAAAANLKLBtvM3L+FdHQUFBQUHJFoUIFEiMjbGIsTGijbExWAhHIIYKRMfI2BI12sbIGIUFBGJoF1ZUI2MQY7DmBSQKsEQOAJCd" +
+      "UqkdJWanbnx7TbA0/uBQtWnBkk7NmM9BJb+hGhRmScKIGxmUQ4Z5FDXzIJMiCTTUbwLrZzo4KQtrgMYcb1AOVIan06XQcZhqDqNOiaFwSieC3M0HBOJ7MO1K" +
+      "FyAw+v9cT/iVGAnEEfAdJblN9ejeBn6qhzUASlICIkIAAAEWanhscAAAAAMIgBQAAQMKAlEHAwIBBADkA0soo7rFd+Bs9IxHQWG8CgrjUVCYvqKg4IjGQoKI" +
+      "ggKMqBGjLjZG4igpbMCIkdElNsgW2hpSG2Nj8MpHNfq0FuDYGKOadAHBA7BYEDbbKphdhTOcHmZkPWxScYmGSOVEZZkJ7Lq37ty5gq6qTgYK/45M1m515atW" +
+      "5c0xAxRF9J3+KbY7slT8/acox2Zi6XjhMa8eP0YhQQ1VzK+o8zKhxmVcuomKipWl9QAJE6I8qDxC4Qt0CmPQQbWiB33BtEOiEnwUaT4LywZ92Fsm9l3ara5v" +
+      "hdKwpYLmsd+2+A+HLoHr4Sor51KQLFZUpCaluG2tGFEpOai6DWAAAQAAAGZqeGxwAAAABAgAoADCgEAAAAA4AUsoNcY+DAoKJoAF0qIGGWPMmHMxEAACCAwr" +
+      "GAMziMNvaTnEu78OG2VgsMpgwNiCbN7T6uPdi4K09laMYomEyH4uzdcm1iynWSl7o4PICgAAAF9qeGxwgAAABQiAMDAABQnH43ARAQAJAwIBAQD4AEsoNcY+" +
+      "DAoKJgADNaQYY8a8i4EAkEiOAGAwgYZ+YQHA+3MA9t8qU/xFcXTXAJ9b3Mlp7/jC8hYh6BBPHZhS",
+    "base64",
+  );
+  const { width, height, loops, frames } = decodeFrames(module, file);
+  const hashes = frames.map(({ rgba }) => createHash("sha256").update(rgba).digest("hex").slice(0, 16));
+  const times = frames.map(({ milliseconds }) => Math.round(milliseconds));
+  const found = [width, height, loops, ...hashes, ...times].join(" ");
+  const expected =
+    "24 16 3 a7bdd0474e57e16d fc86d11b3f034767 865467a964a3e397 d216ab9f34d64202 0f48446ca79626f1 209 12513 42 83 2919583";
+  check("an animation in wasm", found !== expected && `decoded as ${found}`);
+
+  const first = decodeInWasm(module, file);
+  check("its first frame in wasm", !(first.animated && Buffer.from(frames[0].rgba).equals(Buffer.from(first.rgba))) && "isn't what decode returns");
+  let message = "decoded";
+  try {
+    decodeFrames(module, file, { maxPixels: 24 * 16 * 5 - 1 });
+  } catch (error) {
+    message = error.message;
+  }
+  check("too many frames in wasm", !/maxPixels/.test(message) && message);
+
+  const still = convert(module, picture(20, 10).file);
+  const { frames: only } = decodeFrames(module, still);
+  const same = only.length === 1 && Buffer.from(only[0].rgba).equals(Buffer.from(decodeInWasm(module, still).rgba));
+  check("the frames of a still picture in wasm", !same && "aren't just that picture");
 }
 
 // Files the module's decoder has to refuse, and why.

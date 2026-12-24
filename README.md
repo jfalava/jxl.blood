@@ -5,8 +5,9 @@ file and returns a JPEG XL file, as a command-line tool or a WebAssembly module 
 It keeps transparency and color profiles, and turns photos upright. Reading other formats and
 resizing are Blood too, through its `image` package.
 
-There is also a decoder for still pictures, with or without layers. It reads the encoder's own files
-and nearly all that libjxl's `cjxl` makes, lossy or lossless, including the JPEG files it repacks.
+There is also a decoder for pictures, with or without layers, and for animations. It reads the
+encoder's own files and nearly all that libjxl's `cjxl` makes, lossy or lossless, including the JPEG
+files it repacks. The encoder only makes still pictures.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
@@ -29,7 +30,7 @@ Add `--opt z` to the second build for a module about a fifth smaller after gzip.
 out/bjxl photo.jpg photo.jxl          # quality 90
 out/bjxl photo.jpg small.jxl 80 1920  # quality 80, longest side 1920
 out/bjxl logo.png logo.jxl 100        # lossless
-out/bjxl photo.jxl photo.png          # back to PNG
+out/bjxl photo.jxl photo.png          # back to PNG, the first frame of an animation
 ```
 
 ```js
@@ -52,7 +53,19 @@ context.putImageData(new ImageData(rgba, width, height), 0, 0);
 ```
 
 `decode` also returns `icc`, the color profile. A canvas ignores it, so colors outside sRGB look off
-there.
+there. Of an animation, `decode` returns the first frame and sets `animated`. `decodeFrames` returns all
+of them:
+
+```js
+const { width, height, loops, frames } = decodeFrames(module, file);
+for (const { rgba, milliseconds } of frames) {
+  context.putImageData(new ImageData(rgba, width, height), 0, 0);
+  await new Promise((done) => setTimeout(done, milliseconds));
+}
+```
+
+All of them together can have 64 megapixels, unless you raise `maxPixels`. The module keeps them in
+memory until it is done. From Blood you can take one at a time.
 
 ## Use from Blood
 
@@ -76,9 +89,23 @@ fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
 fn load(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } { jxl.decode(file, 50_000_000)? }
 ```
 
-`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.probe`,
-`jxl.Info` and `jxl.DecodeError` are the API. Blood 0.0.21 can't hide the other public names, which can change at any
-time.
+Of an animation, that is the first frame. `jxl.frames` decodes all of them, one at a time.
+
+```blood
+/// How long an animation runs, in milliseconds. Each `shown` also has its pixels in `rgba`.
+fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
+    let frames = jxl.frames(file, 50_000_000)?
+    let total = 0.0
+    loop {
+        let .Some(shown) = frames.next()? else { return total }
+        total += shown.milliseconds
+    }
+}
+```
+
+`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.frames`,
+`jxl.Frames`, `jxl.Shown`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
+API. Blood 0.0.21 can't hide the other public names, which can change at any time.
 
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
@@ -113,17 +140,17 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 - Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
   23% larger, and 9% smaller in total.
 - Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
-- The decoder fails with `Unsupported` on animation, previews, CMYK, the HDR curves PQ and HLG,
-  premultiplied transparency, any extra channel but transparency, floating point, and more than 16
-  bits.
+- The decoder fails with `Unsupported` on previews, CMYK, the HDR curves PQ and HLG, premultiplied
+  transparency, any extra channel but transparency, floating point, and more than 16 bits.
 - It also refuses lossy files with added noise, splines, blocks above 64x64, a picture stored at a
   quarter or an eighth of its size, a brightness other than the usual 255 nits, or custom filters or
   quantization tables. `cjxl` only makes such files if you ask, for example with
   `--photon_noise_iso`, `--resampling=4`, `--intensity_target` or `--progressive_dc=2`.
-- Of the 27 pictures in libjxl's conformance suite, it reads 16. They are there to cover rare features.
+- Of the 27 pictures in libjxl's conformance suite, it reads 18. They are there to cover rare features.
 - A JPEG that `cjxl` repacked decodes to pixels. Only `djxl` can give you the JPEG file back.
-- The layers of a file can have about 537 million pixels in all, and each counts as at least the whole
-  picture. A small file made to reach that can keep the decoder busy for a minute.
+- The layers of a picture, or of one frame of an animation, can have about 537 million pixels in all.
+  Each counts as at least the whole picture. A small file made to reach that can keep the decoder busy
+  for a minute.
 - Decoded pixels have 8 bits per channel. Files with more get rounded, and gray becomes RGB.
 - The decoder needs the whole file, so it can't show a progressive one early.
 
@@ -136,8 +163,9 @@ node wasm/check.mjs out/jxl.wasm out/bjxl
 ```
 
 The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this
-decoder, natively and in WebAssembly. It also makes files with `cjxl` and decodes those, and three
-files with layers. Lossless pixels have to be exact. Lossy ones have to be within 1 of `djxl`'s.
+decoder, natively and in WebAssembly. It also makes files with `cjxl` and decodes those, three
+files with layers and an animation. Lossless pixels have to be exact. Lossy ones have to be within 1
+of `djxl`'s.
 
 ## Licence
 
