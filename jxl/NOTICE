@@ -1,5 +1,5 @@
-The encoder in `jxl/` is a port of libjxl-tiny (https://github.com/libjxl/libjxl-tiny), and
-`jxl/tables.blood` holds its constant tables. libjxl-tiny's licence and patent grant follow.
+This package is a port of libjxl-tiny (https://github.com/libjxl/libjxl-tiny), and `tables.blood`
+holds its constant tables. libjxl-tiny's licence and patent grant follow.
 
 Copyright (c) the JPEG XL Project Authors.
 All rights reserved.

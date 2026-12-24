@@ -34,7 +34,26 @@ const module = new WebAssembly.Module(readFileSync("out/jxl.wasm"));
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
-From Blood, `jxl.encode(rgba, width, height, distance)` encodes pixels you already have.
+## Use from Blood
+
+`jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
+
+```sh
+blood pkg add github:jfalava/jxl.blood@v0.1.0 --path jxl
+```
+
+```blood
+/// Four bytes per pixel. Alpha is ignored.
+fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
+    jxl.encode(rgba, width, height, jxl.distance_for_quality(90.0))?
+}
+```
+
+`jxl.encode`, `jxl.distance_for_quality` and `jxl.Error` are the API. Blood 0.0.21 can't hide the
+other public names, which can change at any time.
+
+`jxl.convert` takes an image file instead: add it with `--path convert`, then call
+`jxl.convert.convert(file, max_side, distance)`.
 
 ## Progressive loading
 
@@ -48,7 +67,7 @@ quality 30 and up, and as much as 15% at quality 0. The final pixels are the sam
 | Package | What it does |
 | --- | --- |
 | `jxl` | RGBA pixels to a JPEG XL codestream. No dependencies. |
-| `convert` | Image file to JPEG XL: decode, flatten, shrink, turn upright, encode. |
+| `jxl.convert` (in `convert/`) | Image file to JPEG XL: decode, flatten, shrink, turn upright, encode. |
 | `bjxl` (in `cli/`) | The command-line tool. |
 | `jxl.wasm` (in `wasm/`) | The WebAssembly export and its JavaScript loader. |
 
@@ -66,6 +85,8 @@ blood test
 node wasm/check.mjs out/jxl.wasm  # decodes the output with libjxl's djxl
 ```
 
-## Credits
+## Licence
 
-The encoder is a port of [libjxl-tiny](https://github.com/libjxl/libjxl-tiny). See [NOTICE](NOTICE).
+[MIT](LICENSE). The encoder in `jxl/` is a port of
+[libjxl-tiny](https://github.com/libjxl/libjxl-tiny), whose BSD licence and patent grant also apply:
+see [jxl/NOTICE](jxl/NOTICE).
