@@ -1,0 +1,109 @@
+/// EXIF orientation: finding it in a file, and applying it to pixels.
+namespace convert
+
+priv const ORIENTATION_TAG: u32 = 0x0112
+priv const SHORT: u32 = 3
+
+/// The EXIF orientation of a JPEG, PNG or WebP file, 1 to 8. It is 1, for upright, when the file
+/// has none or its EXIF data is damaged.
+priv fn orientation(file: [u8]) -> u32 {
+    if starts(file, 0, b"\xff\xd8") { return jpeg_orientation(file) }
+    // PNG chunks: length, name, data, checksum. WebP chunks: name, length, data, padding to even.
+    if starts(file, 0, b"\x89PNG") {
+        let at: u64 = 8
+        while at + 8 <= file.len() {
+            let size = number(file, at, 4, true).to_u64()
+            if starts(file, at + 4, b"eXIf") { return tiff_orientation(cut(file, at + 8, size)) }
+            at += 12 + size
+        }
+    } else if starts(file, 0, b"RIFF") && starts(file, 8, b"WEBP") {
+        let at: u64 = 12
+        while at + 8 <= file.len() {
+            let size = number(file, at + 4, 4, false).to_u64()
+            if starts(file, at, b"EXIF") { return tiff_orientation(cut(file, at + 8, size)) }
+            at += 8 + size + size % 2
+        }
+    }
+    1
+}
+
+/// Reads the segments before the first scan.
+priv fn jpeg_orientation(file: [u8]) -> u32 {
+    let at: u64 = 2
+    while at + 4 <= file.len() && file[at] == 0xff {
+        let marker = file[at + 1]
+        if marker == 0xff {
+            at += 1 // padding
+            continue
+        }
+        if marker == 0xda || marker == 0xd9 { break }
+        // The size counts its own two bytes.
+        let size = number(file, at + 2, 2, true).to_u64()
+        if size < 2 { break }
+        if marker == 0xe1 && starts(file, at + 4, b"Exif\x00\x00") { return tiff_orientation(cut(file, at + 4, size - 2)) }
+        at += 2 + size
+    }
+    1
+}
+
+/// Looks the tag up in the first directory of EXIF data, which is a TIFF file, sometimes prefixed.
+priv fn tiff_orientation(exif: [u8]) -> u32 {
+    let tiff = if starts(exif, 0, b"Exif\x00\x00") { exif[6..] } else { exif }
+    let big = starts(tiff, 0, b"MM\x00\x2a")
+    if !big && !starts(tiff, 0, b"II\x2a\x00") { return 1 }
+    if tiff.len() < 8 { return 1 }
+    let directory = number(tiff, 4, 4, big).to_u64()
+    if directory + 2 > tiff.len() { return 1 }
+    for i in 0..number(tiff, directory, 2, big).to_u64() {
+        let entry = directory + 2 + i * 12
+        if entry + 12 > tiff.len() { break }
+        if number(tiff, entry, 2, big) == ORIENTATION_TAG {
+            let value = number(tiff, entry + 8, 2, big)
+            return if number(tiff, entry + 2, 2, big) == SHORT && value >= 1 && value <= 8 { value } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn starts(bytes: [u8], at: u64, prefix: [u8]) -> bool {
+    if at + prefix.len() > bytes.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[at + i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// `size` bytes from `at`, or as many as there are.
+priv fn cut(bytes: [u8], at: u64, size: u64) -> [u8] { bytes[at..std.num.min(at + size, bytes.len())] }
+
+priv fn number(bytes: [u8], at: u64, size: u64, big: bool) -> u32 {
+    let n: u32 = 0
+    for i in 0..size { n = (n << 8) | bytes[if big { at + i } else { at + size - 1 - i }].to_u32() }
+    n
+}
+
+/// Turns and mirrors stored pixels the way `orientation` says to show them.
+priv fn upright(move src: image.Image, orientation: u32) -> image.Image {
+    if orientation == 1 { return src }
+    let sideways = orientation >= 5
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    // Which source edge the output's first pixel comes from, on each source axis.
+    let from_right = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8
+    let from_bottom = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7
+    let out_w = if sideways { h } else { w }
+    let out_h = if sideways { w } else { h }
+    let pixels = Vec.filled<u8>(src.pixels.len(), 0)
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let along = if sideways { y } else { x }
+            let down = if sideways { x } else { y }
+            let sx = if from_right { w - 1 - along } else { along }
+            let sy = if from_bottom { h - 1 - down } else { down }
+            let from = (sy * w + sx) * 4
+            let to = (y * out_w + x) * 4
+            for c in 0..4 { pixels[to + c] = src.pixels[from + c] }
+        }
+    }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: move pixels }
+}

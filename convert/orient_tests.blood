@@ -1,0 +1,71 @@
+namespace convert
+
+/// EXIF data holding one unrelated tag, then the orientation.
+priv fn exif(value: u8, big: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fields: [(u64, u32); 11] = [
+        (2, 42), (4, 8), (2, 2),
+        (2, 0x0100), (2, 3), (4, 1), (4, 0),
+        (2, 0x0112), (2, 3), (4, 1), (2, value.to_u32()),
+    ]
+    for b in (if big { b"MM" } else { b"II" }) { out.push(b) }
+    for f in fields {
+        for i in 0..f.0 {
+            let shift = (if big { f.0 - 1 - i } else { i }) * 8
+            out.push((f.1.to_u64() >> shift).to_u8())
+        }
+    }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+test "finds the orientation in JPEG, PNG and WebP files" {
+    for value in 1..9u8 {
+        for big in [true, false] {
+            let data = exif(value, big)
+            let n = data.len().to_u8()
+            // A JFIF segment comes first, as cameras and editors write it.
+            let jpeg = joined([b"\xff\xd8\xff\xe0\x00\x04ab\xff\xe1\x00", [n + 8], b"Exif\x00\x00", data.clone(), b"\xff\xda"])
+            assert orientation(jpeg) == value.to_u32()
+            let png = joined([b"\x89PNG\r\n\x1a\n\x00\x00\x00\x01gAMA\x00\x00\x00\x00\x00\x00\x00\x00", [n], b"eXIf", data.clone()])
+            assert orientation(png) == value.to_u32()
+            // A chunk of odd length is padded.
+            let webp = joined([b"RIFF\x00\x00\x00\x00WEBPVP8X\x01\x00\x00\x00\x00\x00EXIF", [n], b"\x00\x00\x00", data.clone()])
+            assert orientation(webp) == value.to_u32()
+        }
+    }
+}
+
+test "treats missing and damaged EXIF data as upright" {
+    let jpeg = joined([b"\xff\xd8\xff\xe1\x00\x2e", b"Exif\x00\x00", exif(6, true)])
+    assert orientation(jpeg) == 6
+    // Cut before the value, or anywhere earlier.
+    for n in 0..jpeg.len() - 4 { assert orientation(jpeg[..n]) == 1 }
+    for value in [0u8, 9u8, 255u8] {
+        assert orientation(joined([b"\xff\xd8\xff\xe1\x00\x2e", b"Exif\x00\x00", exif(value, true)])) == 1
+    }
+}
+
+test "turns pixels upright for every orientation" {
+    // a b c
+    // d e f
+    let expected = ["abcdef", "cbafed", "fedcba", "defabc", "adbecf", "daebfc", "fcebda", "cfbead"]
+    for i in 0..8u64 {
+        let pixels: Vec<u8> = []
+        for b in b"abcdef" {
+            for _ in 0..4 { pixels.push(b) }
+        }
+        let out = upright(image.Image { w: 3, h: 2, pixels: move pixels }, i.to_u32() + 1)
+        let seen: Vec<u8> = []
+        for k in 0..6u64 { seen.push(out.pixels[k * 4 + 3]) }
+        assert std.text.from_utf8(seen)? == expected[i]
+        assert (out.w, out.h) == (if i < 4 { (3u32, 2u32) } else { (2u32, 3u32) })
+    }
+}

@@ -1,17 +1,17 @@
 namespace convert
 
 /// Re-encodes a JPEG, PNG, WebP, GIF, BMP, QOI or PPM file as JPEG XL. Transparent pixels are
-/// composited onto white, and the image shrinks to fit `max_side` (0 keeps its size).
-/// EXIF orientation and color profiles are ignored.
+/// composited onto white, EXIF orientation is applied, and the image shrinks to fit `max_side`
+/// (0 keeps its size). Color profiles are ignored.
 pub fn convert(file: [u8], max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
     let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
-    let src = image.flatten_rgba(image.decode(file, caps)?, 0x00ff_ffff)?
-    let long = std.num.max(src.w, src.h)
-    if max_side == 0 || long <= max_side { return jxl.encode(src.pixels, src.w, src.h, distance)? }
-    let w = fit(src.w, max_side, long)
-    let h = fit(src.h, max_side, long)
-    let small = image.resample(src, w, h, .Lanczos)?
-    jxl.encode(small.pixels, w, h, distance)?
+    let picture = image.flatten_rgba(image.decode(file, caps)?, 0x00ff_ffff)?
+    let long = std.num.max(picture.w, picture.h)
+    if max_side != 0 && long > max_side {
+        picture = image.resample(picture, fit(picture.w, max_side, long), fit(picture.h, max_side, long), .Lanczos)?
+    }
+    let out = upright(move picture, orientation(file))
+    jxl.encode(out.pixels, out.w, out.h, distance)?
 }
 
 /// `side * to / from`, rounded, at least 1.

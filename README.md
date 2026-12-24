@@ -41,7 +41,7 @@ From Blood, `jxl.encode(rgba, width, height, distance)` encodes pixels you alrea
 | Package | What it does |
 | --- | --- |
 | `jxl` | RGBA pixels to a JPEG XL codestream. No dependencies. |
-| `convert` | Image file to JPEG XL: decode, flatten, shrink, encode. |
+| `convert` | Image file to JPEG XL: decode, flatten, shrink, turn upright, encode. |
 | `bjxl` (in `cli/`) | The command-line tool. |
 | `jxl.wasm` (in `wasm/`) | The WebAssembly export and its JavaScript loader. |
 
@@ -49,8 +49,7 @@ From Blood, `jxl.encode(rgba, width, height, distance)` encodes pixels you alrea
 
 - No transparency: transparent pixels are composited onto white.
 - No progressive loading, and no lossless mode.
-- EXIF orientation and color profiles are ignored, so rotated phone photos come out sideways and
-  wide-gamut images are read as sRGB.
+- Color profiles are ignored, so wide-gamut images are read as sRGB.
 - Saturated blue detail loses more than red or green, as it does in libjxl-tiny.
 
 ## Test
