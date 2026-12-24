@@ -1,0 +1,210 @@
+/// Turns quantized coefficients back into pixels: the other side of group.blood. After libjxl's
+/// dec_modular.cc, compressed_dc.cc and dec_group.cc.
+namespace jxl
+
+/// What the frame header and the first section of a lossy file say.
+@derive(Copy)
+priv struct Settings {
+    priv x_scale: u64,
+    priv b_scale: u64,
+    priv passes: u64,
+    /// Low bits that the first of two passes leaves out.
+    priv late_bits: u64,
+    priv epf_iters: u32,
+    /// `Params.scale` and `Params.scale_dc`.
+    priv scale: f32,
+    priv scale_dc: f32,
+}
+
+priv fn read_lossy_header(alpha: bool, mut r: BitReader) -> Settings fails { DecodeError } {
+    r.expect(1, 0)? // frame header with explicit fields
+    r.expect(2, 0)? // regular frame
+    r.expect(1, 0)? // VarDCT
+    r.expect(2, 2)? // flags follow, minus 17
+    r.expect(8, 128 - 17)? // no smoothing of block means
+    r.expect(2, 0)? // no upsampling
+    if alpha { r.expect(2, 0)? }
+    let x_scale = r.read(3)
+    let b_scale = r.read(3)
+    let passes = r.read(2) + 1
+    let late_bits: u64 = 0
+    if passes > 2 || passes == 2 && alpha { fail .Unsupported }
+    if passes == 2 {
+        r.expect(2, 0)? // neither marked as enough for a smaller picture
+        late_bits = r.read(2)
+    }
+    let epf_iters = read_frame_end(alpha, mut r)?
+    Settings { x_scale, b_scale, passes, late_bits, epf_iters, scale: 0.0, scale_dc: 0.0 }
+}
+
+/// Undoes the part of [[dc_global]] before the tree.
+priv fn read_scales(mut s: Settings, mut r: BitReader) fails { DecodeError } {
+    r.expect(1, 1)? // default DC weights
+    s.scale = r.pick([(11, 1), (11, 2049), (12, 4097), (16, 8193)]).to_f32() / 65536.0
+    s.scale_dc = s.scale * r.pick([(0, 16), (5, 1), (8, 1), (16, 1)]).to_f32()
+    r.expect(1, 0)? // own block contexts
+    r.expect(16, 0)? // that depend on neither DC nor quantization
+    let map = read_context_map(BLOCK_CONTEXTS.len(), mut r)?
+    for i in 0..BLOCK_CONTEXTS.len() {
+        if map[i] != BLOCK_CONTEXTS[i] { fail .Unsupported }
+    }
+    r.expect(1, 1)? // default chroma from luma
+}
+
+/// Undoes [[dc_tokens]].
+priv fn read_dc_group(shared: Option<Tree>, index: u64, groups: u64, bx: u64, by: u64, mut plan: Plan, mut r: BitReader) fails { DecodeError } {
+    let w = std.num.min(DC_SIDE, plan.bw - bx)
+    let h = std.num.min(DC_SIDE, plan.bh - by)
+    r.expect(2, 0)? // no extra DC precision
+    let means = read_planes([(w, h), (w, h), (w, h)], 1 + index, shared, mut r)?
+    let blocks = plan.bw * plan.bh
+    let order: [u64; 3] = [1, 0, 2]
+    for n in 0..3u64 {
+        for i in 0..w * h { plan.dc[order[n] * blocks + (by + i / w) * plan.bw + bx + i % w] = means[n].px[i] }
+    }
+
+    let count = r.read(ceil_log2(w * h)) + 1
+    if count > w * h { fail .Malformed }
+    let tw = count_for(w, TILE)
+    let th = count_for(h, TILE)
+    let fields = read_planes([(tw, th), (tw, th), (count, 2), (w, h)], 1 + 2 * groups + index, shared, mut r)?
+    for n in 0..2u64 {
+        for i in 0..tw * th {
+            let tile = (by / TILE + i / tw) * plan.tw + bx / TILE + i % tw
+            plan.chroma[n * plan.tw * plan.th + tile] = std.num.clamp(fields[n].px[i], -128, 127)
+        }
+    }
+    for sharpness in fields[3].px {
+        if sharpness != 4 { fail .Unsupported }
+    }
+
+    // Shapes and strengths are listed for the first block of each transform only.
+    let next: u64 = 0
+    for y in by..by + h {
+        for x in bx..bx + w {
+            let at = y * plan.bw + x
+            if plan.shapes[at] == COVERED { continue }
+            if next == count { fail .Malformed }
+            let code = fields[2].px[next]
+            let q = fields[2].px[count + next] + 1
+            next += 1
+            if code < 0 || code > 255 || q > 255 { fail .Unsupported }
+            let shape = Shape.of(code.to_u8())
+            if shape.code().to_i32() != code { fail .Unsupported }
+            let second = if shape == .Tall { at + plan.bw } else { at + 1 }
+            if shape.blocks() == 2 {
+                // Both blocks have to be in the same group, and free.
+                let inside = if shape == .Tall { y + 1 < by + h && y % SIDE < SIDE - 1 } else { x + 1 < bx + w && x % SIDE < SIDE - 1 }
+                if !inside || plan.shapes[second] == COVERED { fail .Malformed }
+                plan.shapes[second] = COVERED
+                plan.quant[second] = std.num.max(q, 1).to_u8()
+            }
+            plan.shapes[at] = code.to_u8()
+            plan.quant[at] = std.num.max(q, 1).to_u8()
+        }
+    }
+    if next != count { fail .Malformed }
+}
+
+/// Undoes [[ac_global]]: the codes of each pass.
+priv fn read_ac_global(groups: u64, passes: u64, mut r: BitReader) -> Vec<Codebook> fails { DecodeError } {
+    r.expect(1, 1)? // default weights
+    r.expect(ceil_log2(groups), 0)? // one set of codes per pass
+    let books: Vec<Codebook> = []
+    for _ in 0..passes {
+        r.expect(2, 3)? // coefficient orders follow
+        r.expect(13, 0)? // none of them custom
+        books.push(read_codebook(AC_CONTEXT_MAP.len(), mut r)?)
+    }
+    books
+}
+
+/// Undoes [[code_block]], adding `unit` times each value to `q`. Returns the same count.
+priv fn read_block(shape: Shape, c: u64, guess: u32, unit: f32, book: Codebook, mut values: Values, mut r: BitReader, mut q: [f32; 128]) -> u32 fails { DecodeError } {
+    let skipped = shape.blocks()
+    let size = skipped * 64
+    let halve = skipped - 1
+    let kind: u64 = (if c == 1 { 0 } else { 2 }) + halve
+    let left = values.next(book, count_context(guess, kind), mut r)?.to_u64()
+    let per_block = (left + halve) >> halve
+    let previous: u64 = if left > size / 16 { 0 } else { 1 }
+    let k = skipped
+    while left > 0 {
+        if left > size - k { fail .Malformed } // more nonzeros than places
+        let v = values.next(book, coefficient_context(left, k, halve, kind, previous), mut r)?
+        previous = if v != 0 { 1 } else { 0 }
+        if v != 0 { q[if skipped == 1 { ORDER_8X8[k] } else { ORDER_16X8[k] }] += unpack_signed(v).to_f32() * unit }
+        left -= previous
+        k += 1
+    }
+    per_block.to_u32()
+}
+
+/// Reads one group, whose first block is at `bx`, `by`, and draws it in `px`: X, then Y, then B, for
+/// all blocks of the picture. There is a reader per pass.
+priv fn read_group(plan: Plan, s: Settings, weights: Weights, books: Vec<Codebook>, bx: u64, by: u64, mut readers: Vec<BitReader>, mut px: Vec<f32>) fails { DecodeError } {
+    let nonzeros = [[0u32; 3072]; 2]
+    let values: Vec<Values> = []
+    for r in mut readers { values.push(Values.start(0, mut r)) }
+    let blocks = plan.bw * plan.bh
+    let stride = plan.bw * 8
+    let boosts = [std.f32.pow(1.25, s.x_scale.to_f32() - 2.0), 1.0, std.f32.pow(1.25, s.b_scale.to_f32() - 2.0)]
+    for row in 0..std.num.min(SIDE, plan.bh - by) {
+        for r in readers { r.check()? }
+        for col in 0..std.num.min(SIDE, plan.bw - bx) {
+            let block = (by + row) * plan.bw + bx + col
+            if plan.shapes[block] == COVERED { continue }
+            let shape = Shape.of(plan.shapes[block])
+            let coeffs = [[0.0f32; 128]; 3]
+            for n in 0..books.len() {
+                let unit = if n + 1 < books.len() { (1u32 << s.late_bits.to_u32()).to_f32() } else { 1.0 }
+                for c in [1u64, 0, 2] {
+                    let here = c * 1024 + row * SIDE + col
+                    let guess = guess_nonzeros(nonzeros[n], here, col, row)
+                    let count = read_block(shape, c, guess, unit, books[n], mut values[n], mut readers[n], mut coeffs[c])?
+                    note_nonzeros(shape, here, count, mut nonzeros[n])
+                }
+            }
+
+            let step = s.scale * plan.quant[block].to_f32()
+            let size = shape.blocks() * 64
+            for c in 0..3u64 {
+                let first = weights_at(shape, c)
+                let unit = 1.0 / (step * boosts[c])
+                for i in 0..size { coeffs[c][i] = restored(coeffs[c][i], RESTORED_ONE[c]) * weights.steps[first + i] * unit }
+            }
+            let tile = (by + row) / TILE * plan.tw + (bx + col) / TILE
+            let fx = x_ratio(plan.chroma[tile])
+            let fb = b_ratio(plan.chroma[plan.tw * plan.th + tile])
+            for i in 0..size {
+                coeffs[0][i] += fx * coeffs[1][i]
+                coeffs[2][i] += fb * coeffs[1][i]
+            }
+            let (x0, y0, b0) = load_dc(plan, blocks, block, s.scale_dc)
+            let first = [x0, y0, b0]
+            let second = first
+            if shape.blocks() == 2 {
+                let (x1, y1, b1) = load_dc(plan, blocks, if shape == .Tall { block + plan.bw } else { block + 1 }, s.scale_dc)
+                second = [x1, y1, b1]
+            }
+            for c in 0..3u64 {
+                if shape.blocks() == 2 {
+                    let (low, slope) = from_means(first[c], second[c])
+                    coeffs[c][0] = low
+                    coeffs[c][1] = slope
+                } else {
+                    coeffs[c][0] = first[c]
+                }
+                backward(shape, coeffs[c], mut px, c * blocks * 64 + (by + row) * 8 * stride + (bx + col) * 8, stride)
+            }
+        }
+    }
+    for v in values { v.finish()? }
+    for r in readers { r.check()? }
+}
+
+/// Undoes [[store_dc]].
+priv fn load_dc(plan: Plan, blocks: u64, at: u64, scale: f32) -> (f32, f32, f32) {
+    let y = plan.dc[blocks + at].to_f32() / (512.0 * scale)
+    (plan.dc[at].to_f32() / (4096.0 * scale), y, plan.dc[2 * blocks + at].to_f32() / (256.0 * scale) + y)
+}

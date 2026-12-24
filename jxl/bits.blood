@@ -52,3 +52,95 @@ priv fn floor_log2(n: u32) -> u32 { 31 - n.leading_zeros() }
 @inline
 @overflow(wrap)
 priv fn pack_signed(v: i32) -> u32 { ((v << 1) ^ (v >> 31)).to_u32() }
+
+/// Undoes [[pack_signed]].
+@inline
+@overflow(wrap)
+priv fn unpack_signed(v: u32) -> i32 { ((v >> 1) ^ (0 - (v & 1))).to_i32() }
+
+/// Reads what [[BitWriter]] wrote. Past the end it reads zeros, which `check` reports, so that not
+/// every read has to.
+pub struct BitReader {
+    priv bytes: Vec<u8>,
+    /// Bytes taken into `pending`, counting those past the end.
+    priv at: u64,
+    priv pending: u64,
+    priv held: u64,
+}
+
+pub fn BitReader.new(bytes: [u8]) -> BitReader { BitReader { bytes: bytes.to_vec(), at: 0, pending: 0, held: 0 } }
+
+@inline
+pub fn BitReader.fill(mut r: BitReader) {
+    while r.held <= 56 {
+        if r.at < r.bytes.len() { r.pending |= r.bytes[r.at].to_u64() << r.held }
+        r.at += 1
+        r.held += 8
+    }
+}
+
+/// The next `n` bits, without moving past them.
+@inline
+pub fn BitReader.peek(mut r: BitReader, n: u64) -> u64 requires n <= 32 {
+    if r.held < n { r.fill() }
+    r.pending & ((1u64 << n) - 1)
+}
+
+/// Moves past bits that `peek` returned.
+@inline
+pub fn BitReader.skip(mut r: BitReader, n: u64) requires n <= 32 {
+    r.pending >>= n
+    r.held -= n
+}
+
+@inline
+pub fn BitReader.read(mut r: BitReader, n: u64) -> u64 requires n <= 32 {
+    let v = r.peek(n)
+    r.skip(n)
+    v
+}
+
+/// Bits read so far.
+pub fn BitReader.position(r: BitReader) -> u64 { r.at * 8 - r.held }
+
+/// Fails if more was read than there is.
+pub fn BitReader.check(r: BitReader) fails { DecodeError } {
+    if r.position() > r.bytes.len() * 8 { fail .Malformed }
+}
+
+/// Fails unless the next `n` bits are `value`, the only one supported there.
+pub fn BitReader.expect(mut r: BitReader, n: u64, value: u64) fails { DecodeError } {
+    let v = r.read(n)
+    r.check()?
+    if v != value { fail .Unsupported }
+}
+
+/// Moves to the next whole byte, past bits that must be zero.
+pub fn BitReader.align(mut r: BitReader) fails { DecodeError } {
+    if r.read(r.held % 8) != 0 { fail .Malformed }
+}
+
+/// Moves past exactly what `w` wrote, if that comes next.
+pub fn BitReader.matches(mut r: BitReader, w: BitWriter) -> bool {
+    let start = r.position()
+    let same = true
+    for byte in w.bytes { same = same && r.read(8) == byte.to_u64() }
+    same = same && r.read(w.used) == w.pending
+    if !same { r.seek(start) }
+    same
+}
+
+/// Moves to a position in bits.
+pub fn BitReader.seek(mut r: BitReader, to: u64) {
+    r.at = to / 8
+    r.pending = 0
+    r.held = 0
+    let _ = r.read(to % 8)
+}
+
+/// Reads a number stored as one of four ranges: 2 bits pick one, whose bits follow, and its start
+/// is added.
+pub fn BitReader.pick(mut r: BitReader, ranges: [(u64, u64); 4]) -> u64 {
+    let (bits, start) = ranges[r.read(2)]
+    r.read(bits) + start
+}

@@ -194,7 +194,7 @@ priv fn further(a: i32, b: i32) -> i32 { if b.abs() > a.abs() { b } else { a } }
 
 /// The weighted prediction of one plane, in scan order: four predictors, averaged by how well each
 /// did nearby. All sums are in eighths, and must match every other decoder's to the bit.
-priv struct Weighted {
+pub struct Weighted {
     /// Values per row, plus two.
     priv row: u64,
     /// For the row above and this one: each predictor's errors, and those of the average.
@@ -206,7 +206,7 @@ priv struct Weighted {
     priv guess: i32,
 }
 
-priv fn Weighted.new(width: u64) -> Weighted {
+pub fn Weighted.new(width: u64) -> Weighted {
     let row = width + 2
     Weighted {
         row,
@@ -224,7 +224,7 @@ priv const FAR: i32 = 1 << 23
 /// Predicts the pixel at `x`, `y` from its neighbors. Returns the largest error around it, whose
 /// size tells how much to trust the prediction, which is `guess` in eighths.
 @inline(always)
-priv fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, right: i32) -> i32 {
+pub fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, right: i32) -> i32 {
     let here = if y % 2 == 1 { 0 } else { p.row }
     let above = p.row - here
     let i_n = above + x
@@ -272,7 +272,7 @@ priv fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, r
 
 /// Compares the predictions for the pixel at `x`, `y` with what it was.
 @inline(always)
-priv fn Weighted.learn(mut p: Weighted, x: u64, y: u64, v: i32) {
+pub fn Weighted.learn(mut p: Weighted, x: u64, y: u64, v: i32) {
     let here = if y % 2 == 1 { 0 } else { p.row }
     let above = p.row - here
     p.errors[here + x] = std.num.clamp(p.guess - v * 8, -FAR, FAR)

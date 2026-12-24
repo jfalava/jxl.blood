@@ -249,10 +249,13 @@ priv fn quantize(coeffs: [f32; 128], inverse: [f32; 1152], shape: Shape, c: u64,
     }
 }
 
-/// The value the decoder restores for a quantized Y coefficient, before weighting.
+/// What a quantized coefficient of 1 stands for in X, Y and B.
+priv const RESTORED_ONE: [f32; 3] = [0.94534993, 0.9299455, 0.9500649]
+
+/// The value the decoder restores for a quantized coefficient, before weighting.
 @inline
-priv fn restored(q: f32) -> f32 {
-    if q == 0.0 { 0.0 } else if q == 1.0 { 0.9299455 } else if q == -1.0 { -0.9299455 } else { q - 0.145 / q }
+priv fn restored(q: f32, one: f32) -> f32 {
+    if q == 0.0 { 0.0 } else if q == 1.0 { one } else if q == -1.0 { -one } else { q - 0.145 / q }
 }
 
 /// Which bucket a coefficient's position, and the number of nonzeros left, fall into.
@@ -321,7 +324,7 @@ priv fn code_group(g: Group, weights: Weights, p: Params, mut plan: Plan, mut ac
             quantize(coeffs[1], weights.inverse, shape, 1, step, mut quantized[1])
             let first = weights_at(shape, 1)
             for i in 0..size {
-                let y = restored(quantized[1][i]) * weights.steps[first + i] / step
+                let y = restored(quantized[1][i], RESTORED_ONE[1]) * weights.steps[first + i] / step
                 coeffs[0][i] -= fx * y
                 coeffs[2][i] -= fb * y
             }
@@ -331,23 +334,45 @@ priv fn code_group(g: Group, weights: Weights, p: Params, mut plan: Plan, mut ac
             for n in 0..ac.len() {
                 for c in [1u64, 0, 2] {
                     let here = c * 1024 + row * SIDE + col
-                    let guess: u32 = if row == 0 && col == 0 {
-                        32
-                    } else if col == 0 {
-                        nonzeros[n][here - SIDE]
-                    } else if row == 0 {
-                        nonzeros[n][here - 1]
-                    } else {
-                        (nonzeros[n][here - SIDE] + nonzeros[n][here - 1] + 1) / 2
-                    }
+                    let guess = guess_nonzeros(nonzeros[n], here, col, row)
                     let count = code_block(shape, c, pass_share(quantized[c], ac.len(), n), guess, mut ac[n][group])
-                    nonzeros[n][here] = count
-                    if shape == .Tall { nonzeros[n][here + SIDE] = count }
-                    if shape == .Wide { nonzeros[n][here + 1] = count }
+                    note_nonzeros(shape, here, count, mut nonzeros[n])
                 }
             }
         }
     }
+}
+
+/// How many nonzeros a block should have, going by those to its left and on top.
+@inline
+priv fn guess_nonzeros(counts: [u32; 3072], here: u64, col: u64, row: u64) -> u32 {
+    if row == 0 && col == 0 { return 32 }
+    if col == 0 { return counts[here - SIDE] }
+    if row == 0 { return counts[here - 1] }
+    (counts[here - SIDE] + counts[here - 1] + 1) / 2
+}
+
+/// Keeps a block's count for the guesses to come.
+@inline
+priv fn note_nonzeros(shape: Shape, here: u64, count: u32, mut counts: [u32; 3072]) {
+    counts[here] = count
+    if shape == .Tall { counts[here + SIDE] = count }
+    if shape == .Wide { counts[here + 1] = count }
+}
+
+/// The context of a block's nonzero count.
+@inline
+priv fn count_context(guess: u32, kind: u64) -> u64 {
+    let bucket: u32 = if guess < 8 { guess } else if guess >= 64 { 36 } else { 4 + guess / 2 }
+    bucket.to_u64() * 4 + kind
+}
+
+/// The context of a coefficient: `left` nonzeros are still to come, this one included, and
+/// `previous` is 1 if the last one wasn't zero.
+@inline
+priv fn coefficient_context(left: u64, k: u64, halve: u64, kind: u64, previous: u64) -> u64 {
+    let near = NONZERO_CONTEXT[(left + halve) >> halve] + FREQUENCY_CONTEXT[k >> halve]
+    4 * 37 + 458 * kind + near.to_u64() * 2 + previous
 }
 
 priv fn store_dc(scale: f32, blocks: u64, at: u64, x: f32, y: f32, b: f32, mut plan: Plan) {
@@ -370,15 +395,12 @@ priv fn code_block(shape: Shape, c: u64, q: [f32; 128], guess: u32, mut tokens: 
     let left = size - zeros.reduce_add().to_u64()
     let per_block = (left + halve) >> halve
     let kind: u64 = (if c == 1 { 0 } else { 2 }) + halve
-    let bucket: u32 = if guess < 8 { guess } else if guess >= 64 { 36 } else { 4 + guess / 2 }
-    tokens.push(word(AC_CONTEXT_MAP[bucket.to_u64() * 4 + kind].to_u32(), left.to_u32()))
-    let base = 4 * 37 + 458 * kind
+    tokens.push(word(AC_CONTEXT_MAP[count_context(guess, kind)].to_u32(), left.to_u32()))
     let previous: u64 = if left > size / 16 { 0 } else { 1 }
     let k = skipped
     while left > 0 {
         let v = if skipped == 1 { q[ORDER_8X8[k]] } else { q[ORDER_16X8[k]] }
-        let near = NONZERO_CONTEXT[(left + halve) >> halve] + FREQUENCY_CONTEXT[k >> halve]
-        let context = AC_CONTEXT_MAP[base + near.to_u64() * 2 + previous]
+        let context = AC_CONTEXT_MAP[coefficient_context(left, k, halve, kind, previous)]
         tokens.push(word(context.to_u32(), pack_signed(v.to_i32())))
         previous = if v != 0.0 { 1 } else { 0 }
         left -= previous

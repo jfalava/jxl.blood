@@ -1,6 +1,7 @@
 // Encodes generated images with the built module and decodes them with libjxl's `djxl`. jxl-oxide has
-// to read them as well, because libjxl accepts some files that other decoders don't.
-// Usage: npm install --no-save jxl-oxide-wasm@0.12.6 && node wasm/check.mjs out/jxl.wasm
+// to read them as well, because libjxl accepts some files that other decoders don't. The built
+// command-line tool has to decode them to the same pixels.
+// Usage: npm install --no-save jxl-oxide-wasm@0.12.6 && node wasm/check.mjs out/jxl.wasm out/bjxl
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -125,6 +126,29 @@ function decode(file, { w, h, channels }, ...options) {
   return { decoded: pam.subarray(start) };
 }
 
+/**
+ * Pixels this repository's decoder makes of a file for a picture, or why it can't, and the lossless
+ * file made from its result.
+ */
+function decodeOurselves(file, source, ...options) {
+  writeFileSync(join(dir, "b.jxl"), file);
+  const run = spawnSync(process.argv[3], [join(dir, "b.jxl"), join(dir, "b.png")], { encoding: "utf8" });
+  if (run.error) throw run.error;
+  if (run.status !== 0) return { problem: `refused: ${run.stderr || run.signal}` };
+  // The shortest way to the pixels of a PNG file. Lossless files are checked on their own.
+  const again = convert(module, readFileSync(join(dir, "b.png")), { quality: 100 });
+  return { ...decode(again, source, ...options), again };
+}
+
+/** Checks this repository's decoder on a file. It may be 1 off, because `djxl` dithers lossy pixels. */
+function checkDecoder(name, file, source, decoded, exact) {
+  if (!decoded) return;
+  const { decoded: ours, problem } = decodeOurselves(file, source);
+  let off = 0;
+  for (let i = 0; ours && i < ours.length; i++) off = Math.max(off, Math.abs(ours[i] - decoded[i]));
+  check(`${name}, decoded`, problem ?? (off > (exact ? 0 : 1) && `${off} off djxl's pixels`));
+}
+
 /** PSNR of channels `c0..c1` in the rectangle from `x0`, `y0` to `x1`, `y1`. Infinity when equal. */
 function psnr({ w, h, channels, pixels }, decoded, { x0 = 0, y0 = 0, x1 = w, y1 = h, c0 = 0, c1 = 3 } = {}) {
   let error = 0;
@@ -149,13 +173,13 @@ for (const [w, h] of SIZES) {
   for (const clear of [false, true]) {
     const source = picture(w, h, { clear });
     for (const [quality, floor] of QUALITIES) {
-      const { decoded, problem } = decode(convert(module, source.file, { quality }), source);
+      const name = `${w}x${h}${clear ? " with alpha" : ""} quality ${quality}`;
+      const file = convert(module, source.file, { quality });
+      const { decoded, problem } = decode(file, source);
       const score = decoded ? psnr(source, decoded) : 0;
       const alphaKept = !clear || (decoded && psnr(source, decoded, { c0: 3, c1: 4 }) === Infinity);
-      check(
-        `${w}x${h}${clear ? " with alpha" : ""} quality ${quality}`,
-        problem ?? (score < floor ? `${score.toFixed(1)} dB, expected ${floor}` : !alphaKept && "alpha changed"),
-      );
+      check(name, problem ?? (score < floor ? `${score.toFixed(1)} dB, expected ${floor}` : !alphaKept && "alpha changed"));
+      checkDecoder(name, file, source, decoded, quality === 100);
     }
   }
 }
@@ -194,9 +218,11 @@ for (const [w, h] of SIZES) {
     pixels.set(ink ? [30, 30, 30] : x < 150 ? [255, 255, 255] : [250, 210, 60], i * 3);
   }
   const source = { w, h, channels: 3, pixels };
-  const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
+  const file = convert(module, png(w, h, 3, pixels));
+  const { decoded, problem } = decode(file, source);
   const score = decoded ? psnr(source, decoded) : 0;
   check("thin lines", problem ?? (score < 30.2 && `${score.toFixed(1)} dB, expected 30.2`));
+  checkDecoder("thin lines", file, source, decoded);
 }
 
 // Drawings made of the same few shapes over and over, lossless. The color counts are described in
@@ -220,6 +246,7 @@ for (const [colors, channels, limit] of [[2, 3, 30_000], [300, 4, 80_000], [4000
   const { decoded, problem } = decode(file, source);
   const exact = decoded && psnr(source, decoded, { c1: channels }) === Infinity;
   check(`${colors} colors`, problem ?? (!exact ? "pixels changed" : file.length > limit && `${file.length} bytes, expected ${limit}`));
+  checkDecoder(`${colors} colors`, file, source, decoded, true);
 }
 
 // Display P3, which has a name in the file, and its primaries with a curve that needs the profile
@@ -231,14 +258,25 @@ for (const [name, curve, expected] of [
   const icc = profile(curve);
   const source = { w: 16, h: 16, channels: 3, pixels: Buffer.alloc(768, Buffer.from([200, 100, 50])) };
   const file = png(16, 16, 3, source.pixels, icc);
-  const { decoded, problem } = decode(convert(module, file), source, "--color_space=RGB_D65_SRG_Rel_SRG");
+  const lossy = convert(module, file);
+  const { decoded, problem } = decode(lossy, source, "--color_space=RGB_D65_SRG_Rel_SRG");
   const seen = decoded && [...decoded.subarray(0, 3)];
   check(`colors in ${name}`, problem ?? (seen.some((v, c) => Math.abs(v - expected[c]) > 5) && `${seen}, expected ${expected}`));
 
   const back = join(dir, "back.icc");
-  const exact = decode(convert(module, file, { quality: 100 }), source, `--icc_out=${back}`);
+  const lossless = convert(module, file, { quality: 100 });
+  const exact = decode(lossless, source, `--icc_out=${back}`);
   const kept = name === "Display P3" || (exact.decoded && readFileSync(back).equals(icc));
   check(`lossless with ${name}`, exact.problem ?? (psnr(source, exact.decoded) < Infinity ? "pixels changed" : !kept && "profile changed"));
+
+  // Our decoder leaves pixels in the profile's colors, and has to pass the profile on.
+  for (const [kind, made] of [["lossy", lossy], ["lossless", lossless]]) {
+    const ours = decodeOurselves(made, source, "--color_space=RGB_D65_SRG_Rel_SRG");
+    const seen = ours.decoded && [...ours.decoded.subarray(0, 3)];
+    check(`${kind} with ${name}, decoded`, ours.problem ?? (seen.some((v, c) => Math.abs(v - expected[c]) > 5) && `${seen}, expected ${expected}`));
+    // The same pixels and profile make the same file again.
+    if (kind === "lossless") check(`${name} there and back`, !ours.again || Buffer.compare(ours.again, lossless) ? "a different file" : undefined);
+  }
 }
 
 rmSync(dir, { recursive: true });

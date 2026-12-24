@@ -1,6 +1,6 @@
 namespace bjxl
 
-priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]"
+priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jxl OUTPUT.png"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let a = std.os.args()
@@ -10,6 +10,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let max_side = if a.len() > 3 { std.num.parse_u64(a[3])? } else { 0 }
         if !(quality >= 0.0 && quality <= 100.0) || max_side > 65_535 { return complain(USAGE, 2) }
         let file = std.sys.Fs.read(a[0])?
+        if file.len() > 1 && file[0] == 0xff && file[1] == 0x0a {
+            if a.len() > 2 { return complain(USAGE, 2) }
+            std.sys.Fs.write(a[1], jxl.convert.to_png(file)?)?
+            return 0
+        }
         let out = jxl.convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()))?
         std.sys.Fs.write(a[1], out)?
         0
@@ -17,9 +22,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.IoError { path, .. } => complain("bjxl: can't read or write $path", 1),
         std.Malformed { .. } => complain(USAGE, 2),
         std.Overflow { .. } => complain(USAGE, 2),
+        jxl.DecodeError.Unsupported => complain("bjxl: only reads JPEG XL files that bjxl made, since version 0.2.0", 1),
         jxl.Error.BadSize => complain("bjxl: the image is larger than 65,535 pixels on a side", 1),
         jxl.Error.BadDistance => complain(USAGE, 2),
-        e => complain("bjxl: can't decode ${a[0]}: $e", 1),
+        jxl.DecodeError.Malformed | jxl.DecodeError.TooLarge => complain("bjxl: can't decode ${a[0]}", 1),
+        image.Error.Malformed | image.Error.Unsupported => complain("bjxl: can't decode ${a[0]}", 1),
+        image.Error.PixelLimit { .. } => complain("bjxl: can't decode ${a[0]}", 1),
     }
 }
 

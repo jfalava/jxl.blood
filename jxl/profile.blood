@@ -298,3 +298,188 @@ priv fn near_kind(b: u8) -> u32 {
     let kind = byte_kind(b)
     if kind < 2 { kind } else if b < 16 { 2 } else if b > 240 { 3 } else { 4 }
 }
+
+/// Undoes [[write_colors]].
+priv fn read_colors(mut r: BitReader) -> Colors fails { DecodeError } {
+    for colors in [Colors.Srgb, Colors.DisplayP3, Colors.AdobeRgb, Colors.Profile] {
+        let w = BitWriter.new()
+        write_colors(colors, mut w)
+        if r.matches(w) { return colors }
+    }
+    r.check()?
+    fail .Unsupported
+}
+
+/// The profile of a file's pixels. A stored one comes next in the file.
+priv fn profile_for(colors: Colors, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+    match colors {
+        .Srgb => [],
+        .DisplayP3 => make_profile(P3_XYZ, .None),
+        .AdobeRgb => make_profile(ADOBE_XYZ, .Some(563)),
+        .Profile => read_profile(mut r)?,
+    }
+}
+
+/// Primaries as XYZ with a D50 white, in fixed point with 16 bits after the point.
+priv const P3_XYZ: [i32; 9] = [33759, 15807, -69, 19135, 45367, 2745, 10296, 4363, 51385]
+priv const ADOBE_XYZ: [i32; 9] = [39960, 20389, 1276, 13453, 41004, 3989, 9777, 4143, 48797]
+
+/// The least a profile needs: a name, the white, the primaries, and one curve for all of them. That
+/// is sRGB's, or a power in 256ths.
+priv fn make_profile(primaries: [i32; 9], power: Option<u32>) -> Vec<u8> {
+    let names = b"desccprtwtptrXYZgXYZbXYZrTRCgTRCbTRC"
+    let tags: Vec<u8> = []
+    let table: Vec<u8> = []
+    let start = 128 + 4 + 9 * 12
+    push_big_endian(9, 4, mut table)
+    let at: u64 = 0
+    for i in 0..9u64 {
+        // Tags with the same contents share them.
+        if i != 1 && i < 7 {
+            at = start + tags.len()
+            if i == 0 {
+                tags.append_copy(b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS\0\0\0\x02\0\0\0\x1c\0-\0\0")
+            } else if i < 6 {
+                tags.append_copy(b"XYZ \0\0\0\0")
+                let white: [i32; 3] = [63190, 65536, 54061]
+                for k in 0..3u64 { push_big_endian((if i == 2 { white[k] } else { primaries[(i - 3) * 3 + k] }).to_u32(), 4, mut tags) }
+            } else if power is .Some(p) {
+                tags.append_copy(b"curv\0\0\0\0\0\0\0\x01")
+                push_big_endian(p, 2, mut tags)
+                push_big_endian(0, 2, mut tags)
+            } else {
+                tags.append_copy(b"para\0\0\0\0\0\x03\0\0")
+                for v in [157_286u32, 62_119, 3417, 5072, 2651] { push_big_endian(v, 4, mut tags) }
+            }
+        }
+        for letter in names[i * 4..i * 4 + 4] { table.push(letter) }
+        push_big_endian(at.to_u32(), 4, mut table)
+        push_big_endian((start + tags.len() - at).to_u32(), 4, mut table)
+    }
+    let out: Vec<u8> = []
+    push_big_endian((start + tags.len()).to_u32(), 4, mut out)
+    out.append_copy(b"\0\0\0\0\x04\0\0\0mntrRGB XYZ ")
+    for i in 24..128u64 { out.push(0) }
+    let usual = usual_header(out)
+    for i in 24..128u64 { out[i] = usual[i] }
+    out.append_copy(table)
+    out.append_copy(tags)
+    out
+}
+
+priv fn push_big_endian(n: u32, size: u32, mut out: Vec<u8>) {
+    for i in 0..size { out.push((n >> (8 * (size - 1 - i))).to_u8()) }
+}
+
+/// Larger than any profile a JPEG file can hold.
+priv const MAX_PROFILE: u64 = 1 << 24
+
+/// Undoes [[write_profile]].
+priv fn read_profile(mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+    let n = r.read(2)
+    if n == 2 {
+        n = 17 + r.read(8)
+    } else if n == 3 {
+        n = r.read(12)
+        let shift: u64 = 12
+        while r.read(1) == 1 {
+            if shift > 28 { fail .Unsupported }
+            n |= r.read(8) << shift
+            shift += 8
+        }
+    }
+    r.check()?
+    if n > MAX_PROFILE { fail .Unsupported }
+    let book = read_codebook(41, mut r)?
+    let values = Values.start(0, mut r)
+    let bytes: Vec<u8> = []
+    for i in 0..n {
+        let context = if i <= 128 { 0 } else { 1 + byte_kind(bytes[i - 1]) + near_kind(bytes[i - 2]) * 8 }
+        let v = values.next(book, context.to_u64(), mut r)?
+        if v > 255 { fail .Malformed }
+        bytes.push(v.to_u8())
+    }
+    values.finish()?
+    r.check()?
+
+    // The size, then commands, which have to be those of the encoder.
+    let at: u64 = 0
+    let size = read_varint(bytes, mut at)
+    if size < 128 || size > n { fail .Unsupported }
+    let commands: Vec<u8> = [0, 1]
+    push_varint(size - 128, mut commands)
+    let expected: Vec<u8> = []
+    push_varint(commands.len(), mut expected)
+    expected.append_copy(commands)
+    if !has(bytes, at, expected) || at + expected.len() + size != n { fail .Unsupported }
+    let icc = bytes[at + expected.len()..].to_vec()
+    // What is usual for a byte of the header can depend on bytes before it.
+    let first: Vec<u8> = []
+    push_big_endian(size.to_u32(), 4, mut first)
+    for i in 0..128u64 {
+        let usual = if i < 4 { first[i] } else { usual_header(icc)[i] }
+        icc[i] = icc[i].wrapping_add(usual)
+    }
+    icc
+}
+
+/// Undoes [[push_varint]], and moves `at` past it.
+priv fn read_varint(bytes: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while at < bytes.len() && shift < 63 {
+        let b = bytes[at].to_u64()
+        at += 1
+        n |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    n
+}
+
+/// Undoes a [[Space]]: how much of each cone response goes into red, green and blue, and for each
+/// of those the light halfway between every two bytes.
+pub struct Unspace {
+    priv mix: [f32; 9],
+    priv halfway: [f32; 768],
+    /// The byte for light from 0 to 1 in steps of 1/4096, or one a little below it.
+    priv near: Vec<u8>,
+}
+
+/// `.None` when the space gives several colors the same light, or darker light to a higher byte.
+priv fn undo_space(s: Space) -> Option<Unspace> {
+    let m = [0.0f64; 9]
+    for i in 0..9u64 { m[i] = s.mix[i].to_f64() }
+    let inverse = [0.0f64; 9]
+    for i in 0..9u64 {
+        // The cofactor of the entry across the diagonal.
+        let (a, b) = ((i % 3 + 1) % 3, (i % 3 + 2) % 3)
+        let (c, d) = ((i / 3 + 1) % 3, (i / 3 + 2) % 3)
+        inverse[i] = m[a * 3 + c] * m[b * 3 + d] - m[a * 3 + d] * m[b * 3 + c]
+    }
+    let size = m[0] * inverse[0] + m[1] * inverse[3] + m[2] * inverse[6]
+    if !(size.abs() > 0.000001) { return .None }
+    let out = Unspace { mix: [0.0f32; 9], halfway: [0.0f32; 768], near: Vec.filled<u8>(3 * 4096, 0) }
+    for i in 0..9u64 { out.mix[i] = (inverse[i] / size).to_f32() }
+    for c in 0..3u64 {
+        for i in 0..255u64 {
+            let (low, high) = (s.linear[c * 256 + i], s.linear[c * 256 + i + 1])
+            if high < low { return .None }
+            out.halfway[c * 256 + i] = (low + high) * 0.5
+        }
+        let byte: u64 = 0
+        for i in 0..4096u64 {
+            while byte < 255 && i.to_f32() / 4096.0 >= out.halfway[c * 256 + byte] { byte += 1 }
+            out.near[c * 4096 + i] = byte.to_u8()
+        }
+    }
+    .Some(out)
+}
+
+/// The byte for an amount of red, green or blue light.
+@inline(always)
+pub fn Unspace.byte(s: Unspace, c: u64, light: f32) -> u8 {
+    let byte = s.near[c * 4096 + std.num.clamp((light * 4096.0).to_i32(), 0, 4095).to_u64()].to_u64()
+    while byte < 255 && light >= s.halfway[c * 256 + byte] { byte += 1 }
+    byte.to_u8()
+}

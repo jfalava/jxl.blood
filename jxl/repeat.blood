@@ -39,15 +39,17 @@ priv fn with_copies(tokens: Vec<u32>, width: u64, contexts: u64) -> Vec<u32> {
     out
 }
 
+/// How many values back the place number `i` of `NEAR` is.
+priv fn near_distance(i: u64, width: u64) -> u64 {
+    std.num.max(NEAR[2 * i].to_i64() + NEAR[2 * i + 1].to_i64() * width.to_i64(), 1).to_u64()
+}
+
 /// For every token, the longest copy from one of the nearest places, and the longest from any.
 priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyable>) {
     let n = tokens.len()
     let distances: Vec<u64> = []
     let codes = Vec.filled<u32>(8 * width + 9, 0)
-    for i in 0..120u64 {
-        let d = NEAR[2 * i].to_i64() + NEAR[2 * i + 1].to_i64() * width.to_i64()
-        distances.push(std.num.max(d, 1).to_u64())
-    }
+    for i in 0..120u64 { distances.push(near_distance(i, width)) }
     for back in 0..120u64 { codes[distances[119 - back]] = 120 - back.to_u32() }
 
     let near = Vec.with_capacity<Copyable>(n)

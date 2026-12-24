@@ -165,7 +165,7 @@ priv fn build_code(histogram: [u32; 128]) -> Code {
         let w = BitWriter.new()
         w.write(2, 1) // one symbol
         write_small(only, mut w)
-        return lay_out(counts, move w)
+        return lay_out(counts, ENTRY, move w)
     }
     let best_counts = [0u32; 128]
     let best = BitWriter.new()
@@ -189,7 +189,7 @@ priv fn build_code(histogram: [u32; 128]) -> Code {
             best = move w
         }
     }
-    lay_out(best_counts, move best)
+    lay_out(best_counts, ENTRY, move best)
 }
 
 /// How many bits below its highest a count of `log` bits keeps.
@@ -304,9 +304,9 @@ priv fn run_at(counts: [u32; 128], rest: u64, size: u64, s: u64) -> u64 {
     end - s
 }
 
-/// Lays symbols out over the slots exactly as the decoder does: one table entry per symbol, where
-/// symbols with too few slots lend the rest of their entry to one with too many.
-priv fn lay_out(counts: [u32; 128], move description: BitWriter) -> Code {
+/// Lays symbols out over the slots exactly as the decoder does: one table entry per symbol, of
+/// `entry` slots, where symbols with too few slots lend the rest of theirs to one with too many.
+priv fn lay_out(counts: [u32; 128], entry: u32, move description: BitWriter) -> Code {
     let starts = [0u32; 128]
     let at: u32 = 0
     let single = false
@@ -325,22 +325,22 @@ priv fn lay_out(counts: [u32; 128], move description: BitWriter) -> Code {
     let lent_from = [0u32; 128]
     let over: Vec<u64> = []
     let under: Vec<u64> = []
-    for s in 0..ALPHABET {
-        if own[s] > ENTRY { over.push(s) }
-        if own[s] < ENTRY { under.push(s) }
+    for s in 0..(SLOTS / entry).to_u64() {
+        if own[s] > entry { over.push(s) }
+        if own[s] < entry { under.push(s) }
     }
     while over.len() > 0 {
         let from = over.pop() ?? 0
         let to = under.pop() ?? 0
-        own[from] -= ENTRY - own[to]
+        own[from] -= entry - own[to]
         lent_to[to] = from
         lent_from[to] = own[from]
-        if own[from] < ENTRY { under.push(from) }
-        if own[from] > ENTRY { over.push(from) }
+        if own[from] < entry { under.push(from) }
+        if own[from] > entry { over.push(from) }
     }
-    for s in 0..ALPHABET {
-        for k in 0..ENTRY {
-            let slot = s.to_u32() * ENTRY + k
+    for s in 0..(SLOTS / entry).to_u64() {
+        for k in 0..entry {
+            let slot = s.to_u32() * entry + k
             if k < own[s] {
                 slots[(starts[s] + k).to_u64()] = slot.to_u16()
             } else {

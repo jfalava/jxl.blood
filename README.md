@@ -2,8 +2,10 @@
 
 A JPEG XL encoder, lossy and lossless, written in [Blood](https://blood-lang.org). It takes an image
 file and returns a JPEG XL file, as a command-line tool or a WebAssembly module with no host imports.
-It keeps transparency and color profiles, and turns photos upright. Decoding and resizing are Blood
-too, through its `image` package.
+It keeps transparency and color profiles, and turns photos upright. Reading other formats and
+resizing are Blood too, through its `image` package.
+
+There is also a decoder, for the encoder's own files. It refuses most files from other encoders.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
@@ -26,6 +28,7 @@ Add `--opt z` to the second build for a module about a fifth smaller after gzip.
 out/bjxl photo.jpg photo.jxl          # quality 90
 out/bjxl photo.jpg small.jxl 80 1920  # quality 80, longest side 1920
 out/bjxl logo.png logo.jxl 100        # lossless
+out/bjxl photo.jxl photo.png          # back to PNG
 ```
 
 ```js
@@ -51,8 +54,16 @@ fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
 }
 ```
 
-`jxl.encode`, `jxl.distance_for_quality` and `jxl.Error` are the API. Blood 0.0.21 can't hide the
-other public names, which can change at any time.
+`jxl.decode` is the way back. It isn't in v0.3.0, so for now it needs a checkout of this repository.
+
+```blood
+/// `rgba`, `width`, `height` and `icc`, as `encode` takes them. Refuses files above 50 megapixels.
+fn load(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } { jxl.decode(file, 50_000_000)? }
+```
+
+`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture` and
+`jxl.DecodeError` are the API. Blood 0.0.21 can't hide the other public names, which can change at any
+time.
 
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
@@ -71,8 +82,8 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 
 | Package | What it does |
 | --- | --- |
-| `jxl` | RGBA pixels to a JPEG XL codestream. No dependencies. |
-| `jxl.convert` (in `convert/`) | Image file to JPEG XL: decode, shrink, turn upright, encode. |
+| `jxl` | RGBA pixels to a JPEG XL codestream, and back. No dependencies. |
+| `jxl.convert` (in `convert/`) | Image file to JPEG XL: decode, shrink, turn upright, encode. Also JPEG XL to PNG. |
 | `bjxl` (in `cli/`) | The command-line tool. |
 | `jxl.wasm` (in `wasm/`) | The WebAssembly export and its JavaScript loader. |
 
@@ -87,14 +98,20 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 - Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
   23% larger, and 9% smaller in total.
 - Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
+- The decoder reads files from version 0.2.0 on, and fails with `Unsupported` on what the encoder never
+  writes. That includes files from 0.1.0, which used a different entropy coder.
+- The decoder isn't in the WebAssembly module, and it needs the whole file.
 
 ## Test
 
 ```sh
 blood test
 npm install --no-save jxl-oxide-wasm@0.12.6
-node wasm/check.mjs out/jxl.wasm  # decodes the output with libjxl's djxl and with jxl-oxide
+node wasm/check.mjs out/jxl.wasm out/bjxl
 ```
+
+The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this decoder.
+Lossless pixels have to be exact. Lossy ones have to be within 1 of `djxl`'s.
 
 ## Licence
 

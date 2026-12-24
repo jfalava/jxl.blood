@@ -231,3 +231,144 @@ priv fn block_means(shape: Shape, coeffs: [f32]) -> (f32, f32) {
     let slope = coeffs[1] * 0.9017642
     (coeffs[0] + slope, coeffs[0] - slope)
 }
+
+@inline(always)
+priv fn undo_dct4(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let a = v[0] + v[2]
+    let b = v[0] - v[2]
+    let first = v[1] * splat(1.4142135)
+    let second = v[1] + v[3]
+    let c = (first + second) * splat(0.5411961)
+    let d = (first - second) * splat(1.306563)
+    [a + c, b + d, b - d, a - c]
+}
+
+@inline(always)
+priv fn undo_dct8(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let even = undo_dct4([v[0], v[2], v[4], v[6]])
+    let odd = undo_dct4([v[1] * splat(1.4142135), v[1] + v[3], v[3] + v[5], v[5] + v[7]])
+    let a = odd[0] * splat(0.5097956)
+    let b = odd[1] * splat(0.6013449)
+    let c = odd[2] * splat(0.8999762)
+    let d = odd[3] * splat(2.5629154)
+    [even[0] + a, even[1] + b, even[2] + c, even[3] + d, even[3] - d, even[2] - c, even[1] - b, even[0] - a]
+}
+
+@inline(always)
+priv fn undo_dct16(top: [simd<f32, 8>; 8], bottom: [simd<f32, 8>; 8]) -> ([simd<f32, 8>; 8], [simd<f32, 8>; 8]) {
+    let even = undo_dct8([top[0], top[2], top[4], top[6], bottom[0], bottom[2], bottom[4], bottom[6]])
+    let odd = undo_dct8([
+        top[1] * splat(1.4142135), top[1] + top[3], top[3] + top[5], top[5] + top[7],
+        top[7] + bottom[1], bottom[1] + bottom[3], bottom[3] + bottom[5], bottom[5] + bottom[7],
+    ])
+    let first = even
+    let second = even
+    for i in 0..8 {
+        let o = odd[i] * splat(WC16[i])
+        first[i] = even[i] + o
+        second[7 - i] = even[i] - o
+    }
+    (first, second)
+}
+
+/// Every `step`th row of a block of coefficients.
+@inline(always)
+priv fn rows8(coeffs: [f32], from: u64, step: u64) -> [simd<f32, 8>; 8] {
+    let out = [splat(0.0); 8]
+    for i in 0..8 { out[i] = std.simd.f32x8.load_slice(coeffs, from + i * step) }
+    out
+}
+
+@inline(always)
+priv fn store8(v: [simd<f32, 8>; 8], mut px: [f32], at: u64, stride: u64) {
+    for i in 0..8 { std.simd.f32x8.store_slice(v[i], mut px, at + i * stride) }
+}
+
+/// Undoes [[forward]]: turns coefficients back into samples, `stride` apart from row to row.
+priv fn backward(shape: Shape, coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64) {
+    match shape {
+        .Square => store8(undo_dct8(transpose(undo_dct8(rows8(coeffs, 0, 8)))), mut px, at, stride),
+        .Tall => {
+            let top = transpose(undo_dct8(rows8(coeffs, 0, 16)))
+            let bottom = transpose(undo_dct8(rows8(coeffs, 8, 16)))
+            let (first, second) = undo_dct16(top, bottom)
+            store8(first, mut px, at, stride)
+            store8(second, mut px, at + 8 * stride, stride)
+        }
+        .Wide => {
+            let (left, right) = undo_dct16(transpose(rows8(coeffs, 0, 16)), transpose(rows8(coeffs, 8, 16)))
+            store8(undo_dct8(transpose(left)), mut px, at, stride)
+            store8(undo_dct8(transpose(right)), mut px, at + 8, stride)
+        }
+        .Pixels => undo_pixel_steps(coeffs, mut px, at, stride),
+        .Pairs => undo_haar(coeffs, mut px, at, stride),
+        .Stacked => {
+            let v = transpose(undo_dct8(transpose(unmixed_halves(coeffs))))
+            store8(undo_halves(v), mut px, at, stride)
+        }
+        .Beside => store8(undo_dct8(transpose(undo_halves(unmixed_halves(coeffs)))), mut px, at, stride),
+    }
+}
+
+/// Two interleaved half-block DCTs, each with its own mean again.
+@inline(always)
+priv fn unmixed_halves(coeffs: [f32; 128]) -> [simd<f32, 8>; 8] {
+    let own = coeffs
+    own[0] = coeffs[0] + coeffs[8]
+    own[8] = coeffs[0] - coeffs[8]
+    rows8(own, 0, 8)
+}
+
+@inline(always)
+priv fn undo_halves(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = undo_dct4([v[0], v[2], v[4], v[6]])
+    let b = undo_dct4([v[1], v[3], v[5], v[7]])
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+priv fn undo_pixel_steps(coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64) {
+    let (a, b, c, d) = (coeffs[0], coeffs[1], coeffs[8], coeffs[9])
+    let means = [a + b + c + d, a + b - c - d, a - b + c - d, a - b - c + d]
+    for qy in 0..2u64 {
+        for qx in 0..2u64 {
+            let to = at + qy * 4 * stride + qx * 4
+            let steps = [0.0f32; 16]
+            let sum: f32 = 0.0
+            for i in 1..16u64 {
+                steps[i] = coeffs[(qy + i / 4 * 2) * 8 + qx + i % 4 * 2]
+                sum += steps[i]
+            }
+            let base = means[qy * 2 + qx] - sum * 0.0625
+            // The first pixel's step is where that of the base would be.
+            steps[0] = steps[5]
+            steps[5] = 0.0
+            for i in 0..16u64 { px[to + i / 4 * stride + i % 4] = base + steps[i] }
+        }
+    }
+}
+
+priv fn undo_haar(coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64) {
+    let out = coeffs
+    let half: u64 = 1
+    while half < 8 {
+        let from = out
+        for y in 0..half {
+            for x in 0..half {
+                let a = from[y * 8 + x]
+                let b = from[y * 8 + half + x]
+                let c = from[(y + half) * 8 + x]
+                let d = from[(y + half) * 8 + half + x]
+                out[y * 16 + x * 2] = a + b + c + d
+                out[y * 16 + x * 2 + 1] = a + b - c - d
+                out[y * 16 + 8 + x * 2] = a - b + c - d
+                out[y * 16 + 8 + x * 2 + 1] = a - b - c + d
+            }
+        }
+        half *= 2
+    }
+    for i in 0..64u64 { px[at + i / 8 * stride + i % 8] = out[i] }
+}
+
+/// Undoes [[block_means]], for a transform that covers two blocks.
+@inline
+priv fn from_means(first: f32, second: f32) -> (f32, f32) { ((first + second) * 0.5, (first - second) * 0.5544687) }

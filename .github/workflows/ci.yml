@@ -38,4 +38,4 @@ jobs:
       - run: mkdir out
       - run: blood build bjxl.main -o out/bjxl
       - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
-      - run: node wasm/check.mjs out/jxl.wasm
+      - run: node wasm/check.mjs out/jxl.wasm out/bjxl

@@ -1,0 +1,205 @@
+/// Reads entropy coded values: the other side of entropy.blood. After libjxl's dec_ans.cc.
+namespace jxl
+
+/// How to read the values of some contexts.
+pub struct Codebook {
+    /// The code of each context.
+    priv map: Vec<u8>,
+    /// `SLOTS` entries per code. From the lowest bit: which symbol owns the slot, in 7 bits, how many
+    /// it owns before this one, in 12, and one less than how many it owns.
+    priv slots: Vec<u32>,
+    /// Whether there are copies. The last context is then for how far back they start.
+    priv copies: bool,
+}
+
+/// Reads the codes of `contexts` contexts.
+priv fn read_codebook(contexts: u64, mut r: BitReader) -> Codebook fails { DecodeError } {
+    let header = BitWriter.new()
+    write_copy_header(mut header)
+    let copies = r.matches(header)
+    if !copies { r.expect(1, 0)? }
+    let n = if copies { contexts + 1 } else { contexts }
+    let map: Vec<u8> = if n > 1 { read_context_map(n, mut r)? } else { [0] }
+    Codebook { slots: read_codes(map, mut r)?, map, copies }
+}
+
+priv fn read_context_map(n: u64, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+    let map: Vec<u8> = []
+    if r.read(1) == 1 {
+        let width = r.read(2)
+        for _ in 0..n { map.push(r.read(width).to_u8()) }
+    } else {
+        r.expect(2, 0)? // no move-to-front, no LZ77
+        let book = Codebook { slots: read_codes([0], mut r)?, map: [0], copies: false }
+        let values = Values.start(0, mut r)
+        for _ in 0..n {
+            let code = values.next(book, 0, mut r)?
+            if code > 255 { fail .Malformed }
+            map.push(code.to_u8())
+        }
+        values.finish()?
+    }
+    r.check()?
+    map
+}
+
+/// Reads as many codes as `map` refers to, as the slots of a [[Codebook]].
+priv fn read_codes(map: [u8], mut r: BitReader) -> Vec<u32> fails { DecodeError } {
+    let codes: u64 = 1
+    for m in map { codes = std.num.max(codes, m.to_u64() + 1) }
+    r.expect(1, 0)? // ANS, not prefix codes
+    // 32 to 256 symbols. The encoder uses 128, and up to version 0.2.0 used 64.
+    let symbols = 32u32 << r.read(2).to_u32()
+    if symbols.to_u64() > ALPHABET { fail .Unsupported }
+    // Values below 16 are their own symbol, and others keep 2 high bits and no low ones in it.
+    for _ in 0..codes { r.expect(8, 4 | 2 << 3)? }
+    let slots = Vec.filled<u32>(codes * SLOTS.to_u64(), 0)
+    for n in 0..codes {
+        let code = lay_out(read_counts(symbols.to_u64(), mut r)?, SLOTS / symbols, BitWriter.new())
+        for s in 0..ALPHABET.to_u32() {
+            for k in 0..code.counts[s] {
+                let slot = code.slots[(code.starts[s] + k).to_u64()].to_u64()
+                slots[n * SLOTS.to_u64() + slot] = s | k << 7 | (code.counts[s] - 1) << 19
+            }
+        }
+    }
+    slots
+}
+
+/// Undoes [[write_small]].
+priv fn read_small(mut r: BitReader) -> u64 {
+    if r.read(1) == 0 { return 0 }
+    let bits = r.read(3)
+    r.read(bits) + (1u64 << bits)
+}
+
+/// Undoes [[write_length]].
+priv fn read_length(mut r: BitReader) -> u64 {
+    let next = r.peek(7)
+    let n: u64 = 0
+    while next & ((1u64 << LENGTH_DEPTHS[n]) - 1) != LENGTH_BITS[n].to_u64() { n += 1 }
+    r.skip(LENGTH_DEPTHS[n].to_u64())
+    n
+}
+
+/// Reads how many slots each of the symbols owns, all `SLOTS` together.
+priv fn read_counts(symbols: u64, mut r: BitReader) -> [u32; 128] fails { DecodeError } {
+    let counts = [0u32; 128]
+    if r.read(1) == 1 {
+        let two = r.read(1) == 1
+        let a = read_small(mut r)
+        let b = if two { read_small(mut r) } else { a }
+        let share = if two { r.read(12).to_u32() } else { SLOTS }
+        r.check()?
+        if a >= symbols || b >= symbols || two && a == b { fail .Malformed }
+        counts[a] = share
+        if two { counts[b] = SLOTS - share }
+        return counts
+    }
+    r.expect(1, 0)? // no equal counts
+    let log: u64 = 0
+    while log < 3 && r.read(1) == 1 { log += 1 }
+    let shift = ((1u64 << log) + r.read(log) - 1).to_u32()
+    let size = read_small(mut r) + 3
+    if shift > 13 || size > symbols { fail .Malformed }
+
+    // Bit lengths of counts, and which symbols repeat the count before them.
+    let lengths = [0u64; 128]
+    let repeats = [false; 128]
+    let rest: u64 = 0
+    let s: u64 = 0
+    while s < size {
+        let n = read_length(mut r)
+        if n == REPEAT {
+            let run = read_small(mut r) + MIN_RUN - 1
+            if s == 0 || s + run > size { fail .Malformed }
+            for i in s..s + run { repeats[i] = true }
+            s += run
+        } else {
+            lengths[s] = n
+            if n > lengths[rest] { rest = s }
+            s += 1
+        }
+    }
+    r.check()?
+    // The omitted count is still unknown, so nothing can repeat it.
+    if lengths[rest] == 0 || rest + 1 < size && repeats[rest + 1] { fail .Malformed }
+    let total: u32 = 0
+    for i in 0..size {
+        if repeats[i] {
+            counts[i] = counts[i - 1]
+        } else if i != rest && lengths[i] > 0 {
+            let log = lengths[i].to_u32() - 1
+            let kept = precision(log, shift)
+            counts[i] = (1u32 << log) + (r.read(kept.to_u64()).to_u32() << (log - kept))
+        }
+        total += counts[i]
+    }
+    if total >= SLOTS { fail .Malformed }
+    counts[rest] = SLOTS - total
+    counts
+}
+
+/// A stream of values in progress.
+pub struct Values {
+    priv state: u32,
+    /// With copies: all values so far, how many are left to copy, from where, and the width of the
+    /// widest plane.
+    priv past: Vec<u32>,
+    priv left: u64,
+    priv from: u64,
+    priv width: u64,
+}
+
+pub fn Values.start(width: u64, mut r: BitReader) -> Values {
+    Values { state: r.read(32).to_u32(), past: [], left: 0, from: 0, width }
+}
+
+/// Fails unless the coder ended where it should, as it hardly ever does in a damaged file.
+pub fn Values.finish(v: Values) fails { DecodeError } {
+    if v.state != 0x13_0000 { fail .Malformed }
+}
+
+@inline(always)
+pub fn Values.symbol(mut v: Values, book: Codebook, context: u64, mut r: BitReader) -> u32 {
+    let slot = book.slots[book.map[context].to_u64() * SLOTS.to_u64() + (v.state & (SLOTS - 1)).to_u64()]
+    v.state = ((slot >> 19) + 1) * (v.state >> 12) + ((slot >> 7) & 4095)
+    if v.state < 0x1_0000 { v.state = v.state << 16 | r.read(16).to_u32() }
+    slot & 127
+}
+
+/// The value a symbol starts, for values that [[encode_uint]] splits.
+@inline(always)
+priv fn read_uint(symbol: u32, mut r: BitReader) -> u32 {
+    if symbol < 16 { return symbol }
+    let nbits = (symbol >> 2) - 2
+    (4 | symbol & 3) << nbits | r.read(nbits.to_u64()).to_u32()
+}
+
+@inline(always)
+pub fn Values.next(mut v: Values, book: Codebook, context: u64, mut r: BitReader) -> u32 fails { DecodeError } {
+    if book.copies { v.next_or_copy(book, context, mut r)? } else { read_uint(v.symbol(book, context, mut r), mut r) }
+}
+
+pub fn Values.next_or_copy(mut v: Values, book: Codebook, context: u64, mut r: BitReader) -> u32 fails { DecodeError } {
+    if v.left == 0 {
+        let symbol = v.symbol(book, context, mut r)
+        if symbol < FIRST_LENGTH {
+            let value = read_uint(symbol, mut r)
+            v.past.push(value)
+            return value
+        }
+        let bits = (symbol - FIRST_LENGTH).to_u64()
+        if bits > 31 { fail .Malformed }
+        v.left = MIN_COPY + (if bits == 0 { 0 } else { (1u64 << (bits - 1)) + r.read(bits - 1) })
+        let code = read_uint(v.symbol(book, book.map.len() - 1, mut r), mut r).to_u64()
+        let distance = if code < 120 { near_distance(code, v.width) } else { code - 119 }
+        if distance > std.num.min(v.past.len(), WINDOW) { fail .Malformed }
+        v.from = v.past.len() - distance
+    }
+    let value = v.past[v.from]
+    v.from += 1
+    v.left -= 1
+    v.past.push(value)
+    value
+}

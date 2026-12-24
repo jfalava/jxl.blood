@@ -1,0 +1,228 @@
+/// Decodes what this encoder writes, and refuses everything else a JPEG XL file can hold.
+namespace jxl
+
+@derive(Eq, Show, Copy)
+pub enum DecodeError {
+    /// Not a JPEG XL file, or a damaged one.
+    Malformed,
+    /// A JPEG XL file with something in it that this decoder can't read.
+    Unsupported,
+    /// The picture has more pixels than allowed.
+    TooLarge,
+}
+
+pub struct Picture {
+    /// Four bytes per pixel: red, green, blue, alpha.
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// The color profile of the pixels, or empty for sRGB.
+    pub icc: Vec<u8>,
+}
+
+/// What the headers say.
+priv struct Header {
+    priv width: u64,
+    priv height: u64,
+    priv lossy: bool,
+    priv alpha: bool,
+    priv icc: Vec<u8>,
+}
+
+/// Decodes a file that [[encode]] made, of up to `max_pixels` pixels.
+pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
+    if !has(file, 0, b"\xff\x0a") {
+        fail if has(file, 0, b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a") { DecodeError.Unsupported } else { DecodeError.Malformed }
+    }
+    let r = BitReader.new(file)
+    let header = read_image_header(max_pixels, mut r)?
+    r.align()?
+    let (width, height) = (header.width.to_u32(), header.height.to_u32())
+    if !header.lossy { return Picture { rgba: decode_lossless(header, mut r)?, width, height, icc: header.icc } }
+    // Lossy files hold colors that don't depend on a profile. sRGB does if theirs can't be used.
+    if space_of(header.icc) is .Some(space) {
+        if undo_space(space) is .Some(colors) { return Picture { rgba: decode_lossy(header, colors, mut r)?, width, height, icc: header.icc } }
+    }
+    let srgb = undo_space(space_with(SRGB_MIX, .None)) ?? fail .Unsupported
+    Picture { rgba: decode_lossy(header, srgb, mut r)?, width, height, icc: [] }
+}
+
+priv fn read_side(mut r: BitReader) -> u64 { r.pick([(9, 1), (13, 1), (18, 1), (30, 1)]) }
+
+/// Reads everything before the frame.
+priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { DecodeError } {
+    let _ = r.read(16) // signature
+    r.expect(1, 0)? // sides that aren't both small multiples of 8
+    let height = read_side(mut r)
+    r.expect(3, 0)? // no fixed aspect ratio
+    let width = read_side(mut r)
+    let out = Header { width, height, lossy: true, alpha: false, icc: [] }
+    let colors = Colors.Srgb
+    if r.read(1) == 0 { // else default metadata
+        r.expect(1, 0)? // no orientation, preview or animation
+        r.expect(3, 0)? // 8-bit whole numbers
+        r.expect(1, 1)? // 16 bits are enough to decode with
+        out.alpha = r.read(2) == 1
+        if out.alpha { r.expect(1, 1)? } // 8-bit alpha, not premultiplied
+        out.lossy = r.read(1) == 1
+        colors = read_colors(mut r)?
+        r.expect(2, 0)? // no extensions
+    }
+    r.expect(1, 1)? // default color transform
+    if width > max_pixels / height { fail .TooLarge }
+    out.icc = profile_for(colors, mut r)?
+    r.check()?
+    out
+}
+
+/// Reads the fields after the passes, which both kinds of frame share. Returns how many times to
+/// filter edges.
+priv fn read_frame_end(alpha: bool, mut r: BitReader) -> u32 fails { DecodeError } {
+    r.expect(1, 0)? // covers the whole image
+    r.expect(2, 0)? // replaces what is below
+    if alpha { r.expect(2, 0)? }
+    r.expect(1, 1)? // last frame
+    r.expect(2, 0)? // no name
+    r.expect(1, 0)? // loop filter with explicit fields
+    r.expect(1, 0)? // no gaborish
+    let epf_iters = r.read(2).to_u32()
+    if epf_iters > 0 { r.expect(3, 0)? } // default sharpness, weights and sigma
+    r.expect(2, 0)? // no loop filter extensions
+    r.expect(2, 0)? // no frame extensions
+    epf_iters
+}
+
+/// Reads the size of each section, then splits the rest of the file into them.
+priv fn read_sections(count: u64, mut r: BitReader) -> Vec<BitReader> fails { DecodeError } {
+    r.expect(1, 0)? // sections in order
+    r.align()?
+    let sizes: Vec<u64> = []
+    for _ in 0..count {
+        sizes.push(r.pick([(10, 0), (14, 1024), (22, 17_408), (30, 4_211_712)]))
+        r.check()?
+    }
+    r.align()?
+    let at = r.position() / 8
+    let out: Vec<BitReader> = []
+    for size in sizes {
+        if size > r.bytes.len() - at { fail .Malformed }
+        out.push(BitReader.new(r.bytes[at..at + size]))
+        at += size
+    }
+    out
+}
+
+/// How many squares cover a length.
+@inline
+priv fn count_for(length: u64, side: u64) -> u64 { (length + side - 1) / side }
+
+priv fn decode_lossless(header: Header, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+    let (w, h) = (header.width, header.height)
+    r.expect(1, 0)? // frame header with explicit fields
+    r.expect(2, 0)? // regular frame
+    r.expect(1, 1)? // modular
+    r.expect(2, 0)? // no flags
+    r.expect(1, 0)? // not YCbCr
+    r.expect(2, 0)? // no upsampling
+    if header.alpha { r.expect(2, 0)? }
+    let side = 128u64 << r.read(2)
+    r.expect(2, 0)? // one pass
+    if read_frame_end(header.alpha, mut r)? > 0 { fail .Unsupported }
+
+    let across = count_for(w, side)
+    let groups = across * count_for(h, side)
+    let dc_groups = count_for(w, side * 8) * count_for(h, side * 8)
+    let sections = read_sections(if groups == 1 { 1 } else { 2 + dc_groups + groups }, mut r)?
+    let channels: u64 = if header.alpha { 4 } else { 3 }
+    let rgba = Vec.filled<u8>(w * h * 4, 255)
+    for i in 0..groups {
+        let gx = i % across * side
+        let gy = i / across * side
+        let s = if groups == 1 { 0 } else { 2 + dc_groups + i }
+        if groups == 1 {
+            sections[0].expect(1, 1)? // default DC weights
+            sections[0].expect(1, 0)? // no shared tree
+        }
+        let size = (std.num.min(side, w - gx), std.num.min(side, h - gy))
+        let sizes = Vec.filled<(u64, u64)>(channels, size)
+        let stream = if groups == 1 { 0 } else { 18 + 3 * dc_groups + i }
+        let planes = read_planes(sizes, stream, .None, mut sections[s])?
+        for c in 0..channels { put_plane(planes[c], w, gx, gy, c, mut rgba) }
+    }
+    rgba
+}
+
+priv fn decode_lossy(header: Header, colors: Unspace, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+    let (w, h) = (header.width, header.height)
+    let s = read_lossy_header(header.alpha, mut r)?
+    let plan = new_plan(w, h)
+    let groups = group_count(plan)
+    if groups == 1 && s.passes > 1 { fail .Unsupported }
+    let dc_across = count_for(plan.bw, DC_SIDE)
+    let dc_groups = dc_across * count_for(plan.bh, DC_SIDE)
+    let sections = read_sections(if groups == 1 { 1 } else { 2 + dc_groups + groups * s.passes }, mut r)?
+    let rgba = Vec.filled<u8>(w * h * 4, 255)
+
+    // A single group is one section, which everything comes from in turn.
+    read_scales(mut s, mut sections[0])?
+    sections[0].expect(1, 1)? // has a tree
+    let tree: Option<Tree> = .Some(read_tree(mut sections[0])?)
+    if header.alpha {
+        let sizes: Vec<(u64, u64)> = if groups == 1 { [(w, h)] } else { [] }
+        for p in read_planes(sizes, 0, tree, mut sections[0])? { put_plane(p, w, 0, 0, 3, mut rgba) }
+    }
+    for i in 0..dc_groups {
+        let section = if groups == 1 { 0 } else { 1 + i }
+        read_dc_group(tree, i, dc_groups, i % dc_across * DC_SIDE, i / dc_across * DC_SIDE, mut plan, mut sections[section])?
+    }
+    let books = read_ac_global(groups, s.passes, mut sections[if groups == 1 { 0 } else { 1 + dc_groups }])?
+    let px = Vec.filled<f32>(3 * 64 * plan.bw * plan.bh, 0.0)
+    let weights = weights()
+    let across = count_for(plan.bw, SIDE)
+    for i in 0..groups {
+        let gx = i % across * SIDE
+        let gy = i / across * SIDE
+        let readers: Vec<BitReader> = []
+        for n in 0..s.passes {
+            let section = if groups == 1 { 0 } else { 2 + dc_groups + n * groups + i }
+            readers.push(std.mem.replace<BitReader>(mut sections[section], BitReader.new([])))
+        }
+        read_group(plan, s, weights, books, gx, gy, mut readers, mut px)?
+        if header.alpha && groups > 1 {
+            let size = (std.num.min(GROUP, w - gx * 8), std.num.min(GROUP, h - gy * 8))
+            let planes = read_planes([size], 18 + 3 * dc_groups + i, tree, mut readers[0])?
+            put_plane(planes[0], w, gx * 8, gy * 8, 3, mut rgba)
+        }
+    }
+    smooth(plan, s, w, h, mut px)
+    put_colors(px, plan, colors, w, h, mut rgba)
+    rgba
+}
+
+/// Converts X, Y and B to red, green and blue.
+priv fn put_colors(px: Vec<f32>, plan: Plan, colors: Unspace, w: u64, h: u64, mut rgba: [u8]) {
+    let stride = plan.bw * 8
+    let plane = stride * plan.bh * 8
+    let mix = colors.mix
+    for y in 0..h {
+        for x in 0..w {
+            let from = y * stride + x
+            let luma = px[plane + from] + BIAS_ROOT
+            let l = luma + px[from]
+            let m = luma - px[from]
+            let s = px[2 * plane + from] + BIAS_ROOT
+            l = l * l * l - BIAS
+            m = m * m * m - BIAS
+            s = s * s * s - BIAS
+            let to = (y * w + x) * 4
+            for c in 0..3u64 { rgba[to + c] = colors.byte(c, mix[c * 3] * l + mix[c * 3 + 1] * m + mix[c * 3 + 2] * s) }
+        }
+    }
+}
+
+/// Copies a plane into channel `c` of the picture, `w` pixels wide.
+priv fn put_plane(p: Plane, w: u64, x0: u64, y0: u64, c: u64, mut rgba: [u8]) {
+    for y in 0..p.h {
+        for x in 0..p.w { rgba[((y0 + y) * w + x0 + x) * 4 + c] = std.num.clamp(p.px[y * p.w + x], 0, 255).to_u8() }
+    }
+}

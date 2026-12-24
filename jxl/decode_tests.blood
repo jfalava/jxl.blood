@@ -1,0 +1,95 @@
+namespace jxl
+
+/// A picture that is smooth (`kind` 0), has five colors (1) or thin lines (2). From 3 on, the same
+/// with transparency.
+priv fn sample(w: u64, h: u64, kind: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w)
+        let few = (x / 3 * 7 + y / 5 * 11) % 5
+        let line: u64 = if (x * 3 + y) % 17 < 4 || x % 11 == 3 { 20 } else { 240 }
+        let color = if kind % 3 == 0 {
+            [x * 5 + y % 7 * 3, y * 3 + x * y % 13, x + y * 2]
+        } else if kind % 3 == 1 { [few * 50, few * 20 + 7, 255 - few * 9] } else { [line, line, if x > w / 2 { 60 } else { line }] }
+        for v in color { px.push(v.to_u8()) }
+        px.push(if kind >= 3 { (x * 9 + y).to_u8() } else { 255 })
+    }
+    px
+}
+
+/// The profiles that a file names, one that it has to store, and none.
+priv fn profile_of(kind: u64) -> Vec<u8> {
+    match kind {
+        1 => make_profile(P3_XYZ, .None),
+        2 | 4 => make_profile(P3_XYZ, .Some(400)),
+        5 => make_profile(ADOBE_XYZ, .Some(563)),
+        _ => [],
+    }
+}
+
+test "lossless files come back exactly, with their profile" {
+    for kind in 0..6u64 {
+        // One group, and groups that the edges cut.
+        for (w, h) in [(9u64, 7u64), (1030, 3), (3, 1030)] {
+            let px = sample(w, h, kind)
+            let icc = profile_of(kind)
+            let back = decode(encode(px, w.to_u32(), h.to_u32(), 0.0, icc)?, w * h)?
+            assert back.width.to_u64() == w && back.height.to_u64() == h
+            assert back.rgba == px && back.icc == icc
+        }
+    }
+}
+
+test "lossy files come back close, in their own colors" {
+    for kind in [0u64, 1, 2, 5] {
+        for (w, h) in [(70u64, 40u64), (300, 20)] {
+            let px = sample(w, h, kind)
+            for i in 0..px.len() {
+                // Smooth enough for a tight limit, away from the edges of what the colors can hold.
+                if i % 4 != 3 { px[i] = (90 + (i / 4 % w + i / 4 / w) * 80 / (w + h) + i % 4 * 10).to_u8() }
+            }
+            let back = decode(encode(px, w.to_u32(), h.to_u32(), 0.5, profile_of(kind))?, w * h)?
+            assert back.icc == profile_of(kind)
+            for i in 0..px.len() {
+                let off = (px[i].to_i32() - back.rgba[i].to_i32()).abs()
+                assert off <= (if i % 4 == 3 { 0 } else { 4 })
+            }
+        }
+    }
+}
+
+priv fn refusal(file: [u8], max_pixels: u64) -> Option<DecodeError> {
+    match try decode(file, max_pixels) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "says why it can't decode a file" {
+    let file = encode(sample(30, 20, 0), 30, 20, 1.0, b"")?
+    assert refusal(file, 600) == .None
+    assert refusal(file, 599) == .Some(.TooLarge)
+    assert refusal(b"", 600) == .Some(.Malformed)
+    assert refusal(b"\x89PNG\r\n\x1a\n", 600) == .Some(.Malformed)
+    assert refusal(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a", 600) == .Some(.Unsupported)
+    for n in 2..file.len() { assert refusal(file[..n], 600) == .Some(.Malformed) }
+}
+
+test "damaged files fail instead of trapping" {
+    let seed: u64 = 88_172_645_463_325_252
+    for kind in 0..6u64 {
+        for distance in [0.0f32, 0.5, 6.0] {
+            let file = encode(sample(70, 40, kind), 70, 40, distance, profile_of(kind))?
+            for round in 0..150u64 {
+                seed ^= seed << 13
+                seed ^= seed >> 7
+                seed ^= seed << 17
+                let damaged = file.clone()
+                // Half of it goes to the headers.
+                let at = (seed >> 20) % (if round % 2 == 0 { std.num.min(file.len(), 60) } else { file.len() })
+                damaged[at] ^= 1u8 << (seed % 8).to_u8()
+                let _ = refusal(damaged, 2800)
+            }
+        }
+    }
+}

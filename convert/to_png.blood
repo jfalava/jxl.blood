@@ -1,0 +1,24 @@
+namespace jxl.convert
+
+/// Turns a JPEG XL file that [[convert]] made into a PNG file with the same color profile.
+pub fn to_png(file: [u8]) -> Vec<u8> fails { jxl.DecodeError, image.Error } {
+    let picture = jxl.decode(file, image.MAX_RASTER_PIXELS)?
+    let png = image.png_encode(image.Image { w: picture.width, h: picture.height, pixels: picture.rgba })?
+    if picture.icc.len() == 0 { return png }
+    // The profile's chunk goes right after the first, which ends here.
+    let first: u64 = 33
+    let chunk: Vec<u8> = []
+    chunk.append_copy(b"iCCPprofile\0\0")
+    chunk.append_copy(std.compress.deflate.deflate_zlib(picture.icc))
+    let out = png[..first].to_vec()
+    push_u32((chunk.len() - 4).to_u32(), mut out)
+    out.append_copy(chunk)
+    push_u32(std.hash.crc32(chunk), mut out)
+    for byte in png[first..] { out.push(byte) }
+    out
+}
+
+/// Appends a number, highest byte first.
+priv fn push_u32(n: u32, mut out: Vec<u8>) {
+    for shift in [24u32, 16, 8, 0] { out.push((n >> shift).to_u8()) }
+}

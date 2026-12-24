@@ -1,0 +1,28 @@
+namespace jxl
+
+test "every transform can be undone" {
+    let px = Vec.filled<f32>(PLANE, 0.0)
+    // Different in every row and column, so that nothing can be swapped unnoticed.
+    for y in 0..16u64 {
+        for x in 0..16u64 { px[y * GROUP + x] = ((x * 37 + y * 101 + x * y * 13) % 64).to_f32() / 64.0 }
+    }
+    for shape in [Shape.Square, Shape.Tall, Shape.Wide, Shape.Pixels, Shape.Pairs, Shape.Stacked, Shape.Beside] {
+        let coeffs = [0.0f32; 128]
+        forward(shape, px, 0, mut coeffs)
+        let (first, second) = block_means(shape, coeffs)
+        if shape.blocks() == 2 {
+            let (low, slope) = from_means(first, second)
+            coeffs[0] = low
+            coeffs[1] = slope
+        }
+        let back = Vec.filled<f32>(24 * 16, 9.0)
+        backward(shape, coeffs, mut back, 0, 24)
+        let (w, h) = (if shape == .Wide { 16u64 } else { 8u64 }, if shape == .Tall { 16u64 } else { 8u64 })
+        for y in 0..16u64 {
+            for x in 0..24u64 {
+                let expected = if x < w && y < h { px[y * GROUP + x] } else { 9.0 }
+                assert (back[y * 24 + x] - expected).abs() < 0.00001
+            }
+        }
+    }
+}
