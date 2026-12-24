@@ -52,8 +52,11 @@ fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
 `jxl.encode`, `jxl.distance_for_quality` and `jxl.Error` are the API. Blood 0.0.21 can't hide the
 other public names, which can change at any time.
 
-`jxl.convert` takes an image file instead: add it with `--path convert`, then call
-`jxl.convert.convert(file, max_side, distance)`.
+`jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
+
+```sh
+blood pkg add github:jfalava/jxl.blood@v0.1.0 --path convert --name jxl.convert
+```
 
 ## Progressive loading
 
