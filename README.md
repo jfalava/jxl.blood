@@ -1,8 +1,9 @@
 # jxl.blood
 
-A lossy JPEG XL encoder written in [Blood](https://blood-lang.org). It takes an image file and
-returns a JPEG XL file, as a command-line tool or a WebAssembly module with no host imports.
-Decoding and resizing are Blood too, through its `image` package.
+A JPEG XL encoder, lossy and lossless, written in [Blood](https://blood-lang.org). It takes an image
+file and returns a JPEG XL file, as a command-line tool or a WebAssembly module with no host imports.
+It keeps transparency and color profiles, and turns photos upright. Decoding and resizing are Blood
+too, through its `image` package.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
@@ -61,10 +62,10 @@ blood pkg add github:jfalava/jxl.blood@v0.1.0 --path convert --name jxl.convert
 
 ## Progressive loading
 
-A decoder that draws partly loaded files shows the whole picture early, for images above 256 pixels
-on a side and without transparency: blurred first, then with coarse detail everywhere, then final. A 2268x1512 photo at
-quality 90 appears after 25% of the file. This makes files 4 to 8% larger than a single pass at
-quality 30 and up, and as much as 15% at quality 0. The final pixels are the same.
+A decoder that draws partly loaded files shows the whole picture early. It starts blurred, then has
+coarse detail everywhere, then is final. This works for lossy images above 256 pixels on a side
+without transparency. A 2268x1512 photo at quality 90 appears after 27% of the file. Files are 1 to
+4% larger than with a single pass, and the final pixels are the same.
 
 ## Packages
 
@@ -81,7 +82,11 @@ quality 30 and up, and as much as 15% at quality 0. The final pixels are the sam
 - Color profiles come from ICC data in JPEG, PNG and WebP files. PNG's `gAMA`, `cHRM` and `cICP`
   chunks are ignored. Lossy files read pixels as sRGB when the profile is for gray or CMYK, or is
   made of lookup tables.
-- Saturated blue detail loses more than red or green, as it does in libjxl-tiny.
+- Hard edges, such as text and line art, lose more than with libjxl's default effort, which has
+  smaller transforms for them. Quality 100 suits screenshots better. A test screenshot takes 46 KB
+  there and 41 KB at quality 90.
+- Lossless mode has no palette or repeat matching, so lossless WebP is about half the size for flat
+  screenshots. Photos come out smaller than PNG.
 
 ## Test
 
