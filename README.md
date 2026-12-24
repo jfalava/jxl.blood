@@ -39,12 +39,26 @@ const module = new WebAssembly.Module(readFileSync("out/jxl.wasm"));
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
+`decode` shows the result in browsers that can't read JPEG XL. In Chromium, a 6 megapixel photo takes
+0.8 s at quality 90, so call it in a worker.
+
+```js
+import { decode } from "./wasm/convert.mjs";
+
+const module = await WebAssembly.compileStreaming(fetch("jxl.wasm"));
+const { rgba, width, height } = decode(module, new Uint8Array(await (await fetch("photo.jxl")).arrayBuffer()));
+context.putImageData(new ImageData(rgba, width, height), 0, 0);
+```
+
+`decode` also returns `icc`, the color profile. A canvas ignores it, so colors outside sRGB look off
+there.
+
 ## Use from Blood
 
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.3.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.4.0 --path jxl
 ```
 
 ```blood
@@ -54,21 +68,21 @@ fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
 }
 ```
 
-`jxl.decode` is the way back. It isn't in v0.3.0, so for now it needs a checkout of this repository.
+`jxl.decode` is the way back, and `jxl.probe` only reads the size and the profile.
 
 ```blood
 /// `rgba`, `width`, `height` and `icc`, as `encode` takes them. Refuses files above 50 megapixels.
 fn load(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } { jxl.decode(file, 50_000_000)? }
 ```
 
-`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture` and
-`jxl.DecodeError` are the API. Blood 0.0.21 can't hide the other public names, which can change at any
+`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.probe`,
+`jxl.Info` and `jxl.DecodeError` are the API. Blood 0.0.21 can't hide the other public names, which can change at any
 time.
 
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.3.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.4.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
@@ -85,7 +99,7 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 | `jxl` | RGBA pixels to a JPEG XL codestream, and back. No dependencies. |
 | `jxl.convert` (in `convert/`) | Image file to JPEG XL: decode, shrink, turn upright, encode. Also JPEG XL to PNG. |
 | `bjxl` (in `cli/`) | The command-line tool. |
-| `jxl.wasm` (in `wasm/`) | The WebAssembly export and its JavaScript loader. |
+| `jxl.wasm` (in `wasm/`) | The WebAssembly exports and their JavaScript loader. |
 
 ## Limits
 
@@ -100,7 +114,7 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 - Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
 - The decoder reads files from version 0.2.0 on, and fails with `Unsupported` on what the encoder never
   writes. That includes files from 0.1.0, which used a different entropy coder.
-- The decoder isn't in the WebAssembly module, and it needs the whole file.
+- The decoder needs the whole file, so it can't show a progressive one early.
 
 ## Test
 
@@ -110,7 +124,8 @@ npm install --no-save jxl-oxide-wasm@0.12.6
 node wasm/check.mjs out/jxl.wasm out/bjxl
 ```
 
-The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this decoder.
+The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this decoder,
+natively and in WebAssembly.
 Lossless pixels have to be exact. Lossy ones have to be within 1 of `djxl`'s.
 
 ## Licence
