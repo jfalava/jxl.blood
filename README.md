@@ -36,6 +36,13 @@ writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality:
 
 From Blood, `jxl.encode(rgba, width, height, distance)` encodes pixels you already have.
 
+## Progressive loading
+
+A decoder that draws partly loaded files shows the whole picture early, for images above 256 pixels
+on a side: blurred first, then with coarse detail everywhere, then final. A 2268x1512 photo at
+quality 90 appears after 25% of the file. This makes files 4 to 8% larger than a single pass at
+quality 30 and up, and as much as 15% at quality 0. The final pixels are the same.
+
 ## Packages
 
 | Package | What it does |
@@ -48,7 +55,7 @@ From Blood, `jxl.encode(rgba, width, height, distance)` encodes pixels you alrea
 ## Limits
 
 - No transparency: transparent pixels are composited onto white.
-- No progressive loading, and no lossless mode.
+- No lossless mode.
 - Color profiles are ignored, so wide-gamut images are read as sRGB.
 - Saturated blue detail loses more than red or green, as it does in libjxl-tiny.
 

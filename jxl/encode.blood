@@ -21,7 +21,8 @@ pub fn distance_for_quality(quality: f32) -> f32 {
 
 /// Encodes sRGB pixels, left to right and top to bottom, as a bare JPEG XL codestream.
 /// `distance` is the visual error to aim for: 1 is hard to notice, higher is smaller.
-/// Alpha is ignored, so composite transparent pixels first.
+/// Alpha is ignored, so composite transparent pixels first. Above 256 pixels on a side, a partly
+/// loaded file shows the whole picture: blurred, then coarse, then final.
 pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fails { Error } {
     let w = width.to_u64()
     let h = height.to_u64()
@@ -32,7 +33,9 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fai
     let linear = srgb_table()
     let plan = new_plan(w, h)
 
-    let ac: Vec<Vec<u32>> = []
+    // Token streams per pass, then per group. A single group is too small to load progressively.
+    let ac: Vec<Vec<Vec<u32>>> = [[]]
+    if plan.bw > SIDE || plan.bh > SIDE { ac.push([]) }
     let g = new_group()
     let by: u64 = 0
     while by < plan.bh {
@@ -45,9 +48,7 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fai
             load_group(rgba, w, h, linear, mut g)
             measure(mut g, distance)
             plan_group(g, inverse, p, mut plan)
-            let tokens: Vec<u32> = []
-            code_group(g, inverse, p, mut plan, mut tokens)
-            ac.push(move tokens)
+            code_group(g, inverse, p, mut plan, mut ac)
             bx += SIDE
         }
         by += SIDE
@@ -65,15 +66,18 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fai
     }
 
     let dc_codes = codes_for(dc, 45)
-    let ac_codes = codes_for(ac, 64)
+    let ac_codes: Vec<Codes> = []
+    for streams in ac { ac_codes.push(codes_for(streams, 64)) }
     let sections: Vec<BitWriter> = []
     sections.push(dc_global(p, dc.len(), dc_codes))
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
-    sections.push(ac_global(ac.len(), ac_codes))
-    for tokens in ac { sections.push(coded(tokens, ac_codes)) }
+    sections.push(ac_global(ac[0].len(), ac_codes))
+    for n in 0..ac.len() {
+        for tokens in ac[n] { sections.push(coded(tokens, ac_codes[n])) }
+    }
 
     let out = BitWriter.new()
-    write_headers(width, height, p, mut out)
+    write_headers(width, height, p, ac.len(), mut out)
     if sections.len() == 4 {
         // A single group is one section, joined without padding.
         let joined = BitWriter.new()
@@ -112,7 +116,7 @@ priv fn write_side(n: u32, mut w: BitWriter) {
     }
 }
 
-priv fn write_headers(width: u32, height: u32, p: Params, mut w: BitWriter) {
+priv fn write_headers(width: u32, height: u32, p: Params, passes: u64, mut w: BitWriter) {
     w.write(16, 0x0aff) // signature
     w.write(1, 0) // sides aren't both small multiples of 8
     write_side(height, mut w)
@@ -130,7 +134,11 @@ priv fn write_headers(width: u32, height: u32, p: Params, mut w: BitWriter) {
     w.write(2, 0) // no upsampling
     w.write(3, p.x_scale.to_u64())
     w.write(3, 2) // B scale
-    w.write(2, 0) // one pass
+    w.write(2, passes - 1)
+    if passes == 2 {
+        w.write(2, 0) // neither marked as enough for a smaller picture
+        w.write(2, LATE_BITS.to_u64())
+    }
     w.write(1, 0) // covers the whole image
     w.write(2, 0) // replaces what is below
     w.write(1, 1) // last frame
@@ -231,14 +239,16 @@ priv fn identity(n: u64) -> Vec<u8> {
     out
 }
 
-priv fn ac_global(groups: u64, codes: Codes) -> BitWriter {
+priv fn ac_global(groups: u64, passes: Vec<Codes>) -> BitWriter {
     let w = BitWriter.new()
     w.write(1, 1) // default weights
-    w.write(ceil_log2(groups), 0) // one set of codes
-    w.write(2, 3) // coefficient orders follow
-    w.write(13, 0) // none of them custom
-    w.write(1, 0) // no LZ77
-    write_codes(codes, AC_CONTEXT_MAP, mut w)
+    w.write(ceil_log2(groups), 0) // one set of codes per pass
+    for codes in passes {
+        w.write(2, 3) // coefficient orders follow
+        w.write(13, 0) // none of them custom
+        w.write(1, 0) // no LZ77
+        write_codes(codes, AC_CONTEXT_MAP, mut w)
+    }
     w
 }
 

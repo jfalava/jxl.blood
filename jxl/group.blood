@@ -187,10 +187,29 @@ priv const NONZERO_CONTEXT: [u32; 64] = [
     206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
 ]
 
-/// Appends the AC tokens of a planned group and stores its quantized block means.
-priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut tokens: Vec<u32>) {
+/// Low bits of every coefficient that the first of two passes leaves to the second. Of the splits
+/// tried, leaving 2 bits gave the best picture halfway through a file.
+priv const LATE_BITS: u32 = 2
+
+/// What pass `n` codes of a quantized block: everything, or of two passes the high bits, then the rest.
+priv fn pass_share(q: [f32; 128], passes: u64, n: u64) -> [f32; 128] {
+    if passes == 1 { return q }
+    let unit = (1u32 << LATE_BITS).to_f32()
+    let out = [0.0f32; 128]
+    for i in 0..128u64 {
+        let high = (q[i] / unit).to_i32().to_f32()
+        out[i] = if n == 0 { high } else { q[i] - high * unit }
+    }
+    out
+}
+
+/// Adds a planned group's AC tokens to `ac`, one stream per pass, and stores its quantized block
+/// means.
+priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut ac: Vec<Vec<Vec<u32>>>) {
+    let group = ac[0].len()
+    for streams in mut ac { streams.push([]) }
     // Nonzeros per block and channel, which predict the next blocks' counts.
-    let nonzeros = [0u32; 3072]
+    let nonzeros = [[0u32; 3072]; 2]
     let blocks = plan.bw * plan.bh
     let x_boost = std.f32.pow(1.25, p.x_scale.to_f32() - 2.0)
     let coeffs = [[0.0f32; 128]; 3]
@@ -226,21 +245,23 @@ priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut
             quantize(coeffs[0], inverse, shape, 0, step * x_boost, mut quantized[0])
             quantize(coeffs[2], inverse, shape, 2, step, mut quantized[2])
 
-            for c in [1u64, 0, 2] {
-                let here = c * 1024 + row * SIDE + col
-                let guess: u32 = if row == 0 && col == 0 {
-                    32
-                } else if col == 0 {
-                    nonzeros[here - SIDE]
-                } else if row == 0 {
-                    nonzeros[here - 1]
-                } else {
-                    (nonzeros[here - SIDE] + nonzeros[here - 1] + 1) / 2
+            for n in 0..ac.len() {
+                for c in [1u64, 0, 2] {
+                    let here = c * 1024 + row * SIDE + col
+                    let guess: u32 = if row == 0 && col == 0 {
+                        32
+                    } else if col == 0 {
+                        nonzeros[n][here - SIDE]
+                    } else if row == 0 {
+                        nonzeros[n][here - 1]
+                    } else {
+                        (nonzeros[n][here - SIDE] + nonzeros[n][here - 1] + 1) / 2
+                    }
+                    let count = code_block(shape, c, pass_share(quantized[c], ac.len(), n), guess, mut ac[n][group])
+                    nonzeros[n][here] = count
+                    if shape == .Tall { nonzeros[n][here + SIDE] = count }
+                    if shape == .Wide { nonzeros[n][here + 1] = count }
                 }
-                let count = code_block(shape, c, quantized[c], guess, mut tokens)
-                nonzeros[here] = count
-                if shape == .Tall { nonzeros[here + SIDE] = count }
-                if shape == .Wide { nonzeros[here + 1] = count }
             }
         }
     }
