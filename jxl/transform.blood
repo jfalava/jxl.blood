@@ -1,27 +1,46 @@
-/// The 8x8, 16x8 and 8x16 forward DCTs, eight columns at a time.
+/// The forward transforms. The DCTs work on eight columns at a time.
 namespace jxl
 
 /// Samples per side of an AC group, which is also the row stride of a [[Planes]] buffer.
 priv const GROUP: u64 = 256
 priv const PLANE: u64 = 65_536
 
-/// Which transform covers a block. A rectangle covers two blocks.
+/// Which transform covers a block. `Tall` and `Wide` cover two blocks. The ones after them split a
+/// block into smaller pieces, for edges that would ring across a whole one.
 @derive(Copy, Eq)
-pub enum Shape { Square, Tall, Wide }
+pub enum Shape {
+    Square, Tall, Wide,
+    /// Four 4x4 squares, coded as differences between pixels.
+    Pixels,
+    /// Averages and differences of 2x2 squares, then of those averages, twice.
+    Pairs,
+    /// Two DCTs 8 wide and 4 high.
+    Stacked,
+    /// Two DCTs 4 wide and 8 high.
+    Beside,
+}
 
-pub fn Shape.blocks(s: Shape) -> u64 { if s == .Square { 1 } else { 2 } }
+pub fn Shape.blocks(s: Shape) -> u64 { if s == .Tall || s == .Wide { 2 } else { 1 } }
 /// The number the format gives this transform.
 pub fn Shape.code(s: Shape) -> u32 {
     match s {
         .Square => 0,
+        .Pixels => 1,
+        .Pairs => 2,
         .Tall => 6,
         .Wide => 7,
+        .Stacked => 12,
+        .Beside => 13,
     }
 }
 pub fn Shape.of(code: u8) -> Shape {
     match code {
+        1 => .Pixels,
+        2 => .Pairs,
         6 => .Tall,
         7 => .Wide,
+        12 => .Stacked,
+        13 => .Beside,
         _ => .Square,
     }
 }
@@ -100,7 +119,8 @@ priv fn load8(px: [f32], at: u64) -> [simd<f32, 8>; 8] {
 }
 
 /// Transforms the block whose top-left sample is `px[at]`. A square block comes out transposed;
-/// a rectangle always comes out as 8 rows of 16 with the long side horizontal.
+/// a rectangle always comes out as 8 rows of 16 with the long side horizontal. The small ones come out
+/// interleaved, as libjxl's enc_transforms-inl.h does it.
 priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
     match shape {
         .Square => {
@@ -119,6 +139,80 @@ priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
             let (top, bottom) = dct16(left, right)
             store16(transpose(top), transpose(bottom), mut out)
         }
+        .Pixels => pixel_steps(px, at, mut out),
+        .Pairs => haar(px, at, mut out),
+        .Stacked => {
+            let v = load8(px, at)
+            let a = dct4([v[0], v[1], v[2], v[3]])
+            let b = dct4([v[4], v[5], v[6], v[7]])
+            let t = transpose(dct8(transpose([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])))
+            halves(t, mut out)
+        }
+        .Beside => {
+            let t = transpose(dct8(load8(px, at)))
+            let a = dct4([t[0], t[1], t[2], t[3]])
+            let b = dct4([t[4], t[5], t[6], t[7]])
+            halves([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]], mut out)
+        }
+    }
+}
+
+/// Stores two interleaved half-block DCTs, with the block's mean and their difference first.
+@inline(always)
+priv fn halves(v: [simd<f32, 8>; 8], mut out: [f32]) {
+    for i in 0..8 { std.simd.f32x8.store_slice(v[i] * splat(0.03125), mut out, i * 8) }
+    let (a, b) = (out[0], out[8])
+    out[0] = (a + b) * 0.5
+    out[8] = (a - b) * 0.5
+}
+
+/// The pixels of each quarter less the one at its (1, 1), whose place the first pixel takes. The
+/// first coefficients are the block's mean and how the means of the quarters differ.
+priv fn pixel_steps(px: [f32], at: u64, mut out: [f32]) {
+    for qy in 0..2u64 {
+        for qx in 0..2u64 {
+            let from = at + qy * 4 * GROUP + qx * 4
+            let base = px[from + GROUP + 1]
+            let sum: f32 = 0.0
+            for y in 0..4u64 {
+                for x in 0..4u64 {
+                    let v = px[from + y * GROUP + x]
+                    sum += v
+                    out[(qy + y * 2) * 8 + qx + x * 2] = v - base
+                }
+            }
+            out[(qy + 2) * 8 + qx + 2] = out[qy * 8 + qx]
+            out[qy * 8 + qx] = sum * 0.0625
+        }
+    }
+    let (a, b, c, d) = (out[0], out[1], out[8], out[9])
+    out[0] = (a + b + c + d) * 0.25
+    out[1] = (a + b - c - d) * 0.25
+    out[8] = (a - b + c - d) * 0.25
+    out[9] = (a - b - c + d) * 0.25
+}
+
+priv fn haar(px: [f32], at: u64, mut out: [f32]) {
+    for y in 0..8u64 {
+        for x in 0..8u64 { out[y * 8 + x] = px[at + y * GROUP + x] }
+    }
+    let half: u64 = 4
+    while half > 0 {
+        let from = [0.0f32; 64]
+        for i in 0..64u64 { from[i] = out[i] }
+        for y in 0..half {
+            for x in 0..half {
+                let a = from[y * 16 + x * 2]
+                let b = from[y * 16 + x * 2 + 1]
+                let c = from[y * 16 + 8 + x * 2]
+                let d = from[y * 16 + 8 + x * 2 + 1]
+                out[y * 8 + x] = (a + b + c + d) * 0.25
+                out[y * 8 + half + x] = (a + b - c - d) * 0.25
+                out[(y + half) * 8 + x] = (a - b + c - d) * 0.25
+                out[(y + half) * 8 + half + x] = (a - b - c + d) * 0.25
+            }
+        }
+        half /= 2
     }
 }
 
@@ -133,7 +227,7 @@ priv fn store16(left: [simd<f32, 8>; 8], right: [simd<f32, 8>; 8], mut out: [f32
 /// The averages of the 8x8 blocks a transform covers, in reading order.
 @inline
 priv fn block_means(shape: Shape, coeffs: [f32]) -> (f32, f32) {
-    if shape == .Square { return (coeffs[0], 0.0) }
+    if shape.blocks() == 1 { return (coeffs[0], 0.0) }
     let slope = coeffs[1] * 0.9017642
     (coeffs[0] + slope, coeffs[0] - slope)
 }

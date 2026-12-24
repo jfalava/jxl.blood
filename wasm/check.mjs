@@ -152,7 +152,7 @@ for (const [w, h] of SIZES) {
   check("70% of a file", problem ?? (worst < PARTIAL_FLOOR && `worst tile ${worst.toFixed(1)} dB, expected ${PARTIAL_FLOOR}`));
 }
 
-// Rings of pure blue on black. Without finer steps for blue they score 22.9 dB, with them 23.7.
+// Rings of pure blue on black. Without finer steps for blue they score 23.8 dB, with them 25.1.
 {
   const [w, h] = [128, 128];
   const pixels = Buffer.alloc(w * h * 3);
@@ -160,7 +160,23 @@ for (const [w, h] of SIZES) {
   const source = { w, h, channels: 3, pixels };
   const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
   const score = decoded ? psnr(source, decoded, { c0: 2 }) : 0;
-  check("blue edges", problem ?? (score < 23.3 && `${score.toFixed(1)} dB, expected 23.3`));
+  check("blue edges", problem ?? (score < 24.5 && `${score.toFixed(1)} dB, expected 24.5`));
+}
+
+// Thin lines and dots on flat color, as in text and drawings. With whole blocks alone these score
+// 29.3 dB, and with transforms that split them 31.1.
+{
+  const [w, h] = [300, 200];
+  const pixels = Buffer.alloc(w * h * 3);
+  for (let i = 0; i < w * h; i++) {
+    const [x, y] = [i % w, Math.floor(i / w)];
+    const ink = (x + 2 * y) % 37 < 2 || x % 29 === 0 || y % 31 === 7 || (x % 13 === 5 && y % 11 === 3);
+    pixels.set(ink ? [30, 30, 30] : x < 150 ? [255, 255, 255] : [250, 210, 60], i * 3);
+  }
+  const source = { w, h, channels: 3, pixels };
+  const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
+  const score = decoded ? psnr(source, decoded) : 0;
+  check("thin lines", problem ?? (score < 30.2 && `${score.toFixed(1)} dB, expected 30.2`));
 }
 
 // Display P3, which has a name in the file, and its primaries with a curve that needs the profile

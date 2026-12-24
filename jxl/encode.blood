@@ -106,7 +106,7 @@ priv fn group_planes(rgba: [u8], w: u64, h: u64, gx: u64, gy: u64, c0: u64, c1: 
 
 /// Appends a frame of quantized DCT coefficients.
 priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, alpha: bool, mut out: BitWriter) {
-    let inverse = inverse_weights()
+    let weights = weights()
     let plan = new_plan(w, h)
     let g = new_group()
 
@@ -127,8 +127,8 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     for i in 0..group_count(plan) {
         load_group(rgba, w, h, space, plan, i, mut g)
         measure(mut g, distance)
-        plan_group(g, inverse, p, mut plan)
-        code_group(g, inverse, p, mut plan, mut ac)
+        plan_group(g, weights.inverse, p, mut plan)
+        code_group(g, weights, p, mut plan, mut ac)
     }
 
     let dc: Vec<Vec<u32>> = []

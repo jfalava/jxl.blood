@@ -69,20 +69,67 @@ priv fn new_plan(w: u64, h: u64) -> Plan {
     }
 }
 
-/// 1 / weight. Zero for the coefficients that are coded as DC instead.
-priv fn inverse_weights() -> [f32; 576] {
-    let out = [0.0f32; 576]
-    for i in 0..576u64 { out[i] = 1.0 / QUANT_WEIGHTS[i] }
+/// Quantization step of every coefficient, by transform and channel (see `weights_at`), and one over
+/// it. The second is zero for the coefficients that are coded as DC instead.
+priv struct Weights { priv steps: [f32; 1152], priv inverse: [f32; 1152] }
+
+/// How fine each coefficient of the transforms that split a block is, from libjxl's quant_weights.cc.
+priv const PIXEL_FINENESS: [f32; 9] = [280.0, 3160.0, 3160.0, 60.0, 864.0, 864.0, 18.0, 200.0, 200.0]
+priv const PAIR_FINENESS: [f32; 18] = [
+    3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0,
+    960.0, 640.0, 320.0, 180.0, 140.0, 120.0,
+    640.0, 320.0, 128.0, 64.0, 32.0, 16.0,
+]
+/// Per channel: the lowest frequency, then how much finer each third of the way there is than the next.
+priv const HALF_FINENESS: [f32; 12] = [
+    2198.050556, 0.96269623, 0.76194253, 0.65511407,
+    764.3655249, 0.92630201, 0.96752296, 0.27845291,
+    527.1075736, 1.45943858, 1.45008209, 1.58437225,
+]
+
+priv fn weights() -> Weights {
+    let steps = [0.0f32; 1152]
+    for i in 0..576u64 { steps[i] = QUANT_WEIGHTS[i] }
     for c in 0..3u64 {
-        out[c * 64] = 0.0
-        out[192 + c * 128] = 0.0
-        out[193 + c * 128] = 0.0
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let i = y * 8 + x
+                let corner = std.num.max(x, y)
+                let pixel: u64 = if corner > 1 { 0 } else if x == y { 2 } else { 1 }
+                let pair: u64 = if corner < 2 {
+                    if x == y { 1 } else { 0 }
+                } else {
+                    (if corner < 4 { 2 } else { 4 }) + (if std.num.min(x, y) >= (if corner < 4 { 2 } else { 4 }) { 1 } else { 0 })
+                }
+                steps[weights_at(.Pixels, c) + i] = 1.0 / PIXEL_FINENESS[c * 3 + pixel]
+                steps[weights_at(.Pairs, c) + i] = 1.0 / PAIR_FINENESS[c * 6 + pair]
+                steps[weights_at(.Stacked, c) + i] = 1.0 / half_fineness(c, (y / 2).to_f32() / 3.0, x.to_f32() / 7.0)
+            }
+        }
     }
-    out
+    let inverse = [0.0f32; 1152]
+    for i in 0..1152u64 { inverse[i] = 1.0 / steps[i] }
+    for shape in [Shape.Square, Shape.Tall, Shape.Pixels, Shape.Pairs, Shape.Stacked] {
+        for c in 0..3u64 {
+            for i in 0..shape.blocks() { inverse[weights_at(shape, c) + i] = 0.0 }
+        }
+    }
+    Weights { steps, inverse }
+}
+
+/// For a frequency whose parts run from 0 to 1.
+priv fn half_fineness(c: u64, y: f32, x: f32) -> f32 {
+    let at = std.f32.sqrt(x * x + y * y) * (3.0 / 1.4142146)
+    let fineness = HALF_FINENESS[c * 4]
+    for i in 1..4u64 {
+        let part = std.num.clamp(at - (i - 1).to_f32(), 0.0, 1.0)
+        fineness *= std.f32.pow(1.0 + HALF_FINENESS[c * 4 + i], -part)
+    }
+    fineness
 }
 
 /// Fills the plan's chroma factors, shapes and quantization for one measured group.
-priv fn plan_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan) {
+priv fn plan_group(g: Group, inverse: [f32; 1152], p: Params, mut plan: Plan) {
     for row in 0..g.bh {
         for col in 0..g.bw {
             let q = std.num.clamp((g.field[row * SIDE + col] / p.scale + 0.5).to_u32(), 1, 255)
@@ -95,11 +142,21 @@ priv fn plan_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan) {
             let tile = (g.by / TILE + ty) * plan.tw + g.bx / TILE + tx
             plan.chroma[tile] = x
             plan.chroma[plan.tw * plan.th + tile] = b
+            let y1 = std.num.min((ty + 1) * TILE, g.bh)
+            let x1 = std.num.min((tx + 1) * TILE, g.bw)
+            let costs = [0.0f32; 64]
+            for row in ty * TILE..y1 {
+                for col in tx * TILE..x1 {
+                    let (cost, shape) = best_single(g, inverse, p.distance, col, row, x_ratio(x), b_ratio(b))
+                    costs[row % TILE * TILE + col % TILE] = cost
+                    plan.shapes[(g.by + row) * plan.bw + g.bx + col] = shape.code().to_u8()
+                }
+            }
             let row = ty * TILE
-            while row + 1 < std.num.min((ty + 1) * TILE, g.bh) {
+            while row + 1 < y1 {
                 let col = tx * TILE
-                while col + 1 < std.num.min((tx + 1) * TILE, g.bw) {
-                    pick_shapes(g, inverse, p.distance, col, row, x_ratio(x), b_ratio(b), mut plan)
+                while col + 1 < x1 {
+                    pick_pairs(g, inverse, p.distance, col, row, x_ratio(x), b_ratio(b), costs, mut plan)
                     col += 2
                 }
                 row += 2
@@ -108,19 +165,40 @@ priv fn plan_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan) {
     }
 }
 
+/// The transforms that split a block: what to add to their cost, and to scale it by. From libjxl
+/// 0.8, with 8% on top, which photos need to stay as small as without them.
+priv const SPLITS: [(Shape, f32, f32); 4] = [
+    (.Pairs, 0.0, 0.713), (.Pixels, 8.0, 0.877), (.Stacked, 0.0, 0.757), (.Beside, 0.0, 0.757),
+]
+
+/// The cheapest transform that covers just one block, and its cost.
+priv fn best_single(g: Group, inverse: [f32; 1152], distance: f32, col: u64, row: u64, fx: f32, fb: f32) -> (f32, Shape) {
+    let favor = 1.0735757 - 0.55 / (distance + 1.4)
+    let whole = block_cost(g, inverse, distance, .Square, col, row, fx, fb, std.f32.MAX)
+    let best = 0.75 * favor * (3.0 + whole)
+    let shape = Shape.Square
+    // Trying the splits is slow, and these blocks gain little from them.
+    if whole < 350.0 || !has_hard_edge(g.px, PLANE + row * 8 * GROUP + col * 8) { return (best, shape) }
+    for (split, extra, scale) in SPLITS {
+        let cost = favor * (extra + scale * block_cost(g, inverse, distance, split, col, row, fx, fb, (best / favor - extra) / scale))
+        if cost < best {
+            best = cost
+            shape = split
+        }
+    }
+    (best, shape)
+}
+
 /// Decides whether a pair of blocks is cheaper as one rectangle, in a 2x2 square of blocks.
-priv fn pick_shapes(g: Group, inverse: [f32; 576], distance: f32, col: u64, row: u64, fx: f32, fb: f32, mut plan: Plan) {
-    let mul8 = 0.80518183 - 0.4125 / (distance + 1.4)
+priv fn pick_pairs(g: Group, inverse: [f32; 1152], distance: f32, col: u64, row: u64, fx: f32, fb: f32, costs: [f32; 64], mut plan: Plan) {
     let mul16 = 0.90195879 - 0.55 / (distance + 1.6)
     let single = [0.0f32; 4]
-    for k in 0..4u64 {
-        single[k] = mul8 * (3.0 + block_cost(g, inverse, distance, .Square, col + k % 2, row + k / 2, fx, fb))
-    }
+    for k in 0..4u64 { single[k] = costs[(row % TILE + k / 2) * TILE + col % TILE + k % 2] }
     let tall = [0.0f32; 2]
     let wide = [0.0f32; 2]
     for k in 0..2u64 {
-        tall[k] = mul16 * block_cost(g, inverse, distance, .Tall, col + k, row, fx, fb)
-        wide[k] = mul16 * block_cost(g, inverse, distance, .Wide, col, row + k, fx, fb)
+        tall[k] = mul16 * block_cost(g, inverse, distance, .Tall, col + k, row, fx, fb, (single[k] + single[k + 2]) / mul16)
+        wide[k] = mul16 * block_cost(g, inverse, distance, .Wide, col, row + k, fx, fb, (single[2 * k] + single[2 * k + 1]) / mul16)
     }
     let columns = std.num.min(tall[0], single[0] + single[2]) + std.num.min(tall[1], single[1] + single[3])
     let rows = std.num.min(wide[0], single[0] + single[1]) + std.num.min(wide[1], single[2] + single[3])
@@ -152,8 +230,8 @@ priv const DEAD_ZONES: [f32; 12] = [
 ]
 
 /// Quantizes a transformed block. `step` is the block's quantization strength.
-priv fn quantize(coeffs: [f32; 128], inverse: [f32; 576], shape: Shape, c: u64, step: f32, mut out: [f32]) {
-    let ease: f32 = if shape == .Square { 0.0 } else { 0.006 }
+priv fn quantize(coeffs: [f32; 128], inverse: [f32; 1152], shape: Shape, c: u64, step: f32, mut out: [f32]) {
+    let ease: f32 = if shape.blocks() == 1 { 0.0 } else { 0.006 }
     let weights = weights_at(shape, c)
     let vectors = shape.blocks()
     for y in 0..8u64 {
@@ -209,7 +287,7 @@ priv fn pass_share(q: [f32; 128], passes: u64, n: u64) -> [f32; 128] {
 
 /// Adds a planned group's AC tokens to `ac`, one stream per pass, and stores its quantized block
 /// means.
-priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut ac: Vec<Vec<Vec<u32>>>) {
+priv fn code_group(g: Group, weights: Weights, p: Params, mut plan: Plan, mut ac: Vec<Vec<Vec<u32>>>) {
     let group = ac[0].len()
     for streams in mut ac { streams.push([]) }
     // Nonzeros per block and channel, which predict the next blocks' counts.
@@ -237,18 +315,18 @@ priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut
             let (x0, x1) = block_means(shape, coeffs[0])
             let (b0, b1) = block_means(shape, coeffs[2])
             store_dc(p.scale_dc, blocks, block, x0, y0, b0, mut plan)
-            if shape != .Square { store_dc(p.scale_dc, blocks, second, x1, y1, b1, mut plan) }
+            if shape.blocks() == 2 { store_dc(p.scale_dc, blocks, second, x1, y1, b1, mut plan) }
 
             // Chroma is predicted from the Y the decoder will see.
-            quantize(coeffs[1], inverse, shape, 1, step, mut quantized[1])
-            let weights = weights_at(shape, 1)
+            quantize(coeffs[1], weights.inverse, shape, 1, step, mut quantized[1])
+            let first = weights_at(shape, 1)
             for i in 0..size {
-                let y = restored(quantized[1][i]) * QUANT_WEIGHTS[weights + i] / step
+                let y = restored(quantized[1][i]) * weights.steps[first + i] / step
                 coeffs[0][i] -= fx * y
                 coeffs[2][i] -= fb * y
             }
-            quantize(coeffs[0], inverse, shape, 0, step * x_boost, mut quantized[0])
-            quantize(coeffs[2], inverse, shape, 2, step * b_boost, mut quantized[2])
+            quantize(coeffs[0], weights.inverse, shape, 0, step * x_boost, mut quantized[0])
+            quantize(coeffs[2], weights.inverse, shape, 2, step * b_boost, mut quantized[2])
 
             for n in 0..ac.len() {
                 for c in [1u64, 0, 2] {
@@ -298,7 +376,7 @@ priv fn code_block(shape: Shape, c: u64, q: [f32; 128], guess: u32, mut tokens: 
     let previous: u64 = if left > size / 16 { 0 } else { 1 }
     let k = skipped
     while left > 0 {
-        let v = if shape == .Square { q[ORDER_8X8[k]] } else { q[ORDER_16X8[k]] }
+        let v = if skipped == 1 { q[ORDER_8X8[k]] } else { q[ORDER_16X8[k]] }
         let near = NONZERO_CONTEXT[(left + halve) >> halve] + FREQUENCY_CONTEXT[k >> halve]
         let context = AC_CONTEXT_MAP[base + near.to_u64() * 2 + previous]
         tokens.push(word(context.to_u32(), pack_signed(v.to_i32())))

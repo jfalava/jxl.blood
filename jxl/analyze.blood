@@ -265,7 +265,15 @@ priv fn modulation(px: [f32], at: u64, calm: f32, distance: f32) -> f32 {
 
 /// Where the weights of one channel start.
 @inline
-priv fn weights_at(shape: Shape, c: u64) -> u64 { if shape == .Square { c * 64 } else { 192 + c * 128 } }
+priv fn weights_at(shape: Shape, c: u64) -> u64 {
+    match shape {
+        .Square => c * 64,
+        .Tall | .Wide => 192 + c * 128,
+        .Pixels => 576 + c * 64,
+        .Pairs => 768 + c * 64,
+        .Stacked | .Beside => 960 + c * 64,
+    }
+}
 
 @inline
 priv fn round_away(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32() }
@@ -275,7 +283,7 @@ priv fn round_away(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to
 priv fn round8(v: simd<f32, 8>) -> simd<f32, 8> { (v + splat(12582912.0)) - splat(12582912.0) }
 
 /// Best multiples of Y to subtract from X and B in one tile, in 84ths.
-priv fn chroma_factors(g: Group, inverse: [f32; 576], tx: u64, ty: u64) -> (i32, i32) {
+priv fn chroma_factors(g: Group, inverse: [f32; 1152], tx: u64, ty: u64) -> (i32, i32) {
     let xx = splat(0.0)
     let xy = splat(0.0)
     let bb = splat(0.0)
@@ -315,12 +323,35 @@ priv fn x_ratio(v: i32) -> f32 { v.to_f32() * 0.011904762 }
 @inline
 priv fn b_ratio(v: i32) -> f32 { 1.0 + v.to_f32() * 0.011904762 }
 
-/// Estimated bits plus visible loss of coding one block with `shape`.
-priv fn block_cost(g: Group, inverse: [f32; 576], distance: f32, shape: Shape, col: u64, row: u64, fx: f32, fb: f32) -> f32 {
+/// Whether a block is mostly flat but has a sharp edge, as text and drawings do: at least
+/// `FLAT_PAIRS` of its 112 pairs of neighbors differ by under a sixteenth of the largest step.
+priv fn has_hard_edge(px: [f32], at: u64) -> bool {
+    let largest = splat(0.0)
+    let steps = [splat(0.0); 14]
+    for i in 0..7u64 {
+        let row = std.simd.f32x8.load_slice(px, at + i * GROUP)
+        steps[i] = std.simd.f32x8.abs(std.simd.f32x8.load_slice(px, at + (i + 1) * GROUP) - row)
+    }
+    let turned = transpose(load8(px, at))
+    for i in 0..7u64 { steps[7 + i] = std.simd.f32x8.abs(turned[i + 1] - turned[i]) }
+    for s in steps { largest = std.simd.f32x8.max(largest, s) }
+    let top: f32 = 0.0
+    for v in largest.to_array() { top = std.num.max(top, v) }
+    let small = splat(top * 0.0625)
+    let flat = splat(0.0)
+    for s in steps { flat = flat + std.simd.f32x8.select(s < small, splat(1.0), splat(0.0)) }
+    flat.reduce_add() >= FLAT_PAIRS
+}
+
+priv const FLAT_PAIRS: f32 = 45.0
+
+/// Estimated bits plus visible loss of coding one block with `shape`. It may stop at any number above
+/// `limit`, once the cost is sure to pass it.
+priv fn block_cost(g: Group, inverse: [f32; 1152], distance: f32, shape: Shape, col: u64, row: u64, fx: f32, fb: f32, limit: f32) -> f32 {
     let i = row * SIDE + col
     let quant = g.field[i]
     let masking = g.masking[i]
-    if shape != .Square {
+    if shape.blocks() == 2 {
         let j = if shape == .Tall { i + SIDE } else { i + 1 }
         quant = std.num.max(quant, g.field[j])
         masking = std.num.max(masking, g.masking[j])
@@ -334,7 +365,7 @@ priv fn block_cost(g: Group, inverse: [f32; 576], distance: f32, shape: Shape, c
     let entropy: f32 = 0.0
     let loss = splat(0.0)
     let loss2 = splat(0.0)
-    for c in 0..3u64 {
+    for c in [1u64, 0, 2] {
         let factor: f32 = if c == 0 { fx } else if c == 2 { fb } else { 0.0 }
         if c == 1 { coeffs = luma } else { forward(shape, g.px, c * PLANE + at, mut coeffs) }
         let w = weights_at(shape, c)
@@ -356,6 +387,8 @@ priv fn block_cost(g: Group, inverse: [f32; 576], distance: f32, shape: Shape, c
         let nbits = ceil_log2(count.to_u64() + 1) + 1
         entropy += bits.reduce_add() + count * cost_of_1
             + 7.5650534 * (ceil_log2(nbits + 17) + nbits).to_f32()
+        let so_far = entropy + masking * 138.0 * loss.reduce_add()
+        if so_far > limit { return so_far }
     }
     let blocks = shape.blocks().to_f32()
     entropy + masking * (138.0 * loss.reduce_add() + 50.468397 * std.f32.sqrt(blocks * loss2.reduce_add()))
