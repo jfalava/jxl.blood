@@ -1,0 +1,9 @@
+/// The WebAssembly exports. They need no host imports.
+Package {
+    name: "jxl.wasm"
+    src: "."
+    entry: "jxl.wasm.c_convert"
+    caps: []
+    deps: [Dep { name: "jxl" }, Dep { name: "convert" }, Dep { name: "image", source: .Blood }]
+    ffi: Ffi { symbols: ["jxl_*"] }
+}

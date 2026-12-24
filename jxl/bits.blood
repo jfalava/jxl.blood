@@ -1,0 +1,54 @@
+namespace jxl
+
+/// Writes bits least significant first, the order of a JPEG XL codestream.
+pub struct BitWriter {
+    priv bytes: Vec<u8>,
+    priv pending: u64,
+    priv used: u64,
+}
+
+pub fn BitWriter.new() -> BitWriter { BitWriter { bytes: [], pending: 0, used: 0 } }
+
+/// Appends the low `n` bits of `value`, whose higher bits must be zero.
+@inline
+pub fn BitWriter.write(mut w: BitWriter, n: u64, value: u64) requires n <= 56 {
+    w.pending |= value << w.used
+    w.used += n
+    while w.used >= 8 {
+        w.bytes.push(w.pending.to_u8())
+        w.pending >>= 8
+        w.used -= 8
+    }
+}
+
+/// Fills the last byte with zero bits.
+pub fn BitWriter.align(mut w: BitWriter) {
+    if w.used > 0 {
+        w.bytes.push(w.pending.to_u8())
+        w.pending = 0
+        w.used = 0
+    }
+}
+
+/// Appends everything `other` holds, bit by bit when `w` isn't byte aligned.
+pub fn BitWriter.append(mut w: BitWriter, other: BitWriter) {
+    for byte in other.bytes { w.write(8, byte.to_u64()) }
+    w.write(other.used, other.pending)
+}
+
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    w.align()
+    w.bytes
+}
+
+/// Bits needed to number `n` items: 0 for 1, 1 for 2, 2 for 3 and 4.
+priv fn ceil_log2(n: u64) -> u64 { if n <= 1 { 0 } else { 64 - (n - 1).leading_zeros() } }
+
+/// Position of the highest set bit.
+@inline
+priv fn floor_log2(n: u32) -> u32 { 31 - n.leading_zeros() }
+
+/// Folds signed values into 0, 1, 2, 3 for 0, -1, 1, -2.
+@inline
+@overflow(wrap)
+priv fn pack_signed(v: i32) -> u32 { ((v << 1) ^ (v >> 31)).to_u32() }

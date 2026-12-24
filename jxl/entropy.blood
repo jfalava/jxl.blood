@@ -1,0 +1,393 @@
+/// Prefix coding: histograms, their clustering, and how the codes are described in the stream.
+/// After libjxl-tiny's enc_entropy_code.cc, enc_cluster.cc and enc_huffman_tree.cc.
+namespace jxl
+
+priv const ALPHABET: u64 = 64
+/// Contexts from here on carry `context - RAW` verbatim bits instead of a coded value.
+priv const RAW: u32 = 128
+priv const MAX_CLUSTERS: u64 = 8
+/// Bits a histogram must save before it gets its own code.
+priv const MIN_SAVING: u64 = 64
+/// Longest code the format allows, and the longest for the code that describes code lengths.
+priv const MAX_DEPTH: u32 = 15
+priv const MAX_LENGTH_DEPTH: u32 = 5
+
+@derive(Copy)
+priv struct Histogram { priv counts: [u32; 64], priv total: u64, priv cost: u64 }
+
+/// `lone` marks a code with one symbol, which takes no bits per value.
+@derive(Copy)
+priv struct PrefixCode { priv depths: [u8; 64], priv bits: [u32; 64], priv lone: bool }
+
+@derive(Copy)
+priv struct Coded { priv token: u32, priv nbits: u32, priv bits: u32 }
+
+/// Splits a value into a token below 64 and the low bits that follow it verbatim.
+@inline
+@overflow(wrap)
+priv fn encode_uint(v: u32) -> Coded {
+    if v < 16 { return Coded { token: v, nbits: 0, bits: 0 } }
+    let n = floor_log2(v)
+    let nbits = n - 2
+    Coded { token: (n << 2) + ((v >> nbits) & 3), nbits, bits: v & ((1u32 << nbits) - 1) }
+}
+
+/// A token word: the context in the top 8 bits, the value in the low 24.
+@inline
+priv fn word(context: u32, value: u32) -> u32 { (context << 24) | value }
+
+priv fn no_counts() -> Histogram { Histogram { counts: [0u32; 64], total: 0, cost: 0 } }
+
+priv fn Histogram.add(mut h: Histogram, other: Histogram) {
+    for i in 0..ALPHABET { h.counts[i] += other.counts[i] }
+    h.total += other.total
+}
+
+/// Size of the histogram's own symbols under its best prefix code.
+priv fn Histogram.price(h: Histogram) -> u64 {
+    if h.total == 0 { return 0 }
+    let depths = huffman_depths(h.counts, MAX_DEPTH)
+    if used_symbols(depths) == 1 { return 0 }
+    let cost: u64 = 0
+    for i in 0..ALPHABET { cost += h.counts[i].to_u64() * depths[i].to_u64() }
+    cost
+}
+
+/// Huffman code lengths of at most `limit` bits. A lone symbol gets length 1.
+/// When the tree is too deep, rare symbols are counted as more common and it is rebuilt.
+priv fn huffman_depths(counts: [u32; 64], limit: u32) -> [u8; 64] {
+    let floor: u32 = 1
+    while true {
+        let depths = [0u8; 64]
+        // Leaves in ascending order of count, later symbols first among equals. Parents follow.
+        let weight = [0u64; 128]
+        let left = [0u64; 128]
+        let right = [0u64; 128]
+        let symbol = [0u64; 64]
+        let n: u64 = 0
+        for back in 0..ALPHABET {
+            let s = ALPHABET - 1 - back
+            if counts[s] > 0 {
+                let c = std.num.max(counts[s], floor).to_u64()
+                let at = n
+                while at > 0 && weight[at - 1] > c {
+                    weight[at] = weight[at - 1]
+                    symbol[at] = symbol[at - 1]
+                    at -= 1
+                }
+                weight[at] = c
+                symbol[at] = s
+                n += 1
+            }
+        }
+        if n == 0 { return depths }
+        if n == 1 {
+            depths[symbol[0]] = 1
+            return depths
+        }
+        let leaf: u64 = 0
+        let inner = n
+        let end = n
+        while end < 2 * n - 1 {
+            let pair = [0u64; 2]
+            for side in 0..2u64 {
+                if leaf < n && (inner == end || weight[leaf] <= weight[inner]) {
+                    pair[side] = leaf
+                    leaf += 1
+                } else {
+                    pair[side] = inner
+                    inner += 1
+                }
+            }
+            weight[end] = weight[pair[0]] + weight[pair[1]]
+            left[end] = pair[0]
+            right[end] = pair[1]
+            end += 1
+        }
+        let level = [0u32; 128]
+        let deepest: u32 = 0
+        for back in 0..2 * n - 1 {
+            let node = 2 * n - 2 - back
+            if node >= n {
+                level[left[node]] = level[node] + 1
+                level[right[node]] = level[node] + 1
+            } else {
+                depths[symbol[node]] = level[node].to_u8()
+                deepest = std.num.max(deepest, level[node])
+            }
+        }
+        if deepest <= limit { return depths }
+        floor *= 2
+    }
+    [0u8; 64]
+}
+
+priv fn used_symbols(depths: [u8; 64]) -> u64 {
+    let n: u64 = 0
+    for d in depths {
+        if d != 0 { n += 1 }
+    }
+    n
+}
+
+/// Canonical codes for the given lengths, bit-reversed because the stream is read low bit first.
+priv fn prefix_code(depths: [u8; 64]) -> PrefixCode {
+    let bits = [0u32; 64]
+    let code: u32 = 0
+    for depth in 1..MAX_DEPTH + 1 {
+        for s in 0..ALPHABET {
+            if depths[s] == depth {
+                bits[s] = code.reverse_bits() >> (32 - depth)
+                code += 1
+            }
+        }
+        code <<= 1
+    }
+    PrefixCode { depths, bits, lone: used_symbols(depths) == 1 }
+}
+
+@inline
+priv fn write_value(code: PrefixCode, value: u32, mut w: BitWriter) {
+    let c = encode_uint(value)
+    let depth: u64 = if code.lone { 0 } else { code.depths[c.token].to_u64() }
+    w.write(depth + c.nbits.to_u64(), code.bits[c.token].to_u64() | (c.bits.to_u64() << depth))
+}
+
+/// The codes for a set of token streams, and which code each histogram uses.
+priv struct Codes { priv cluster: Vec<u8>, priv codes: Vec<PrefixCode> }
+
+/// Adds the tokens of one stream to `histograms`, indexed by context.
+priv fn count_tokens(tokens: Vec<u32>, mut histograms: Vec<Histogram>) {
+    for t in tokens {
+        let context = t >> 24
+        if context < RAW {
+            let token = encode_uint(t & 0xff_ffff).token
+            histograms[context.to_u64()].counts[token] += 1
+            histograms[context.to_u64()].total += 1
+        }
+    }
+}
+
+/// Greedily picks up to `MAX_CLUSTERS` dissimilar histograms, merges every other one into the
+/// closest, and numbers the results by first use.
+priv fn build_codes(mut input: Vec<Histogram>) -> Codes {
+    let n = input.len()
+    let unset = std.u64.MAX
+    let assigned: Vec<u64> = []
+    let distance: Vec<u64> = []
+    let next: u64 = 0
+    for i in 0..n {
+        input[i].cost = input[i].price()
+        let blank = input[i].total == 0
+        assigned.push(if blank { 0 } else { unset })
+        distance.push(if blank { 0 } else { unset })
+        if input[i].total > input[next].total { next = i }
+    }
+    let out: Vec<Histogram> = []
+    while out.len() < MAX_CLUSTERS {
+        let seed = input[next]
+        assigned[next] = out.len()
+        distance[next] = 0
+        out.push(seed)
+        next = 0
+        for i in 0..n {
+            if distance[i] == 0 { continue }
+            distance[i] = std.num.min(distance[i], merge_cost(input[i], seed))
+            if distance[i] > distance[next] { next = i }
+        }
+        if distance[next] < MIN_SAVING { break }
+    }
+    for i in 0..n {
+        if assigned[i] != unset { continue }
+        let best: u64 = 0
+        let best_cost = unset
+        for j in 0..out.len() {
+            let cost = merge_cost(input[i], out[j])
+            if cost < best_cost {
+                best = j
+                best_cost = cost
+            }
+        }
+        out[best].add(input[i])
+        out[best].cost = out[best].price()
+        assigned[i] = best
+    }
+    let codes: Vec<PrefixCode> = []
+    let cluster: Vec<u8> = []
+    let renamed = [255u8; 256]
+    for a in assigned {
+        if renamed[a] == 255 {
+            renamed[a] = codes.len().to_u8()
+            codes.push(prefix_code(huffman_depths(out[a].counts, MAX_DEPTH)))
+        }
+        cluster.push(renamed[a])
+    }
+    Codes { cluster, codes }
+}
+
+/// Extra bits when two histograms share a code.
+priv fn merge_cost(a: Histogram, b: Histogram) -> u64 {
+    if a.total == 0 || b.total == 0 { return 0 }
+    let both = a
+    both.add(b)
+    let shared = both.price()
+    if shared > a.cost + b.cost { shared - a.cost - b.cost } else { 0 }
+}
+
+/// Writes the tokens of one stream with the final codes.
+priv fn write_tokens(tokens: Vec<u32>, codes: Codes, mut w: BitWriter) {
+    for t in tokens {
+        let context = t >> 24
+        let value = t & 0xff_ffff
+        if context >= RAW {
+            w.write((context - RAW).to_u64(), value.to_u64())
+        } else {
+            write_value(codes.codes[codes.cluster[context.to_u64()].to_u64()], value, mut w)
+        }
+    }
+}
+
+/// Describes the codes. `contexts` maps every context of the format to a histogram of `codes`.
+priv fn write_codes(codes: Codes, contexts: [u8], mut w: BitWriter) {
+    let map: Vec<u8> = []
+    for c in contexts { map.push(codes.cluster[c.to_u64()]) }
+    write_context_map(map, mut w)
+    write_prefix_codes(codes.codes, mut w)
+}
+
+priv fn write_context_map(map: [u8], mut w: BitWriter) {
+    let histogram = no_counts()
+    let highest: u8 = 0
+    for m in map {
+        histogram.counts[encode_uint(m.to_u32()).token] += 1
+        highest = std.num.max(highest, m)
+    }
+    if highest == 0 {
+        w.write(3, 1) // simple map, 0 bits per entry
+        return
+    }
+    w.write(3, 0) // coded map, no move-to-front, no LZ77
+    let code = prefix_code(huffman_depths(histogram.counts, MAX_DEPTH))
+    let codes: Vec<PrefixCode> = []
+    codes.push(code)
+    write_prefix_codes(codes, mut w)
+    for m in map { write_value(code, m.to_u32(), mut w) }
+}
+
+/// Symbols up to the last one in use, at least 1.
+priv fn alphabet_size(code: PrefixCode) -> u64 {
+    let size: u64 = 1
+    for i in 0..ALPHABET {
+        if code.depths[i] != 0 { size = i + 1 }
+    }
+    size
+}
+
+priv fn write_prefix_codes(codes: Vec<PrefixCode>, mut w: BitWriter) {
+    w.write(1, 1) // prefix codes, not ANS
+    for _ in 0..codes.len() {
+        w.write(4, 4) // values below 16 are their own token
+        w.write(3, 2) // 2 high bits in the token
+        w.write(2, 0) // no low bits in the token
+    }
+    for code in codes {
+        let last = alphabet_size(code) - 1
+        if last == 0 {
+            w.write(1, 0)
+        } else {
+            let n = floor_log2(last.to_u32()).to_u64()
+            w.write(1, 1)
+            w.write(4, n)
+            w.write(n, last - (1u64 << n))
+        }
+    }
+    for code in codes {
+        if alphabet_size(code) > 1 { write_prefix_code(code, mut w) }
+    }
+}
+
+priv fn write_prefix_code(code: PrefixCode, mut w: BitWriter) {
+    let size = alphabet_size(code)
+    let used: Vec<u64> = []
+    for i in 0..size {
+        if code.depths[i] != 0 { used.push(i) }
+    }
+    if used.len() > 4 {
+        write_code_lengths(code.depths, size, mut w)
+        return
+    }
+    let symbol_bits = ceil_log2(size)
+    w.write(2, 1) // simple code
+    w.write(2, used.len() - 1)
+    // Shortest first, and by symbol among equals, which is the order the decoder assigns codes in.
+    used.sort_by { (a: u64, b: u64) -> Ordering => code.depths[a].cmp(code.depths[b]) }
+    for s in used { w.write(symbol_bits, s) }
+    if used.len() == 4 { w.write(1, if code.depths[used[0]] == 1 { 1 } else { 0 }) }
+}
+
+/// Order in which the lengths of the code-length code are stored, and the fixed code for them.
+priv const LENGTH_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const LENGTH_BITS: [u8; 6] = [0, 7, 3, 2, 1, 15]
+priv const LENGTH_DEPTHS: [u8; 6] = [2, 4, 3, 2, 2, 4]
+
+/// Brotli's form: run-length coded lengths, which are prefix coded themselves.
+priv fn write_code_lengths(depths: [u8; 64], size: u64, mut w: BitWriter) {
+    let symbols: Vec<u8> = []
+    let extra: Vec<u8> = []
+    let i: u64 = 0
+    let previous: u8 = 8
+    while i < size {
+        let value = depths[i]
+        let run: u64 = 1
+        while i + run < size && depths[i + run] == value { run += 1 }
+        i += run
+        // 16 repeats the last nonzero length, 17 repeats zero.
+        let shift: u64 = if value == 0 { 3 } else { 2 }
+        if value != 0 && value != previous {
+            symbols.push(value)
+            extra.push(0)
+            previous = value
+            run -= 1
+        }
+        if run < 3 {
+            for _ in 0..run {
+                symbols.push(value)
+                extra.push(0)
+            }
+            continue
+        }
+        // Consecutive repeat codes multiply, so the digits go out most significant first.
+        let digits: Vec<u8> = []
+        let rest = run - 3
+        while true {
+            digits.push((rest & ((1u64 << shift) - 1)).to_u8())
+            rest >>= shift
+            if rest == 0 { break }
+            rest -= 1
+        }
+        for back in 0..digits.len() {
+            symbols.push(if value == 0 { 17 } else { 16 })
+            extra.push(digits[digits.len() - 1 - back])
+        }
+    }
+    let counts = [0u32; 64]
+    for s in symbols { counts[s] += 1 }
+    let code = prefix_code(huffman_depths(counts, MAX_LENGTH_DEPTH))
+    let stored: u64 = 18
+    if !code.lone {
+        while code.depths[LENGTH_ORDER[stored - 1]] == 0 { stored -= 1 }
+    }
+    let skip: u64 = 0
+    if code.depths[1] == 0 && code.depths[2] == 0 { skip = if code.depths[3] == 0 { 3 } else { 2 } }
+    w.write(2, skip)
+    for k in skip..stored {
+        let depth = code.depths[LENGTH_ORDER[k]]
+        w.write(LENGTH_DEPTHS[depth].to_u64(), LENGTH_BITS[depth].to_u64())
+    }
+    for k in 0..symbols.len() {
+        let s = symbols[k]
+        if !code.lone { w.write(code.depths[s].to_u64(), code.bits[s].to_u64()) }
+        if s == 16 { w.write(2, extra[k].to_u64()) }
+        if s == 17 { w.write(3, extra[k].to_u64()) }
+    }
+}

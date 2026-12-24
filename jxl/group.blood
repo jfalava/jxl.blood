@@ -1,0 +1,284 @@
+/// Picks transform shapes for a group, then quantizes and tokenizes its coefficients.
+/// After libjxl-tiny's enc_group.cc and enc_ac_strategy.cc.
+namespace jxl
+
+/// Everything that depends only on the distance.
+@derive(Copy)
+priv struct Params {
+    priv distance: f32,
+    priv global_scale: u32,
+    priv quant_dc: u32,
+    /// `global_scale` as a fraction, and the resulting DC step.
+    priv scale: f32,
+    priv scale_dc: f32,
+    priv x_scale: u32,
+    priv epf_iters: u32,
+}
+
+priv fn params(distance: f32) -> Params {
+    let bent = 2.9 * std.f32.pow(distance / 2.9, 0.57)
+    let dc = std.num.min(1.12 / std.num.clamp(bent, 0.5 * distance, distance), 50.0)
+    let wanted = std.num.clamp(65536.0 * 0.8 / (distance * 5.0), 1.0, 32768.0).to_u32()
+    let global_scale = std.num.clamp(wanted, 1, (dc * 4096.0 * 1.6).to_u32())
+    let scale = global_scale.to_f32() / 65536.0
+    let quant_dc = std.num.clamp((dc / scale + 0.5).to_u32(), 1, 65536)
+    let x_scale: u32 = 2
+    if distance > 1.25 { x_scale += 1 }
+    if distance > 9.0 { x_scale += 1 }
+    if distance < 0.299 { x_scale += 1 }
+    let epf_iters: u32 = 0
+    if distance >= 0.7 { epf_iters += 1 }
+    if distance >= 1.5 { epf_iters += 1 }
+    if distance >= 4.0 { epf_iters += 1 }
+    Params { distance, global_scale, quant_dc, scale, scale_dc: quant_dc.to_f32() * scale, x_scale, epf_iters }
+}
+
+/// What the DC groups code later, for the whole image.
+priv struct Plan {
+    /// Size in blocks and in chroma tiles.
+    priv bw: u64,
+    priv bh: u64,
+    priv tw: u64,
+    priv th: u64,
+    /// Quantized block means: X, then Y, then B.
+    priv dc: Vec<i32>,
+    priv quant: Vec<u8>,
+    /// `Shape.code` of each block, or `COVERED` for the second block of a rectangle.
+    priv shapes: Vec<u8>,
+    /// Chroma factors per tile: X, then B.
+    priv chroma: Vec<i32>,
+}
+
+priv const COVERED: u8 = 255
+
+priv fn new_plan(w: u64, h: u64) -> Plan {
+    let bw = (w + 7) / 8
+    let bh = (h + 7) / 8
+    let tw = (bw + TILE - 1) / TILE
+    let th = (bh + TILE - 1) / TILE
+    Plan {
+        bw, bh, tw, th,
+        dc: Vec.filled<i32>(3 * bw * bh, 0),
+        quant: Vec.filled<u8>(bw * bh, 1),
+        shapes: Vec.filled<u8>(bw * bh, 0),
+        chroma: Vec.filled<i32>(2 * tw * th, 0),
+    }
+}
+
+/// 1 / weight. Zero for the coefficients that are coded as DC instead.
+priv fn inverse_weights() -> [f32; 576] {
+    let out = [0.0f32; 576]
+    for i in 0..576u64 { out[i] = 1.0 / QUANT_WEIGHTS[i] }
+    for c in 0..3u64 {
+        out[c * 64] = 0.0
+        out[192 + c * 128] = 0.0
+        out[193 + c * 128] = 0.0
+    }
+    out
+}
+
+/// Fills the plan's chroma factors, shapes and quantization for one measured group.
+priv fn plan_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan) {
+    for row in 0..g.bh {
+        for col in 0..g.bw {
+            let q = std.num.clamp((g.field[row * SIDE + col] / p.scale + 0.5).to_u32(), 1, 255)
+            plan.quant[(g.by + row) * plan.bw + g.bx + col] = q.to_u8()
+        }
+    }
+    for ty in 0..(g.bh + TILE - 1) / TILE {
+        for tx in 0..(g.bw + TILE - 1) / TILE {
+            let (x, b) = chroma_factors(g, inverse, tx, ty)
+            let tile = (g.by / TILE + ty) * plan.tw + g.bx / TILE + tx
+            plan.chroma[tile] = x
+            plan.chroma[plan.tw * plan.th + tile] = b
+            let row = ty * TILE
+            while row + 1 < std.num.min((ty + 1) * TILE, g.bh) {
+                let col = tx * TILE
+                while col + 1 < std.num.min((tx + 1) * TILE, g.bw) {
+                    pick_shapes(g, inverse, p.distance, col, row, x_ratio(x), b_ratio(b), mut plan)
+                    col += 2
+                }
+                row += 2
+            }
+        }
+    }
+}
+
+/// Decides whether a pair of blocks is cheaper as one rectangle, in a 2x2 square of blocks.
+priv fn pick_shapes(g: Group, inverse: [f32; 576], distance: f32, col: u64, row: u64, fx: f32, fb: f32, mut plan: Plan) {
+    let mul8 = 0.80518183 - 0.4125 / (distance + 1.4)
+    let mul16 = 0.90195879 - 0.55 / (distance + 1.6)
+    let single = [0.0f32; 4]
+    for k in 0..4u64 {
+        single[k] = mul8 * (3.0 + block_cost(g, inverse, distance, .Square, col + k % 2, row + k / 2, fx, fb))
+    }
+    let tall = [0.0f32; 2]
+    let wide = [0.0f32; 2]
+    for k in 0..2u64 {
+        tall[k] = mul16 * block_cost(g, inverse, distance, .Tall, col + k, row, fx, fb)
+        wide[k] = mul16 * block_cost(g, inverse, distance, .Wide, col, row + k, fx, fb)
+    }
+    let columns = std.num.min(tall[0], single[0] + single[2]) + std.num.min(tall[1], single[1] + single[3])
+    let rows = std.num.min(wide[0], single[0] + single[1]) + std.num.min(wide[1], single[2] + single[3])
+    let at = (g.by + row) * plan.bw + g.bx + col
+    for k in 0..2u64 {
+        if columns < rows {
+            if tall[k] < single[k] + single[k + 2] { plan.join(.Tall, at + k) }
+        } else if wide[k] < single[2 * k] + single[2 * k + 1] {
+            plan.join(.Wide, at + k * plan.bw)
+        }
+    }
+}
+
+/// Covers the block at `at` and its neighbor with one transform and the finer of their steps.
+priv fn Plan.join(mut p: Plan, shape: Shape, at: u64) {
+    let other = if shape == .Tall { at + p.bw } else { at + 1 }
+    p.shapes[at] = shape.code().to_u8()
+    p.shapes[other] = COVERED
+    let q = std.num.max(p.quant[at], p.quant[other])
+    p.quant[at] = q
+    p.quant[other] = q
+}
+
+/// Below these magnitudes a scaled coefficient becomes zero, per channel and quadrant.
+priv const DEAD_ZONES: [f32; 12] = [
+    0.58, 0.715, 0.74, 0.78,
+    0.58, 0.635, 0.66, 0.7,
+    0.58, 0.75, 0.75, 0.75,
+]
+
+/// Quantizes a transformed block. `step` is the block's quantization strength.
+priv fn quantize(coeffs: [f32; 128], inverse: [f32; 576], shape: Shape, c: u64, step: f32, mut out: [f32]) {
+    let ease: f32 = if shape == .Square { 0.0 } else { 0.006 }
+    let weights = weights_at(shape, c)
+    let vectors = shape.blocks()
+    for y in 0..8u64 {
+        let low = DEAD_ZONES[c * 4 + y / 4 * 2] - ease
+        let high = DEAD_ZONES[c * 4 + y / 4 * 2 + 1] - ease
+        for x in 0..vectors {
+            let zone = if vectors == 1 {
+                std.simd.f32x8.from_array([low, low, low, low, high, high, high, high])
+            } else if x == 0 { splat(low) } else { splat(high) }
+            let i = (y * vectors + x) * 8
+            let v = std.simd.f32x8.load_slice(coeffs, i) * std.simd.f32x8.load_slice(inverse, weights + i) * splat(step)
+            let kept = std.simd.f32x8.select(std.simd.f32x8.abs(v) < zone, splat(0.0), round8(v))
+            std.simd.f32x8.store_slice(kept, mut out, i)
+        }
+    }
+}
+
+/// The value the decoder restores for a quantized Y coefficient, before weighting.
+@inline
+priv fn restored(q: f32) -> f32 {
+    if q == 0.0 { 0.0 } else if q == 1.0 { 0.9299455 } else if q == -1.0 { -0.9299455 } else { q - 0.145 / q }
+}
+
+/// Which bucket a coefficient's position, and the number of nonzeros left, fall into.
+priv const FREQUENCY_CONTEXT: [u32; 64] = [
+    0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22,
+    23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26,
+    27, 27, 27, 27, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30,
+]
+priv const NONZERO_CONTEXT: [u32; 64] = [
+    0, 0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123, 152, 152, 152,
+    152, 152, 152, 152, 152, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180,
+    180, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+    206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+]
+
+/// Appends the AC tokens of a planned group and stores its quantized block means.
+priv fn code_group(g: Group, inverse: [f32; 576], p: Params, mut plan: Plan, mut tokens: Vec<u32>) {
+    // Nonzeros per block and channel, which predict the next blocks' counts.
+    let nonzeros = [0u32; 3072]
+    let blocks = plan.bw * plan.bh
+    let x_boost = std.f32.pow(1.25, p.x_scale.to_f32() - 2.0)
+    let coeffs = [[0.0f32; 128]; 3]
+    let quantized = [[0.0f32; 128]; 3]
+    for row in 0..g.bh {
+        for col in 0..g.bw {
+            let block = (g.by + row) * plan.bw + g.bx + col
+            if plan.shapes[block] == COVERED { continue }
+            let shape = Shape.of(plan.shapes[block])
+            let tile = (g.by + row) / TILE * plan.tw + (g.bx + col) / TILE
+            let fx = x_ratio(plan.chroma[tile])
+            let fb = b_ratio(plan.chroma[plan.tw * plan.th + tile])
+            let step = p.scale * plan.quant[block].to_f32()
+            let at = row * 8 * GROUP + col * 8
+            let size = shape.blocks() * 64
+            for c in 0..3u64 { forward(shape, g.px, c * PLANE + at, mut coeffs[c]) }
+
+            let second = if shape == .Tall { block + plan.bw } else { block + 1 }
+            let (y0, y1) = block_means(shape, coeffs[1])
+            let (x0, x1) = block_means(shape, coeffs[0])
+            let (b0, b1) = block_means(shape, coeffs[2])
+            store_dc(p.scale_dc, blocks, block, x0, y0, b0, mut plan)
+            if shape != .Square { store_dc(p.scale_dc, blocks, second, x1, y1, b1, mut plan) }
+
+            // Chroma is predicted from the Y the decoder will see.
+            quantize(coeffs[1], inverse, shape, 1, step, mut quantized[1])
+            let weights = weights_at(shape, 1)
+            for i in 0..size {
+                let y = restored(quantized[1][i]) * QUANT_WEIGHTS[weights + i] / step
+                coeffs[0][i] -= fx * y
+                coeffs[2][i] -= fb * y
+            }
+            quantize(coeffs[0], inverse, shape, 0, step * x_boost, mut quantized[0])
+            quantize(coeffs[2], inverse, shape, 2, step, mut quantized[2])
+
+            for c in [1u64, 0, 2] {
+                let here = c * 1024 + row * SIDE + col
+                let guess: u32 = if row == 0 && col == 0 {
+                    32
+                } else if col == 0 {
+                    nonzeros[here - SIDE]
+                } else if row == 0 {
+                    nonzeros[here - 1]
+                } else {
+                    (nonzeros[here - SIDE] + nonzeros[here - 1] + 1) / 2
+                }
+                let count = code_block(shape, c, quantized[c], guess, mut tokens)
+                nonzeros[here] = count
+                if shape == .Tall { nonzeros[here + SIDE] = count }
+                if shape == .Wide { nonzeros[here + 1] = count }
+            }
+        }
+    }
+}
+
+priv fn store_dc(scale: f32, blocks: u64, at: u64, x: f32, y: f32, b: f32, mut plan: Plan) {
+    let luma = round_away(y * 512.0 * scale)
+    plan.dc[at] = round_away(x * 4096.0 * scale)
+    plan.dc[blocks + at] = luma
+    plan.dc[2 * blocks + at] = round_away(b * 256.0 * scale - luma.to_f32() * 0.5)
+}
+
+/// Appends one channel of a block: its nonzero count, then coefficients up to the last nonzero.
+/// Returns the count per 8x8 block, rounded up.
+priv fn code_block(shape: Shape, c: u64, q: [f32; 128], guess: u32, mut tokens: Vec<u32>) -> u32 {
+    let skipped = shape.blocks()
+    let size = skipped * 64
+    let halve = skipped - 1
+    let zeros = splat(0.0)
+    for i in 0..size / 8 {
+        zeros = zeros + std.simd.f32x8.select(std.simd.f32x8.load_slice(q, i * 8) == splat(0.0), splat(1.0), splat(0.0))
+    }
+    let left = size - zeros.reduce_add().to_u64()
+    let per_block = (left + halve) >> halve
+    let kind: u64 = (if c == 1 { 0 } else { 2 }) + halve
+    let bucket: u32 = if guess < 8 { guess } else if guess >= 64 { 36 } else { 4 + guess / 2 }
+    tokens.push(word(AC_CONTEXT_MAP[bucket.to_u64() * 4 + kind].to_u32(), left.to_u32()))
+    let base = 4 * 37 + 458 * kind
+    let previous: u64 = if left > size / 16 { 0 } else { 1 }
+    let k = skipped
+    while left > 0 {
+        let v = if shape == .Square { q[ORDER_8X8[k]] } else { q[ORDER_16X8[k]] }
+        let near = NONZERO_CONTEXT[(left + halve) >> halve] + FREQUENCY_CONTEXT[k >> halve]
+        let context = AC_CONTEXT_MAP[base + near.to_u64() * 2 + previous]
+        tokens.push(word(context.to_u32(), pack_signed(v.to_i32())))
+        previous = if v != 0.0 { 1 } else { 0 }
+        left -= previous
+        k += 1
+    }
+    per_block.to_u32()
+}

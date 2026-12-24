@@ -1,0 +1,6 @@
+/// A lossy JPEG XL encoder: RGBA8 pixels in, a codestream out. No I/O, no host calls.
+Package {
+    name: "jxl"
+    src: "."
+    caps: []
+}

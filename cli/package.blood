@@ -1,0 +1,8 @@
+/// `bjxl INPUT OUTPUT [QUALITY] [MAX_SIDE]`
+Package {
+    name: "bjxl"
+    src: "."
+    entry: "bjxl.main"
+    deps: [Dep { name: "jxl" }, Dep { name: "convert" }]
+    caps: [.Env, .Fs, .Stdio]
+}

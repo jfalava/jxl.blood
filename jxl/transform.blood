@@ -1,0 +1,139 @@
+/// The 8x8, 16x8 and 8x16 forward DCTs, eight columns at a time.
+namespace jxl
+
+/// Samples per side of an AC group, which is also the row stride of a [[Planes]] buffer.
+priv const GROUP: u64 = 256
+priv const PLANE: u64 = 65_536
+
+/// Which transform covers a block. A rectangle covers two blocks.
+@derive(Copy, Eq)
+pub enum Shape { Square, Tall, Wide }
+
+pub fn Shape.blocks(s: Shape) -> u64 { if s == .Square { 1 } else { 2 } }
+/// The number the format gives this transform.
+pub fn Shape.code(s: Shape) -> u32 {
+    match s {
+        .Square => 0,
+        .Tall => 6,
+        .Wide => 7,
+    }
+}
+pub fn Shape.of(code: u8) -> Shape {
+    match code {
+        6 => .Tall,
+        7 => .Wide,
+        _ => .Square,
+    }
+}
+
+@inline
+priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn dct4(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let a = v[0] + v[3]
+    let b = v[1] + v[2]
+    let c = (v[0] - v[3]) * splat(0.5411961)
+    let d = (v[1] - v[2]) * splat(1.306563)
+    let e = c + d
+    let f = c - d
+    [a + b, e * splat(1.4142135) + f, a - b, f]
+}
+
+@inline(always)
+priv fn dct8(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let even = dct4([v[0] + v[7], v[1] + v[6], v[2] + v[5], v[3] + v[4]])
+    let odd = dct4([
+        (v[0] - v[7]) * splat(0.5097956), (v[1] - v[6]) * splat(0.6013449),
+        (v[2] - v[5]) * splat(0.8999762), (v[3] - v[4]) * splat(2.5629154),
+    ])
+    [
+        even[0], odd[0] * splat(1.4142135) + odd[1], even[1], odd[1] + odd[2],
+        even[2], odd[2] + odd[3], even[3], odd[3],
+    ]
+}
+
+priv const WC16: [f32; 8] = [
+    0.5024193, 0.5224986, 0.566944, 0.6468218, 0.7881546, 1.0606777, 1.7224471, 5.1011486,
+]
+
+@inline(always)
+priv fn dct16(top: [simd<f32, 8>; 8], bottom: [simd<f32, 8>; 8]) -> ([simd<f32, 8>; 8], [simd<f32, 8>; 8]) {
+    let sum = top
+    let diff = top
+    for i in 0..8 {
+        sum[i] = top[i] + bottom[7 - i]
+        diff[i] = (top[i] - bottom[7 - i]) * splat(WC16[i])
+    }
+    let even = dct8(sum)
+    let odd = dct8(diff)
+    (
+        [
+            even[0], odd[0] * splat(1.4142135) + odd[1], even[1], odd[1] + odd[2],
+            even[2], odd[2] + odd[3], even[3], odd[3] + odd[4],
+        ],
+        [
+            even[4], odd[4] + odd[5], even[5], odd[5] + odd[6],
+            even[6], odd[6] + odd[7], even[7], odd[7],
+        ],
+    )
+}
+
+@inline(always)
+priv fn transpose(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = [v[0].to_array(), v[1].to_array(), v[2].to_array(), v[3].to_array(),
+        v[4].to_array(), v[5].to_array(), v[6].to_array(), v[7].to_array()]
+    let out = v
+    for i in 0..8 {
+        out[i] = std.simd.f32x8.from_array([
+            a[0][i], a[1][i], a[2][i], a[3][i], a[4][i], a[5][i], a[6][i], a[7][i],
+        ])
+    }
+    out
+}
+
+@inline(always)
+priv fn load8(px: [f32], at: u64) -> [simd<f32, 8>; 8] {
+    let out = [splat(0.0); 8]
+    for i in 0..8 { out[i] = std.simd.f32x8.load_slice(px, at + i * GROUP) }
+    out
+}
+
+/// Transforms the block whose top-left sample is `px[at]`. A square block comes out transposed;
+/// a rectangle always comes out as 8 rows of 16 with the long side horizontal.
+priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
+    match shape {
+        .Square => {
+            let v = dct8(transpose(dct8(load8(px, at))))
+            for i in 0..8 { std.simd.f32x8.store_slice(v[i] * splat(0.015625), mut out, i * 8) }
+        }
+        .Tall => {
+            let (top, bottom) = dct16(load8(px, at), load8(px, at + 8 * GROUP))
+            let left = dct8(transpose(top))
+            let right = dct8(transpose(bottom))
+            store16(left, right, mut out)
+        }
+        .Wide => {
+            let left = transpose(dct8(load8(px, at)))
+            let right = transpose(dct8(load8(px, at + 8)))
+            let (top, bottom) = dct16(left, right)
+            store16(transpose(top), transpose(bottom), mut out)
+        }
+    }
+}
+
+@inline(always)
+priv fn store16(left: [simd<f32, 8>; 8], right: [simd<f32, 8>; 8], mut out: [f32]) {
+    for i in 0..8 {
+        std.simd.f32x8.store_slice(left[i] * splat(0.0078125), mut out, i * 16)
+        std.simd.f32x8.store_slice(right[i] * splat(0.0078125), mut out, i * 16 + 8)
+    }
+}
+
+/// The averages of the 8x8 blocks a transform covers, in reading order.
+@inline
+priv fn block_means(shape: Shape, coeffs: [f32]) -> (f32, f32) {
+    if shape == .Square { return (coeffs[0], 0.0) }
+    let slope = coeffs[1] * 0.9017642
+    (coeffs[0] + slope, coeffs[0] - slope)
+}

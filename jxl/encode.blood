@@ -1,0 +1,311 @@
+/// The codestream: headers, sections and the coding of block means. After libjxl-tiny's
+/// enc_file.cc and enc_frame.cc.
+namespace jxl
+
+/// Blocks per side of a DC group.
+priv const DC_SIDE: u64 = 256
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// Width and height must be 1 to 65,535, and `rgba` exactly four bytes per pixel.
+    BadSize,
+    /// Distance must be 0.1 to 15.
+    BadDistance,
+}
+
+/// Turns a 0 to 100 quality into a distance, on libjxl's scale: 90 is 1.0, 95 is 0.55.
+pub fn distance_for_quality(quality: f32) -> f32 {
+    let q = std.num.clamp(quality, 0.0, 100.0)
+    if q >= 30.0 { 0.1 + (100.0 - q) * 0.09 } else { std.num.min(6.4 + std.f32.pow(2.5, (30.0 - q) / 5.0) / 6.25, 15.0) }
+}
+
+/// Encodes sRGB pixels, left to right and top to bottom, as a bare JPEG XL codestream.
+/// `distance` is the visual error to aim for: 1 is hard to notice, higher is smaller.
+/// Alpha is ignored, so composite transparent pixels first.
+pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32) -> Vec<u8> fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || w > 65_535 || h > 65_535 || rgba.len() != w * h * 4 { fail Error.BadSize }
+    if !(distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
+    let p = params(distance)
+    let inverse = inverse_weights()
+    let linear = srgb_table()
+    let plan = new_plan(w, h)
+
+    let ac: Vec<Vec<u32>> = []
+    let g = new_group()
+    let by: u64 = 0
+    while by < plan.bh {
+        let bx: u64 = 0
+        while bx < plan.bw {
+            g.bx = bx
+            g.by = by
+            g.bw = std.num.min(SIDE, plan.bw - bx)
+            g.bh = std.num.min(SIDE, plan.bh - by)
+            load_group(rgba, w, h, linear, mut g)
+            measure(mut g, distance)
+            plan_group(g, inverse, p, mut plan)
+            let tokens: Vec<u32> = []
+            code_group(g, inverse, p, mut plan, mut tokens)
+            ac.push(move tokens)
+            bx += SIDE
+        }
+        by += SIDE
+    }
+
+    let dc: Vec<Vec<u32>> = []
+    by = 0
+    while by < plan.bh {
+        let bx: u64 = 0
+        while bx < plan.bw {
+            dc.push(dc_tokens(plan, bx, by))
+            bx += DC_SIDE
+        }
+        by += DC_SIDE
+    }
+
+    let dc_codes = codes_for(dc, 45)
+    let ac_codes = codes_for(ac, 64)
+    let sections: Vec<BitWriter> = []
+    sections.push(dc_global(p, dc.len(), dc_codes))
+    for tokens in dc { sections.push(coded(tokens, dc_codes)) }
+    sections.push(ac_global(ac.len(), ac_codes))
+    for tokens in ac { sections.push(coded(tokens, ac_codes)) }
+
+    let out = BitWriter.new()
+    write_headers(width, height, p, mut out)
+    if sections.len() == 4 {
+        // A single group is one section, joined without padding.
+        let joined = BitWriter.new()
+        for s in sections { joined.append(s) }
+        sections = [move joined]
+    }
+    for s in mut sections { s.align() }
+    write_sizes(sections, mut out)
+    for s in sections { out.bytes.append_copy(s.bytes) }
+    out.finish()
+}
+
+priv fn codes_for(sections: Vec<Vec<u32>>, contexts: u64) -> Codes {
+    let histograms = Vec.filled<Histogram>(contexts, no_counts())
+    for tokens in sections { count_tokens(tokens, mut histograms) }
+    build_codes(mut histograms)
+}
+
+priv fn coded(tokens: Vec<u32>, codes: Codes) -> BitWriter {
+    let w = BitWriter.new()
+    write_tokens(tokens, codes, mut w)
+    w
+}
+
+priv fn write_side(n: u32, mut w: BitWriter) {
+    let v = (n - 1).to_u64()
+    if v < 512 {
+        w.write(2, 0)
+        w.write(9, v)
+    } else if v < 8192 {
+        w.write(2, 1)
+        w.write(13, v)
+    } else {
+        w.write(2, 2)
+        w.write(18, v)
+    }
+}
+
+priv fn write_headers(width: u32, height: u32, p: Params, mut w: BitWriter) {
+    w.write(16, 0x0aff) // signature
+    w.write(1, 0) // sides aren't both small multiples of 8
+    write_side(height, mut w)
+    w.write(3, 0) // no fixed aspect ratio
+    write_side(width, mut w)
+    w.write(1, 1) // default metadata: 8-bit sRGB, coded as XYB
+    w.write(1, 1) // default color transform
+    w.align()
+
+    w.write(1, 0) // frame header with explicit fields
+    w.write(2, 0) // regular frame
+    w.write(1, 0) // VarDCT
+    w.write(2, 2) // flags follow, minus 17
+    w.write(8, 128 - 17) // no smoothing of block means
+    w.write(2, 0) // no upsampling
+    w.write(3, p.x_scale.to_u64())
+    w.write(3, 2) // B scale
+    w.write(2, 0) // one pass
+    w.write(1, 0) // covers the whole image
+    w.write(2, 0) // replaces what is below
+    w.write(1, 1) // last frame
+    w.write(2, 0) // no name
+    w.write(1, 0) // loop filter with explicit fields
+    w.write(1, 0) // no gaborish
+    w.write(2, p.epf_iters.to_u64())
+    if p.epf_iters > 0 { w.write(3, 0) } // default sharpness, weights and sigma
+    w.write(2, 0) // no loop filter extensions
+    w.write(2, 0) // no frame extensions
+}
+
+priv fn write_sizes(sections: Vec<BitWriter>, mut w: BitWriter) {
+    w.write(1, 0) // sections in order
+    w.align()
+    for s in sections {
+        let n = s.bytes.len()
+        if n < 1024 {
+            w.write(2, 0)
+            w.write(10, n)
+        } else if n < 17_408 {
+            w.write(2, 1)
+            w.write(14, n - 1024)
+        } else if n < 4_211_712 {
+            w.write(2, 2)
+            w.write(22, n - 17_408)
+        } else {
+            w.write(2, 3)
+            w.write(30, n - 4_211_712)
+        }
+    }
+    w.align()
+}
+
+/// Block contexts per channel (Y, X, B) and transform order: squares apart from rectangles.
+priv const BLOCK_CONTEXTS: [u8; 39] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+]
+
+priv fn dc_global(p: Params, dc_groups: u64, codes: Codes) -> BitWriter {
+    let w = BitWriter.new()
+    w.write(1, 1) // default DC weights
+    let scale = p.global_scale.to_u64()
+    if scale < 2049 {
+        w.write(2, 0)
+        w.write(11, scale - 1)
+    } else if scale < 4097 {
+        w.write(2, 1)
+        w.write(11, scale - 2049)
+    } else if scale < 8193 {
+        w.write(2, 2)
+        w.write(12, scale - 4097)
+    } else {
+        w.write(2, 3)
+        w.write(16, scale - 8193)
+    }
+    let quant_dc = p.quant_dc.to_u64()
+    if quant_dc == 16 {
+        w.write(2, 0)
+    } else if quant_dc < 33 {
+        w.write(2, 1)
+        w.write(5, quant_dc - 1)
+    } else if quant_dc < 257 {
+        w.write(2, 2)
+        w.write(8, quant_dc - 1)
+    } else {
+        w.write(2, 3)
+        w.write(16, quant_dc - 1)
+    }
+    w.write(1, 0) // own block contexts
+    w.write(16, 0) // that depend on neither DC nor quantization
+    write_context_map(BLOCK_CONTEXTS, mut w)
+    w.write(1, 1) // default chroma from luma
+
+    // The fixed tree that picks a context for each DC and metadata value.
+    let tokens: Vec<u32> = []
+    for i in 0..TREE_VALUES.len() {
+        let value = if i == 1 { pack_signed(1 + dc_groups.to_i32()) } else { TREE_VALUES[i] }
+        tokens.push(word(TREE_CONTEXTS[i].to_u32(), value))
+    }
+    let histograms = Vec.filled<Histogram>(6, no_counts())
+    count_tokens(tokens, mut histograms)
+    let tree = build_codes(mut histograms)
+    w.write(1, 1) // has a tree
+    w.write(1, 0) // no LZ77
+    write_codes(tree, identity(6), mut w)
+    write_tokens(tokens, tree, mut w)
+    w.write(1, 0) // no LZ77
+    write_codes(codes, identity(45), mut w)
+    w
+}
+
+priv fn identity(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(i.to_u8()) }
+    out
+}
+
+priv fn ac_global(groups: u64, codes: Codes) -> BitWriter {
+    let w = BitWriter.new()
+    w.write(1, 1) // default weights
+    w.write(ceil_log2(groups), 0) // one set of codes
+    w.write(2, 3) // coefficient orders follow
+    w.write(13, 0) // none of them custom
+    w.write(1, 0) // no LZ77
+    write_codes(codes, AC_CONTEXT_MAP, mut w)
+    w
+}
+
+/// Prediction from the neighbors: `left + top - corner`, kept between `left` and `top`.
+@inline
+priv fn gradient(top: i32, left: i32, corner: i32) -> i32 {
+    let low = std.num.min(top, left)
+    let high = std.num.max(top, left)
+    if corner < low { high } else if corner > high { low } else { top + left - corner }
+}
+
+/// Appends a rectangle of a plane as differences from its prediction. Contexts follow the local
+/// slope when `fixed` is `.None`.
+priv fn code_plane(plane: [i32], stride: u64, x0: u64, y0: u64, w: u64, h: u64, fixed: Option<u32>, mut tokens: Vec<u32>) {
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y0 + y) * stride + x0 + x
+            let left: i32 = if x > 0 { plane[at - 1] } else if y > 0 { plane[at - stride] } else { 0 }
+            let top = if y > 0 { plane[at - stride] } else { left }
+            let corner = if x > 0 && y > 0 { plane[at - stride - 1] } else { left }
+            let context = fixed ?? GRADIENT_CONTEXTS[std.num.clamp(512 + top + left - corner, 0, 1023).to_u64()].to_u32()
+            tokens.push(word(context, pack_signed(plane[at] - gradient(top, left, corner))))
+        }
+    }
+}
+
+/// How large the previous value was, as an offset into four contexts.
+@inline
+priv fn size_class(v: i32) -> u32 { if v > 11 { 0 } else if v > 5 { 1 } else if v > 3 { 2 } else { 3 } }
+
+/// Tokens of one DC group: block means, chroma factors, shapes, quantization, filter strength.
+priv fn dc_tokens(plan: Plan, bx: u64, by: u64) -> Vec<u32> {
+    let w = std.num.min(DC_SIDE, plan.bw - bx)
+    let h = std.num.min(DC_SIDE, plan.bh - by)
+    let blocks = plan.bw * plan.bh
+    let tokens: Vec<u32> = []
+    tokens.push(word(RAW + 2, 0)) // no extra DC precision
+    tokens.push(word(RAW + 4, 3)) // shared tree, default predictor weights, no transforms
+    for c in [1u64, 0, 2] {
+        code_plane(plan.dc[c * blocks..(c + 1) * blocks], plan.bw, bx, by, w, h, .None, mut tokens)
+    }
+
+    let firsts: Vec<u64> = []
+    for y in by..by + h {
+        for x in bx..bx + w {
+            if plan.shapes[y * plan.bw + x] != COVERED { firsts.push(y * plan.bw + x) }
+        }
+    }
+    tokens.push(word(RAW + ceil_log2(w * h).to_u32(), firsts.len().to_u32() - 1))
+    tokens.push(word(RAW + 4, 3))
+    let tiles = plan.tw * plan.th
+    let tw = (w + TILE - 1) / TILE
+    let th = (h + TILE - 1) / TILE
+    code_plane(plan.chroma[..tiles], plan.tw, bx / TILE, by / TILE, tw, th, .Some(2), mut tokens)
+    code_plane(plan.chroma[tiles..], plan.tw, bx / TILE, by / TILE, tw, th, .Some(1), mut tokens)
+    let left: i32 = 0
+    for at in firsts {
+        let code = plan.shapes[at].to_i32()
+        tokens.push(word(7 + size_class(left), pack_signed(code)))
+        left = code
+    }
+    left = plan.shapes[firsts[0]].to_i32()
+    for at in firsts {
+        let q = plan.quant[at].to_i32() - 1
+        tokens.push(word(3 + size_class(left), pack_signed(q - left)))
+        left = q
+    }
+    for _ in 0..w * h { tokens.push(word(0, pack_signed(4))) }
+    tokens
+}
