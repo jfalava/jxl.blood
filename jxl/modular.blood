@@ -192,8 +192,99 @@ priv fn trust(error: u32, limit: u32, reciprocal: [u32; 64]) -> u32 {
 @inline
 priv fn further(a: i32, b: i32) -> i32 { if b.abs() > a.abs() { b } else { a } }
 
-/// Appends the differences from the weighted prediction: four predictors, averaged by how well
-/// each did nearby. All sums are in eighths, and must match the decoder's to the bit.
+/// The weighted prediction of one plane, in scan order: four predictors, averaged by how well each
+/// did nearby. All sums are in eighths, and must match every other decoder's to the bit.
+priv struct Weighted {
+    /// Values per row, plus two.
+    priv row: u64,
+    /// For the row above and this one: each predictor's errors, and those of the average.
+    priv misses: Vec<u32>,
+    priv errors: Vec<i32>,
+    priv reciprocal: [u32; 64],
+    /// What was predicted for the current pixel, by each predictor and on average.
+    priv guesses: [i32; 4],
+    priv guess: i32,
+}
+
+priv fn Weighted.new(width: u64) -> Weighted {
+    let row = width + 2
+    Weighted {
+        row,
+        misses: Vec.filled<u32>(8 * row, 0),
+        errors: Vec.filled<i32>(2 * row, 0),
+        reciprocal: reciprocals(),
+        guesses: [0i32; 4],
+        guess: 0,
+    }
+}
+
+/// Predictions and errors stay within this, so that sums of them fit. No picture gets near it.
+priv const FAR: i32 = 1 << 23
+
+/// Predicts the pixel at `x`, `y` from its neighbors. Returns the largest error around it, whose
+/// size tells how much to trust the prediction, which is `guess` in eighths.
+@inline(always)
+priv fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, right: i32) -> i32 {
+    let here = if y % 2 == 1 { 0 } else { p.row }
+    let above = p.row - here
+    let i_n = above + x
+    let i_ne = if x + 3 < p.row { i_n + 1 } else { i_n }
+    let i_nw = if x > 0 { i_n - 1 } else { i_n }
+
+    let e_w = if x > 0 { p.errors[here + x - 1] } else { 0 }
+    let e_n = p.errors[i_n]
+    let e_nw = p.errors[i_nw]
+    let e_ne = p.errors[i_ne]
+    let n8 = top * 8
+    let w8 = left * 8
+    let ne8 = right * 8
+    let guesses: [i32; 4] = [
+        w8 + ne8 - n8,
+        n8 - (((e_n + e_w + e_ne) * 16) >> 5),
+        w8 - (((e_n + e_w + e_nw) * 10) >> 5),
+        n8 - ((e_nw * 7 + e_n * 7 + e_ne * 7) >> 5),
+    ]
+    let limits: [u32; 4] = [13, 12, 12, 12]
+    let weights = [0u32; 4]
+    let total: u32 = 0
+    for k in 0..4u64 {
+        let m = k * 2 * p.row
+        weights[k] = trust(p.misses[m + i_n] + p.misses[m + i_ne] + p.misses[m + i_nw], limits[k], p.reciprocal)
+        total += weights[k]
+    }
+    let drop = floor_log2(total) - 4
+    total = 0
+    for k in 0..4u64 {
+        weights[k] >>= drop
+        total += weights[k]
+    }
+    let sum = (total >> 1).to_i64() - 1
+    for k in 0..4u64 { sum += guesses[k].to_i64() * weights[k].to_i64() }
+    let guess = ((sum * p.reciprocal[(total - 1).to_u64()].to_i64()) >> 24).to_i32()
+    // Unless the errors around agree in sign, stay between the neighbors.
+    if ((e_n ^ e_w) | (e_n ^ e_nw)) <= 0 {
+        guess = std.num.clamp(guess, std.num.min(w8, std.num.min(ne8, n8)), std.num.max(w8, std.num.max(ne8, n8)))
+    }
+    p.guesses = guesses
+    p.guess = guess
+    further(further(further(e_w, e_n), e_nw), e_ne)
+}
+
+/// Compares the predictions for the pixel at `x`, `y` with what it was.
+@inline(always)
+priv fn Weighted.learn(mut p: Weighted, x: u64, y: u64, v: i32) {
+    let here = if y % 2 == 1 { 0 } else { p.row }
+    let above = p.row - here
+    p.errors[here + x] = std.num.clamp(p.guess - v * 8, -FAR, FAR)
+    for k in 0..4u64 {
+        let m = k * 2 * p.row
+        let miss = (((p.guesses[k] - v * 8).abs() + 3) >> 3).to_u32()
+        p.misses[m + here + x] = miss
+        p.misses[m + above + x + 1] += miss
+    }
+}
+
+/// Appends the differences from the weighted prediction.
 priv fn code_weighted(p: Plane, steps: Vec<i32>, contexts: [u32], mut tokens: Vec<u32>) {
     let w = p.w
     let px = p.px
@@ -204,69 +295,18 @@ priv fn code_weighted(p: Plane, steps: Vec<i32>, contexts: [u32], mut tokens: Ve
         while above < steps.len() && i.to_i32() - 512 > steps[above] { above += 1 }
         context_of[i] = contexts[above]
     }
-    let reciprocal = reciprocals()
-    let limits: [u32; 4] = [13, 12, 12, 12]
-    // For the row above and this one: each predictor's errors, and those of the average.
-    let row = w + 2
-    let misses = Vec.filled<u32>(8 * row, 0)
-    let errors = Vec.filled<i32>(2 * row, 0)
+    let weighted = Weighted.new(w)
     for y in 0..p.h {
-        let here = if y % 2 == 1 { 0 } else { row }
-        let above = row - here
         for x in 0..w {
             let at = y * w + x
             let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
             let top = if y > 0 { px[at - w] } else { left }
             let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
-            let i_n = above + x
-            let i_ne = if x + 1 < w { i_n + 1 } else { i_n }
-            let i_nw = if x > 0 { i_n - 1 } else { i_n }
-
-            let e_w = if x > 0 { errors[here + x - 1] } else { 0 }
-            let e_n = errors[i_n]
-            let e_nw = errors[i_nw]
-            let e_ne = errors[i_ne]
-            let recent = further(further(further(e_w, e_n), e_nw), e_ne)
-            let n8 = top * 8
-            let w8 = left * 8
-            let ne8 = right * 8
-            let guesses: [i32; 4] = [
-                w8 + ne8 - n8,
-                n8 - (((e_n + e_w + e_ne) * 16) >> 5),
-                w8 - (((e_n + e_w + e_nw) * 10) >> 5),
-                n8 - ((e_nw * 7 + e_n * 7 + e_ne * 7) >> 5),
-            ]
-            let weights = [0u32; 4]
-            let total: u32 = 0
-            for k in 0..4u64 {
-                let m = k * 2 * row
-                weights[k] = trust(misses[m + i_n] + misses[m + i_ne] + misses[m + i_nw], limits[k], reciprocal)
-                total += weights[k]
-            }
-            let drop = floor_log2(total) - 4
-            total = 0
-            for k in 0..4u64 {
-                weights[k] >>= drop
-                total += weights[k]
-            }
-            let sum = (total >> 1).to_i64() - 1
-            for k in 0..4u64 { sum += guesses[k].to_i64() * weights[k].to_i64() }
-            let guess = ((sum * reciprocal[(total - 1).to_u64()].to_i64()) >> 24).to_i32()
-            // Unless the errors around agree in sign, stay between the neighbors.
-            if ((e_n ^ e_w) | (e_n ^ e_nw)) <= 0 {
-                guess = std.num.clamp(guess, std.num.min(w8, std.num.min(ne8, n8)), std.num.max(w8, std.num.max(ne8, n8)))
-            }
+            let recent = weighted.predict(x, y, left, top, right)
             let v = px[at]
             let context = context_of[(std.num.clamp(recent, -512, 511) + 512).to_u64()]
-            tokens.push(word(context, pack_signed(v - ((guess + 3) >> 3))))
-
-            errors[here + x] = guess - v * 8
-            for k in 0..4u64 {
-                let m = k * 2 * row
-                let miss = (((guesses[k] - v * 8).abs() + 3) >> 3).to_u32()
-                misses[m + here + x] = miss
-                misses[m + above + x + 1] += miss
-            }
+            tokens.push(word(context, pack_signed(v - ((weighted.guess + 3) >> 3))))
+            weighted.learn(x, y, v)
         }
     }
 }
