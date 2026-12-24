@@ -324,7 +324,7 @@ pub fn Parts.write_frame(p: Parts, alpha: bool, mut out: BitWriter) {
     out.write(2, PARTS_PLACE)
     out.write(1, 1) // kept as X, Y and B
     out.write(2, 0) // no name
-    write_filters(0, mut out)
+    write_filters(0, false, mut out)
 
     let s = BitWriter.new()
     s.write(1, 0) // own steps

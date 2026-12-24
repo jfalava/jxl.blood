@@ -70,37 +70,71 @@ priv fn xyb_of(space: Space, color: u32) -> [f32; 3] {
 }
 
 /// Fills `g` with the pixels of group `index`, repeating the last row and column of the image up
-/// to whole blocks.
-///
-/// `parts` are taken out.
+/// to whole blocks. `parts` are taken out.
 priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, parts: Option<Parts>, plan: Plan, index: u64, mut g: Group) {
     let across = (plan.bw + SIDE - 1) / SIDE
     g.bx = index % across * SIDE
     g.by = index / across * SIDE
     g.bw = std.num.min(SIDE, plan.bw - g.bx)
     g.bh = std.num.min(SIDE, plan.bh - g.by)
+    load_pixels(rgba, w, h, space, (g.bx * 8).to_i64(), (g.by * 8).to_i64(), g.bw, g.bh * 8, mut g.px, GROUP, PLANE)
+    if parts is .Some(p) { p.take_out(index, mut g) }
+}
+
+/// Fills `rows` rows of `blocks` times 8 pixels of `px` with those of the image from `x0`, `y0` on, as X,
+/// then Y, then B. Outside the image, they are like the nearest ones inside.
+priv fn load_pixels(rgba: [u8], w: u64, h: u64, space: Space, x0: i64, y0: i64, blocks: u64, rows: u64, mut px: [f32], stride: u64, plane: u64) {
     let linear = space.linear
     let mix = space.mix
-    let x0 = g.bx * 8
-    let y0 = g.by * 8
-    for y in 0..g.bh * 8 {
-        let row = std.num.min(y0 + y, h - 1) * w
-        for bx in 0..g.bw {
+    for y in 0..rows {
+        let row = std.num.clamp(y0 + y.to_i64(), 0, h.to_i64() - 1).to_u64() * w
+        for bx in 0..blocks {
             let r = [0.0f32; 8]
             let gr = [0.0f32; 8]
             let b = [0.0f32; 8]
             for i in 0..8 {
-                let at = (row + std.num.min(x0 + bx * 8 + i, w - 1)) * 4
+                let at = (row + std.num.clamp(x0 + (bx * 8 + i).to_i64(), 0, w.to_i64() - 1).to_u64()) * 4
                 r[i] = linear[rgba[at]]
                 gr[i] = linear[256 + rgba[at + 1].to_u64()]
                 b[i] = linear[512 + rgba[at + 2].to_u64()]
             }
             let out = to_xyb(mix, std.simd.f32x8.from_array(r), std.simd.f32x8.from_array(gr), std.simd.f32x8.from_array(b))
-            let at = y * GROUP + bx * 8
-            for c in 0..3u64 { std.simd.f32x8.store_slice(out[c], mut g.px, c * PLANE + at) }
+            for c in 0..3u64 { std.simd.f32x8.store_slice(out[c], mut px, c * plane + y * stride + bx * 8) }
         }
     }
-    if parts is .Some(p) { p.take_out(index, mut g) }
+}
+
+/// Row stride of a group with a block more on both sides, and size of a channel of it with two rows more.
+priv const WIDE: u64 = 272
+priv const WIDE_PLANE: u64 = 70_720
+
+/// Sharpens a group, so that the blur the decoder adds against visible block edges restores it. `wide` is
+/// room for the group with what is around it. After libjxl's enc_gaborish.cc.
+priv fn sharpen(rgba: [u8], w: u64, h: u64, space: Space, mut wide: Vec<f32>, mut g: Group) {
+    load_pixels(rgba, w, h, space, (g.bx * 8).to_i64() - 8, (g.by * 8).to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
+    for c in 0..3u64 {
+        for y in 0..g.bh * 8 {
+            for bx in 0..g.bw {
+                let at = c * WIDE_PLANE + (y + 2) * WIDE + 8 + bx * 8
+                let near = around(wide, at, 1, 0)
+                let corners = around(wide, at, 1, 1)
+                let far = around(wide, at, 2, 0)
+                let knights = around(wide, at, 1, 2) + around(wide, at, 2, 1)
+                let far_corners = around(wide, at, 2, 2)
+                let sum = std.simd.f32x8.load_slice(wide, at) - near * splat(0.09495816) - corners * splat(0.041031725) +
+                    far * splat(0.013710005) + knights * splat(0.0065102061) - far_corners * splat(0.0014789063)
+                std.simd.f32x8.store_slice(sum * splat(1.7951822), mut g.px, c * PLANE + y * GROUP + bx * 8)
+            }
+        }
+    }
+}
+
+/// The sum of the pixel `x` to the right and `y` down, and of the three that turning it around `at` by
+/// quarters gives.
+@inline(always)
+priv fn around(px: [f32], at: u64, x: u64, y: u64) -> simd<f32, 8> {
+    std.simd.f32x8.load_slice(px, at + y * WIDE + x) + std.simd.f32x8.load_slice(px, at + x * WIDE - y) +
+        std.simd.f32x8.load_slice(px, at - y * WIDE - x) + std.simd.f32x8.load_slice(px, at - x * WIDE + y)
 }
 
 priv const LN2: f32 = 0.6931472
@@ -164,6 +198,28 @@ priv fn find_blue_edges(g: Group, mut found: BlueEdges) {
         found.exposed = std.num.max(found.exposed, exposures[i])
     }
 }
+
+/// Contrast in brightness: that of all blocks, and of those with a hard edge.
+@derive(Copy)
+priv struct Contrast { priv all: f32, priv hard: f32 }
+
+priv fn add_contrast(g: Group, mut sum: Contrast) {
+    let all: f32 = 0.0
+    let hard: f32 = 0.0
+    for row in 0..g.bh {
+        for col in 0..g.bw {
+            let (is_hard, squares) = hard_edge(g.px, PLANE + row * 8 * GROUP + col * 8)
+            all += squares
+            if is_hard { hard += squares }
+        }
+    }
+    sum.all += all
+    sum.hard += hard
+}
+
+/// Whether most of the contrast is in hard edges. On 15 photos they had up to 0.48 of it, and on 12
+/// pages of text and drawings, with noise or without, from 0.79 on.
+priv fn is_hard_edged(sum: Contrast) -> bool { sum.hard > sum.all * 0.65 }
 
 /// For `Params.b_scale`.
 priv fn b_scale_for(found: BlueEdges) -> u32 {
@@ -286,6 +342,9 @@ priv fn weights_at(shape: Shape, c: u64) -> u64 {
         .Pixels => 576 + c * 64,
         .Pairs => 768 + c * 64,
         .Stacked | .Beside => 960 + c * 64,
+        .Square16 => 1152 + c * 256,
+        .Tall32 | .Wide32 => 1920 + c * 512,
+        .Square32 => 3456 + c * 1024,
     }
 }
 
@@ -297,7 +356,7 @@ priv fn round_away(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to
 priv fn round8(v: simd<f32, 8>) -> simd<f32, 8> { (v + splat(12582912.0)) - splat(12582912.0) }
 
 /// Best multiples of Y to subtract from X and B in one tile, in 84ths.
-priv fn chroma_factors(g: Group, inverse: [f32; 1152], tx: u64, ty: u64) -> (i32, i32) {
+priv fn chroma_factors(g: Group, inverse: [f32], tx: u64, ty: u64) -> (i32, i32) {
     let xx = splat(0.0)
     let xy = splat(0.0)
     let bb = splat(0.0)
@@ -339,8 +398,13 @@ priv fn b_ratio(v: i32) -> f32 { 1.0 + v.to_f32() * 0.011904762 }
 
 /// Whether a block is mostly flat but has a sharp edge, as text and drawings do: at least
 /// `FLAT_PAIRS` of its 112 pairs of neighbors differ by under a sixteenth of the largest step.
-priv fn has_hard_edge(px: [f32], at: u64) -> bool {
+@inline
+priv fn has_hard_edge(px: [f32], at: u64) -> bool { hard_edge(px, at).0 }
+
+/// The same, and the sum of the squared steps.
+priv fn hard_edge(px: [f32], at: u64) -> (bool, f32) {
     let largest = splat(0.0)
+    let squares = splat(0.0)
     let steps = [splat(0.0); 14]
     for i in 0..7u64 {
         let row = std.simd.f32x8.load_slice(px, at + i * GROUP)
@@ -348,32 +412,51 @@ priv fn has_hard_edge(px: [f32], at: u64) -> bool {
     }
     let turned = transpose(load8(px, at))
     for i in 0..7u64 { steps[7 + i] = std.simd.f32x8.abs(turned[i + 1] - turned[i]) }
-    for s in steps { largest = std.simd.f32x8.max(largest, s) }
+    for s in steps {
+        largest = std.simd.f32x8.max(largest, s)
+        squares = squares + s * s
+    }
     let top: f32 = 0.0
     for v in largest.to_array() { top = std.num.max(top, v) }
     let small = splat(top * 0.0625)
     let flat = splat(0.0)
     for s in steps { flat = flat + std.simd.f32x8.select(s < small, splat(1.0), splat(0.0)) }
-    flat.reduce_add() >= FLAT_PAIRS
+    (flat.reduce_add() >= FLAT_PAIRS, squares.reduce_add())
 }
 
 priv const FLAT_PAIRS: f32 = 45.0
 
+/// Room for the coefficients of the largest transform, of Y and of another channel.
+priv struct Trial { priv luma: Vec<f32>, priv coeffs: Vec<f32> }
+
+priv fn new_trial() -> Trial { Trial { luma: Vec.filled<f32>(1024, 0.0), coeffs: Vec.filled<f32>(1024, 0.0) } }
+
 /// Estimated bits plus visible loss of coding one block with `shape`. It may stop at any number above
-/// `limit`, once the cost is sure to pass it.
-priv fn block_cost(g: Group, inverse: [f32; 1152], distance: f32, shape: Shape, col: u64, row: u64, fx: f32, fb: f32, limit: f32) -> f32 {
+/// `limit`, once the cost is sure to pass it. `trial` is room for coefficients.
+priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u64, row: u64, fx: f32, fb: f32, limit: f32, mut trial: Trial) -> f32 {
     let i = row * SIDE + col
     let quant = g.field[i]
     let masking = g.masking[i]
-    if shape.blocks() == 2 {
+    let blocks = shape.blocks()
+    if blocks == 2 {
         let j = if shape == .Tall { i + SIDE } else { i + 1 }
         quant = std.num.max(quant, g.field[j])
         masking = std.num.max(masking, g.masking[j])
+    } else if blocks > 2 {
+        let b = Block.of(shape.code().to_u64())
+        let (eighths, squares) = (0.0f32, 0.0f32)
+        for n in 0..blocks {
+            let j = i + n / b.across * SIDE + n % b.across
+            let fourth = g.field[j] * g.field[j] * g.field[j] * g.field[j]
+            eighths += fourth * fourth
+            squares += g.masking[j] * g.masking[j]
+            masking = std.num.max(masking, g.masking[j])
+        }
+        quant = std.f32.pow(eighths / blocks.to_f32(), 0.125)
+        masking = (masking + std.f32.sqrt(squares / blocks.to_f32())) * 0.5
     }
     let at = row * 8 * GROUP + col * 8
-    let luma = [0.0f32; 128]
-    let coeffs = [0.0f32; 128]
-    forward(shape, g.px, PLANE + at, mut luma)
+    forward(shape, g.px, PLANE + at, mut trial.luma)
     let q = splat(quant)
     let cost_of_1 = 1.0 + std.num.min(1.0, distance / 3.0) * 8.8703248
     let entropy: f32 = 0.0
@@ -381,12 +464,13 @@ priv fn block_cost(g: Group, inverse: [f32; 1152], distance: f32, shape: Shape, 
     let loss2 = splat(0.0)
     for c in [1u64, 0, 2] {
         let factor: f32 = if c == 0 { fx } else if c == 2 { fb } else { 0.0 }
-        if c == 1 { coeffs = luma } else { forward(shape, g.px, c * PLANE + at, mut coeffs) }
+        if c != 1 { forward(shape, g.px, c * PLANE + at, mut trial.coeffs) }
         let w = weights_at(shape, c)
         let bits = splat(0.0)
         let nonzero = splat(0.0)
-        for k in 0..shape.blocks() * 8 {
-            let v = std.simd.f32x8.load_slice(coeffs, k * 8) - std.simd.f32x8.load_slice(luma, k * 8) * splat(factor)
+        for k in 0..blocks * 8 {
+            let luma = std.simd.f32x8.load_slice(trial.luma, k * 8)
+            let v = if c == 1 { luma } else { std.simd.f32x8.load_slice(trial.coeffs, k * 8) - luma * splat(factor) }
             let scaled = v * std.simd.f32x8.load_slice(inverse, w + k * 8) * q
             let near = round8(scaled)
             let miss = std.simd.f32x8.abs(scaled - near)
@@ -404,6 +488,5 @@ priv fn block_cost(g: Group, inverse: [f32; 1152], distance: f32, shape: Shape, 
         let so_far = entropy + masking * 138.0 * loss.reduce_add()
         if so_far > limit { return so_far }
     }
-    let blocks = shape.blocks().to_f32()
-    entropy + masking * (138.0 * loss.reduce_add() + 50.468397 * std.f32.sqrt(blocks * loss2.reduce_add()))
+    entropy + masking * (138.0 * loss.reduce_add() + 50.468397 * std.f32.sqrt(blocks.to_f32() * loss2.reduce_add()))
 }

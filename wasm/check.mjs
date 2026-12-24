@@ -210,7 +210,7 @@ for (const [w, h] of SIZES) {
   check("70% of a file", problem ?? (worst < PARTIAL_FLOOR && `worst tile ${worst.toFixed(1)} dB, expected ${PARTIAL_FLOOR}`));
 }
 
-// Rings of pure blue on black. Without finer steps for blue they score 23.8 dB, with them 25.1.
+// Rings of pure blue on black. Without finer steps for blue they score 29.5 dB, with them 31.3.
 {
   const [w, h] = [128, 176];
   const pixels = Buffer.alloc(w * h * 3);
@@ -219,9 +219,30 @@ for (const [w, h] of SIZES) {
     pixels.set(y < 128 ? [0, 0, Math.hypot(x - 64, y - 64) % 9 < 3 ? 255 : 0] : wash(x, y), i * 3);
   }
   const source = { w, h, channels: 3, pixels };
-  const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels)), source);
+  const { decoded, problem } = decode(convert(module, png(w, h, 3, pixels), { quality: 95 }), source);
   const score = decoded ? psnr(source, decoded, { y1: 128, c0: 2 }) : 0;
-  check("blue edges", problem ?? (score < 24.5 && `${score.toFixed(1)} dB, expected 24.5`));
+  check("blue edges", problem ?? (score < 30 && `${score.toFixed(1)} dB, expected 30`));
+}
+
+// Hills under a sky, with grain, as in photos. They score 41.0 dB. Without sharpening, or the blur it makes
+// up for, they score 38.2 and 39.7 dB.
+{
+  const [w, h] = [400, 300];
+  const pixels = Buffer.alloc(w * h * 3);
+  let seed = 1;
+  for (let i = 0; i < w * h; i++) {
+    const [x, y] = [i % w, Math.floor(i / w)];
+    const grain = ((seed = (seed * 48271) % 2147483647) % 9) - 4;
+    const hill = 30 * Math.sin(x / 9 + y / 17) + grain;
+    const rgb = y > 150 + 40 * Math.sin(x / 47) ? [70 + hill, 110 + hill, 50 + grain] : [120 + y / 3, 160 + y / 4, 230 - y / 9];
+    for (let c = 0; c < 3; c++) pixels[i * 3 + c] = Math.max(0, Math.min(255, Math.round(rgb[c] + grain / 3)));
+  }
+  const source = { w, h, channels: 3, pixels };
+  const file = convert(module, png(w, h, 3, pixels));
+  const { decoded, problem } = decode(file, source);
+  const score = decoded ? psnr(source, decoded) : 0;
+  check("hills", problem ?? (score < 40.3 ? `${score.toFixed(1)} dB, expected 40.3` : file.length > 12_000 && `${file.length} bytes, expected 12000`));
+  checkDecoder("hills", file, source, decoded);
 }
 
 // Thin lines and dots on flat color, as in text and drawings. With whole blocks alone these score

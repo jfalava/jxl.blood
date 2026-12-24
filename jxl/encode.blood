@@ -88,7 +88,7 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
     if alpha { out.write(2, 0) } // nor of alpha
     out.write(2, 3) // groups of 1024
     out.write(2, 0) // one pass
-    write_frame_end(0, alpha, mut out)
+    write_frame_end(0, false, alpha, mut out)
 
     let global = BitWriter.new()
     global.write(1, 1) // default DC weights
@@ -143,16 +143,22 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let weights = weights()
     let plan = new_plan(w, h)
     let g = new_group()
+    let orders = new_orders()
+    let trial = new_trial()
     let parts = find_parts(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
     // One setting for the whole image, so every group has to be seen before the first is coded.
     let blue = BlueEdges { step: 0.0, exposed: 0.0 }
+    let contrast = Contrast { all: 0.0, hard: 0.0 }
     for i in 0..group_count(plan) {
         load_group(rgba, w, h, space, parts, plan, i, mut g)
         find_blue_edges(g, mut blue)
+        if parts is .None { add_contrast(g, mut contrast) }
     }
-    let p = params(distance, b_scale_for(blue))
+    // Blur would only hurt the sharp edges of drawn pages.
+    let p = params(distance, b_scale_for(blue), parts is .None && !is_hard_edged(contrast))
+    let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
     // With alpha, two passes would show nothing until the second: libjxl draws no preview once
@@ -163,8 +169,9 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     for i in 0..group_count(plan) {
         load_group(rgba, w, h, space, parts, plan, i, mut g)
         measure(mut g, distance)
-        plan_group(g, weights.inverse, p, mut plan)
-        code_group(g, weights, p, mut plan, mut ac)
+        if p.blur { sharpen(rgba, w, h, space, mut wide, mut g) }
+        plan_group(g, weights.inverse, p, mut trial, mut plan)
+        code_group(g, weights, orders, p, mut plan, mut ac)
     }
 
     let dc: Vec<Vec<u32>> = []
@@ -281,23 +288,24 @@ priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, mut
         w.write(2, 0) // neither marked as enough for a smaller picture
         w.write(2, LATE_BITS.to_u64())
     }
-    write_frame_end(p.epf_iters, alpha, mut w)
+    write_frame_end(p.epf_iters, p.blur, alpha, mut w)
 }
 
 /// The fields after the passes, which both kinds of frame share.
-priv fn write_frame_end(epf_iters: u32, alpha: bool, mut w: BitWriter) {
+priv fn write_frame_end(epf_iters: u32, blur: bool, alpha: bool, mut w: BitWriter) {
     w.write(1, 0) // covers the whole image
     w.write(2, 0) // replaces what is below
     if alpha { w.write(2, 0) } // alpha too
     w.write(1, 1) // last frame
     w.write(2, 0) // no name
-    write_filters(epf_iters, mut w)
+    write_filters(epf_iters, blur, mut w)
 }
 
 /// The very last fields.
-priv fn write_filters(epf_iters: u32, mut w: BitWriter) {
+priv fn write_filters(epf_iters: u32, blur: bool, mut w: BitWriter) {
     w.write(1, 0) // loop filter with explicit fields
-    w.write(1, 0) // no gaborish
+    w.write(1, if blur { 1 } else { 0 })
+    if blur { w.write(1, 0) } // as strong as usual
     w.write(2, epf_iters.to_u64())
     if epf_iters > 0 { w.write(3, 0) } // default sharpness, weights and sigma
     w.write(2, 0) // no loop filter extensions
@@ -337,11 +345,11 @@ priv fn write_sizes(sections: Vec<BitWriter>, mut w: BitWriter) {
     w.align()
 }
 
-/// Block contexts per channel (Y, X, B) and transform order: squares apart from rectangles.
+/// Block contexts per channel (Y, X, B) and transform order: single blocks apart from larger ones.
 priv const BLOCK_CONTEXTS: [u8; 39] = [
-    0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-    2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
 ]
 
 priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWriter) {

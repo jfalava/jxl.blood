@@ -5,7 +5,7 @@ namespace jxl
 
 /// What the number of a transform means.
 @derive(Copy)
-priv struct Block {
+pub struct Block {
     /// Size in blocks of 8x8.
     priv across: u64,
     priv down: u64,
@@ -128,17 +128,29 @@ priv fn corner_fineness(c: u64, x: u64, y: u64) -> f32 {
     band(10, c, (CORNER_FREQUENCIES[y / 2 * 4 + x / 2] - 0.85177789) / 12.119885)
 }
 
+/// What frequencies lose when 8 pixels become one, for 8 blocks in a row.
+priv const MEAN_LOSS: [f32; 8] = [1.0, 1.0063535, 1.0257601, 1.0593017, 1.1089374, 1.1777765, 1.2705594, 1.3944898]
+
 /// How to get the lowest frequencies of a transform from the means of 1, 2, 4 or 8 blocks in a row: for
 /// each frequency, how much each mean counts. The rows for `n` blocks start at `n * 8`.
 priv fn mean_shares() -> [f32; 128] {
-    // What frequencies lose when 8 pixels become one, for 8 blocks in a row.
-    let loss: [f32; 8] = [1.0, 1.0063535, 1.0257601, 1.0593017, 1.1089374, 1.1777765, 1.2705594, 1.3944898]
+    let out = mean_waves()
+    for n in [1u64, 2, 4, 8] {
+        for k in 0..n {
+            for i in 0..n { out[(n + k) * 8 + i] *= MEAN_LOSS[k * 8 / n] * MEAN_LOSS[k * 8 / n] / n.to_f32() }
+        }
+    }
+    out
+}
+
+/// The way back: how much each frequency counts for each mean.
+priv fn mean_waves() -> [f32; 128] {
     let out = [0.0f32; 128]
     for n in [1u64, 2, 4, 8] {
         for k in 0..n {
             for i in 0..n {
                 let wave = std.f32.cos(((2 * i + 1) * k).to_f32() * 3.1415927 / (2 * n).to_f32())
-                out[(n + k) * 8 + i] = (if k == 0 { 1.0 } else { 1.4142135 * wave }) * loss[k * 8 / n] / n.to_f32()
+                out[(n + k) * 8 + i] = (if k == 0 { 1.0 } else { 1.4142135 * wave }) / MEAN_LOSS[k * 8 / n]
             }
         }
     }

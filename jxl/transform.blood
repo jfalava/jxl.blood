@@ -5,11 +5,12 @@ namespace jxl
 priv const GROUP: u64 = 256
 priv const PLANE: u64 = 65_536
 
-/// Which transform covers a block. `Tall` and `Wide` cover two blocks. The ones after them split a
-/// block into smaller pieces, for edges that would ring across a whole one.
+/// Which transform covers a block. `Tall` and `Wide` cover two blocks, and those with a number are up to
+/// that many pixels wide or high, and at least half that. The ones after them split a block into smaller
+/// pieces, for edges that would ring across a whole one.
 @derive(Copy, Eq)
 pub enum Shape {
-    Square, Tall, Wide,
+    Square, Tall, Wide, Square16, Tall32, Wide32, Square32,
     /// Four 4x4 squares, coded as differences between pixels.
     Pixels,
     /// Averages and differences of 2x2 squares, then of those averages, twice.
@@ -20,15 +21,28 @@ pub enum Shape {
     Beside,
 }
 
-pub fn Shape.blocks(s: Shape) -> u64 { if s == .Tall || s == .Wide { 2 } else { 1 } }
+/// How many blocks it covers.
+pub fn Shape.blocks(s: Shape) -> u64 {
+    match s {
+        .Tall | .Wide => 2,
+        .Square16 => 4,
+        .Tall32 | .Wide32 => 8,
+        .Square32 => 16,
+        _ => 1,
+    }
+}
 /// The number the format gives this transform.
 pub fn Shape.code(s: Shape) -> u32 {
     match s {
         .Square => 0,
         .Pixels => 1,
         .Pairs => 2,
+        .Square16 => 4,
+        .Square32 => 5,
         .Tall => 6,
         .Wide => 7,
+        .Tall32 => 10,
+        .Wide32 => 11,
         .Stacked => 12,
         .Beside => 13,
     }
@@ -37,8 +51,12 @@ pub fn Shape.of(code: u8) -> Shape {
     match code {
         1 => .Pixels,
         2 => .Pairs,
+        4 => .Square16,
+        5 => .Square32,
         6 => .Tall,
         7 => .Wide,
+        10 => .Tall32,
+        11 => .Wide32,
         12 => .Stacked,
         13 => .Beside,
         _ => .Square,
@@ -98,6 +116,36 @@ priv fn dct16(top: [simd<f32, 8>; 8], bottom: [simd<f32, 8>; 8]) -> ([simd<f32, 
     )
 }
 
+/// A DCT of the first `n` vectors, 16 or 32.
+priv fn dct_long(n: u64, mut v: [simd<f32, 8>; 32]) {
+    if n == 16 {
+        let (top, bottom) = dct16(eight_of(v, 0), eight_of(v, 8))
+        for i in 0..8u64 {
+            v[i] = top[i]
+            v[i + 8] = bottom[i]
+        }
+        return
+    }
+    let sums = [splat(0.0); 32]
+    for i in 0..16u64 {
+        sums[i] = v[i] + v[31 - i]
+        sums[i + 16] = (v[i] - v[31 - i]) * splat(WC32[i])
+    }
+    let (a, b) = dct16(eight_of(sums, 0), eight_of(sums, 8))
+    let (c, d) = dct16(eight_of(sums, 16), eight_of(sums, 24))
+    for i in 0..8u64 {
+        v[2 * i] = a[i]
+        v[2 * i + 16] = b[i]
+        v[2 * i + 1] = if i == 0 { c[0] * splat(1.4142135) + c[1] } else { c[i] + (if i < 7 { c[i + 1] } else { d[0] }) }
+        v[2 * i + 17] = if i < 7 { d[i] + d[i + 1] } else { d[7] }
+    }
+}
+
+@inline(always)
+priv fn eight_of(v: [simd<f32, 8>; 32], from: u64) -> [simd<f32, 8>; 8] {
+    [v[from], v[from + 1], v[from + 2], v[from + 3], v[from + 4], v[from + 5], v[from + 6], v[from + 7]]
+}
+
 @inline(always)
 priv fn transpose(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
     let a = [v[0].to_array(), v[1].to_array(), v[2].to_array(), v[3].to_array(),
@@ -119,7 +167,7 @@ priv fn load8(px: [f32], at: u64) -> [simd<f32, 8>; 8] {
 }
 
 /// Transforms the block whose top-left sample is `px[at]`. A square block comes out transposed;
-/// a rectangle always comes out as 8 rows of 16 with the long side horizontal. The small ones come out
+/// a rectangle always comes out with the long side horizontal. The small ones come out
 /// interleaved, as libjxl's enc_transforms-inl.h does it.
 priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
     match shape {
@@ -139,6 +187,7 @@ priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
             let (top, bottom) = dct16(left, right)
             store16(transpose(top), transpose(bottom), mut out)
         }
+        .Square16 | .Tall32 | .Wide32 | .Square32 => forward_large(Block.of(shape.code().to_u64()), px, at, mut out),
         .Pixels => pixel_steps(px, at, mut out),
         .Pairs => haar(px, at, mut out),
         .Stacked => {
@@ -153,6 +202,31 @@ priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
             let a = dct4([t[0], t[1], t[2], t[3]])
             let b = dct4([t[4], t[5], t[6], t[7]])
             halves([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]], mut out)
+        }
+    }
+}
+
+/// A DCT with sides of 16 or 32. [[undo_large]] undoes it.
+priv fn forward_large(b: Block, px: [f32], at: u64, mut out: [f32]) {
+    let (w, h) = (b.across * 8, b.down * 8)
+    let scale = splat(1.0 / (w * h).to_f32())
+    let space = [0.0f32; 1024]
+    let v = [splat(0.0); 32]
+    for column in 0..b.across {
+        for i in 0..h { v[i] = std.simd.f32x8.load_slice(px, at + i * GROUP + column * 8) }
+        dct_long(h, mut v)
+        for i in 0..h { std.simd.f32x8.store_slice(v[i] * scale, mut space, i * w + column * 8) }
+    }
+    for row in 0..b.down {
+        for i in 0..b.across {
+            let tile = transpose(rows8(space, row * 8 * w + i * 8, w))
+            for k in 0..8u64 { v[i * 8 + k] = tile[k] }
+        }
+        dct_long(w, mut v)
+        for i in 0..b.across {
+            let tile = eight_of(v, i * 8)
+            // Coefficients are transposed if they are at least as high as wide.
+            if h >= w { store8(tile, mut out, i * 8 * h + row * 8, h) } else { store8(transpose(tile), mut out, row * 8 * w + i * 8, w) }
         }
     }
 }
@@ -224,12 +298,26 @@ priv fn store16(left: [simd<f32, 8>; 8], right: [simd<f32, 8>; 8], mut out: [f32
     }
 }
 
-/// The averages of the 8x8 blocks a transform covers, in reading order.
-@inline
-priv fn block_means(shape: Shape, coeffs: [f32]) -> (f32, f32) {
-    if shape.blocks() == 1 { return (coeffs[0], 0.0) }
-    let slope = coeffs[1] * 0.9017642
-    (coeffs[0] + slope, coeffs[0] - slope)
+/// The averages of the 8x8 blocks a transform covers, in reading order. Undoes [[put_means]].
+priv fn block_means(b: Block, waves: [f32; 128], coeffs: [f32]) -> [f32; 16] {
+    let out = [0.0f32; 16]
+    if b.across * b.down == 1 {
+        out[0] = coeffs[0]
+        return out
+    }
+    let side = b.long() * 8
+    for y in 0..b.down {
+        for x in 0..b.across {
+            let sum: f32 = 0.0
+            for v in 0..b.down {
+                let row: f32 = 0.0
+                for u in 0..b.across { row += coeffs[if b.down >= b.across { u * side + v } else { v * side + u }] * waves[(b.across + u) * 8 + x] }
+                sum += row * waves[(b.down + v) * 8 + y]
+            }
+            out[y * b.across + x] = sum
+        }
+    }
+    out
 }
 
 @inline(always)
@@ -299,6 +387,10 @@ priv fn backward(shape: Shape, coeffs: [f32], mut px: [f32], at: u64, stride: u6
             let (left, right) = undo_dct16(transpose(rows8(coeffs, 0, 16)), transpose(rows8(coeffs, 8, 16)))
             store8(undo_dct8(transpose(left)), mut px, at, stride)
             store8(undo_dct8(transpose(right)), mut px, at + 8, stride)
+        }
+        .Square16 | .Tall32 | .Wide32 | .Square32 => {
+            let space = Vec.filled<f32>(MOST, 0.0)
+            undo_large(Block.of(shape.code().to_u64()), coeffs, mut space, mut px, at, stride)
         }
         .Pixels => undo_pixel_steps(coeffs, mut px, at, stride),
         .Pairs => undo_haar(coeffs, mut px, at, stride),
