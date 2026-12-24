@@ -42,7 +42,7 @@ writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality:
 ```
 
 `decode` shows the result in browsers that can't read JPEG XL. In Chromium, a 6 megapixel photo takes
-0.9 s at quality 90, so call it in a worker.
+about 1 s at quality 90, so call it in a worker.
 
 ```js
 import { decode } from "./wasm/convert.mjs";
@@ -117,8 +117,9 @@ blood pkg add github:jfalava/jxl.blood@v0.8.0 --path convert --name jxl.convert
 
 A decoder that draws partly loaded files shows the whole picture early. It starts blurred, then has
 coarse detail everywhere, then is final. This works for lossy images above 256 pixels on a side
-without transparency. A 2268x1512 photo at quality 90 appears after 27% of the file. Files are 1 to
-4% larger than with a single pass, and the final pixels are the same.
+without transparency. A 2268x1512 photo at quality 90 appears after 21% of the file. Files are up to 3%
+larger than with a single pass, and the final pixels are the same. A drawing with few colors gets stored
+exactly if that is smaller, and then it has no such preview.
 
 ## Packages
 
@@ -135,8 +136,15 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 - Color profiles come from ICC data in JPEG, PNG and WebP files. PNG's `gAMA`, `cHRM` and `cICP`
   chunks are ignored. Lossy files read pixels as sRGB when the profile is for gray or CMYK, or is
   made of lookup tables.
-- At the same visual quality, files are larger than those of libjxl's `cjxl` at its default effort. In
-  my tests that was about 7% for photos and 19% for screenshots. Text drawings came out level.
+- At the same visual quality, photos come out about as large as from libjxl's `cjxl` 0.13 at its default
+  effort. Over 15 photos they were 1% larger by SSIMULACRA2 and 3% smaller by Butteraugli.
+- Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
+  that was 60% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
+  44%. It needs flat ground: a page with faint noise behind the text was 7% larger.
+- Fine detail in pure blue gets blurrier than from `cjxl`. Blue rings on black scored 24 dB at quality 90,
+  where `cjxl` scored 36.
+- Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors take longer, because
+  the encoder also tries to store them exactly: 3.3 s for a page of 2600x2200 pixels.
 - Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
   23% larger, and 9% smaller in total.
 - Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.

@@ -14,7 +14,7 @@ priv const MIN_COPY: u64 = 3
 priv const FIRST_LENGTH: u32 = 64
 priv const MAX_CLUSTERS: u64 = 48
 /// Bits a histogram must save before it gets its own code.
-priv const MIN_SAVING: f64 = 48.0
+priv const MIN_SAVING: f64 = 24.0
 /// Slots a code shares out between its symbols, and slots per entry of the decoder's table.
 priv const SLOTS: u32 = 4096
 priv const ENTRY: u32 = 32
@@ -134,7 +134,13 @@ priv fn build_codes(mut input: Vec<Histogram>) -> Codes {
     let codes: Vec<Code> = []
     let cluster: Vec<u8> = []
     let renamed = [255u8; 256]
-    for a in assigned {
+    for i in 0..n {
+        // One that never occurs goes with the last one, which makes the map simpler.
+        if input[i].total == 0 && i > 0 {
+            cluster.push(cluster[i - 1])
+            continue
+        }
+        let a = assigned[i]
         if renamed[a] == 255 {
             renamed[a] = codes.len().to_u8()
             codes.push(build_code(out[a].counts))
@@ -374,19 +380,20 @@ priv fn write_tokens(tokens: Vec<u32>, codes: Codes, mut w: BitWriter) {
         }
         let end = i
         while end < tokens.len() && tokens[end] >> 24 < RAW { end += 1 }
-        write_ans(tokens[i..end], codes, mut w)
+        write_ans(tokens[i..end], codes.codes, codes.cluster, mut w)
         i = end
     }
 }
 
-/// The decoder's state starts out right for the first token, so coding runs from the last.
-priv fn write_ans(tokens: [u32], codes: Codes, mut w: BitWriter) {
+/// Writes one stream, whose contexts `cluster` maps to codes. The decoder's state starts out right for the
+/// first token, so coding runs from the last.
+priv fn write_ans(tokens: [u32], codes: [Code], cluster: [u8], mut w: BitWriter) {
     // Bits of each token, with how many in the top byte.
     let bits = Vec.filled<u64>(tokens.len(), 0)
     let state: u32 = 0x13_0000
     for back in 0..tokens.len() {
         let i = tokens.len() - 1 - back
-        let code = codes.codes[codes.cluster[(tokens[i] >> 24).to_u64()].to_u64()]
+        let code = codes[cluster[(tokens[i] >> 24).to_u64()].to_u64()]
         let c = encode_uint(tokens[i] & 0xff_ffff)
         let count = code.counts[c.token]
         let low: u64 = 0
@@ -423,27 +430,58 @@ priv fn write_codes(codes: Codes, contexts: [u8], mut w: BitWriter) {
 }
 
 priv fn write_context_map(map: [u8], mut w: BitWriter) {
-    let tokens: Vec<u32> = []
     let highest: u32 = 0
-    for m in map {
-        tokens.push(m.to_u32())
-        highest = std.num.max(highest, m.to_u32())
-    }
-    let coded = BitWriter.new()
-    coded.write(3, 0) // coded map, no move-to-front, no LZ77
-    let histograms = Vec.filled<Histogram>(1, no_counts())
-    count_tokens(tokens, mut histograms)
-    let codes = build_codes(mut histograms)
-    describe_codes(codes, mut coded)
-    write_tokens(tokens, codes, mut coded)
+    for m in map { highest = std.num.max(highest, m.to_u32()) }
     let width = ceil_log2(highest.to_u64() + 1)
-    if width < 4 && width * map.len() < coded.bytes.len() * 8 {
-        w.write(1, 1) // fixed width
-        w.write(2, width)
-        for m in map { w.write(width, m.to_u64()) }
-    } else {
-        w.append(coded)
+    let best = BitWriter.new()
+    let fixed = width < 4
+    if fixed {
+        best.write(1, 1) // fixed width
+        best.write(2, width)
+        for m in map { best.write(width, m.to_u64()) }
+        // Too small for the others to pay.
+        if best.bytes.len() < 8 {
+            w.append(best)
+            return
+        }
     }
+    // As they are, or by how many others were used since.
+    for by_age in [false, true] {
+        let tokens: Vec<u32> = []
+        let recent: Vec<u8> = []
+        for i in 0..256u64 { recent.push(i.to_u8()) }
+        for m in map {
+            let at: u64 = if by_age { 0 } else { m.to_u64() }
+            if by_age {
+                while recent[at] != m { at += 1 }
+                for k in 0..at { recent[at - k] = recent[at - k - 1] }
+                recent[0] = m
+            }
+            tokens.push(at.to_u32())
+        }
+        for copies in [false, true] {
+            if copies && tokens.len() < 64 { continue }
+            let trial = BitWriter.new()
+            trial.write(1, 0) // coded map
+            trial.write(1, if by_age { 1 } else { 0 })
+            if copies {
+                write_copy_header(mut trial)
+                write_coded(with_copies(tokens, 0, 1), 2, mut trial)
+            } else {
+                trial.write(1, 0) // no LZ77
+                let histograms = Vec.filled<Histogram>(1, no_counts())
+                count_tokens(tokens, mut histograms)
+                let codes = build_codes(mut histograms)
+                describe_codes(codes, mut trial)
+                write_tokens(tokens, codes, mut trial)
+            }
+            if !fixed || trial.bytes.len() < best.bytes.len() {
+                best = move trial
+                fixed = true
+            }
+        }
+    }
+    w.append(best)
 }
 
 priv fn describe_codes(codes: Codes, mut w: BitWriter) {

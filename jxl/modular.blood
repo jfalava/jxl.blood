@@ -32,7 +32,7 @@ priv fn write_empty(mut w: BitWriter) {
     w.write(1, 1) // shared tree
     w.write(1, 1) // default weights
     w.write(2, 0) // no transforms
-    write_ans([], Codes { cluster: [], codes: [] }, mut w)
+    write_ans([], [], [], mut w)
 }
 
 /// Writes planes of equal size as one sub-image. With `color`, the first three are red, green and

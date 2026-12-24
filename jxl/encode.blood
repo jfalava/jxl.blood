@@ -187,7 +187,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
 
     let dc_codes = codes_for(dc, 45)
     let ac_codes: Vec<Codes> = []
-    for streams in ac { ac_codes.push(codes_for(streams, 64)) }
+    for streams in mut ac { ac_codes.push(narrow(mut streams)) }
     let sections: Vec<BitWriter> = []
     let global = BitWriter.new()
     if parts is .Some(found) { found.write_places(alpha, mut global) }
@@ -200,7 +200,8 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     sections.push(ac_global(ac[0].len(), ac_codes))
     for n in 0..ac.len() {
         for k in 0..ac[n].len() {
-            let s = coded(ac[n][k], ac_codes[n])
+            let s = BitWriter.new()
+            write_ans(ac[n][k], ac_codes[n].codes, identity(256), mut s)
             if alpha && grouped {
                 let across = (w + GROUP - 1) / GROUP
                 write_planes(group_planes(rgba, w, h, GROUP, k % across, k / across, 3, 4), false, std.u64.MAX, mut s)
@@ -229,6 +230,23 @@ priv fn codes_for(sections: Vec<Vec<u32>>, contexts: u64) -> Codes {
     let histograms = Vec.filled<Histogram>(contexts, no_counts())
     for tokens in sections { count_tokens(tokens, mut histograms) }
     build_codes(mut histograms)
+}
+
+/// Groups the contexts of AC tokens that are alike, and replaces them by the number of their group.
+priv fn narrow(mut streams: Vec<Vec<u32>>) -> Codes {
+    let histograms = Vec.filled<Histogram>(AC_CONTEXTS, no_counts())
+    for tokens in streams {
+        for t in tokens {
+            let h = (t >> 20).to_u64()
+            histograms[h].counts[encode_uint(t & 0xf_ffff).token] += 1
+            histograms[h].total += 1
+        }
+    }
+    let codes = build_codes(mut histograms)
+    for tokens in mut streams {
+        for t in mut tokens { t = word(codes.cluster[(t >> 20).to_u64()].to_u32(), t & 0xf_ffff) }
+    }
+    codes
 }
 
 priv fn coded(tokens: Vec<u32>, codes: Codes) -> BitWriter {
@@ -345,13 +363,6 @@ priv fn write_sizes(sections: Vec<BitWriter>, mut w: BitWriter) {
     w.align()
 }
 
-/// Block contexts per channel (Y, X, B) and transform order: single blocks apart from larger ones.
-priv const BLOCK_CONTEXTS: [u8; 39] = [
-    0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-    2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-]
-
 priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWriter) {
     w.write(1, 1) // default DC weights
     let scale = p.global_scale.to_u64()
@@ -383,7 +394,7 @@ priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWrite
     }
     w.write(1, 0) // own block contexts
     w.write(16, 0) // that depend on neither DC nor quantization
-    write_context_map(BLOCK_CONTEXTS, mut w)
+    write_context_map(BLOCK_KINDS, mut w)
     w.write(1, 1) // default chroma from luma
 
     // The fixed tree that picks a context for each DC and metadata value.
@@ -412,7 +423,8 @@ priv fn ac_global(groups: u64, passes: Vec<Codes>) -> BitWriter {
         w.write(2, 3) // coefficient orders follow
         w.write(13, 0) // none of them custom
         w.write(1, 0) // no LZ77
-        write_codes(codes, AC_CONTEXT_MAP, mut w)
+        write_context_map(codes.cluster, mut w)
+        describe_codes(codes, mut w)
     }
     w
 }

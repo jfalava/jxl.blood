@@ -27,7 +27,7 @@ priv const NEAR: [i8; 240] = [
 priv struct Copyable { priv length: u32, priv code: u32 }
 
 /// The tokens with copies in place of whatever is cheaper to copy. `width` is that of the widest
-/// plane, and distances get the context `contexts`.
+/// plane, or 0 if they aren't pixels, and distances get the context `contexts`.
 priv fn with_copies(tokens: Vec<u32>, width: u64, contexts: u64) -> Vec<u32> {
     let (near, far) = find_copies(tokens, width)
     let prices = first_prices(tokens, contexts)
@@ -39,8 +39,9 @@ priv fn with_copies(tokens: Vec<u32>, width: u64, contexts: u64) -> Vec<u32> {
     out
 }
 
-/// How many values back the place number `i` of `NEAR` is.
+/// How many values back the place number `i` of `NEAR` is. Without a width, distances are in order.
 priv fn near_distance(i: u64, width: u64) -> u64 {
+    if width == 0 { return i + 1 }
     std.num.max(NEAR[2 * i].to_i64() + NEAR[2 * i + 1].to_i64() * width.to_i64(), 1).to_u64()
 }
 
@@ -48,7 +49,7 @@ priv fn near_distance(i: u64, width: u64) -> u64 {
 priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyable>) {
     let n = tokens.len()
     let distances: Vec<u64> = []
-    let codes = Vec.filled<u32>(8 * width + 9, 0)
+    let codes = Vec.filled<u32>(std.num.max(8 * width + 9, 121), 0)
     for i in 0..120u64 { distances.push(near_distance(i, width)) }
     for back in 0..120u64 { codes[distances[119 - back]] = 120 - back.to_u32() }
 
@@ -104,7 +105,7 @@ priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyabl
             far.push(Copyable { length: 0, code: 0 })
         } else {
             let near_code = if far_distance < codes.len() { codes[far_distance] } else { 0 }
-            let code = if near_code > 0 { near_code - 1 } else { far_distance.to_u32() + 119 }
+            let code = if near_code > 0 { near_code - 1 } else { far_distance.to_u32() + (if width == 0 { 0 } else { 120 }) - 1 }
             far.push(Copyable { length: longest.to_u32(), code })
         }
     }

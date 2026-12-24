@@ -224,8 +224,8 @@ for (const [w, h] of SIZES) {
   check("blue edges", problem ?? (score < 30 && `${score.toFixed(1)} dB, expected 30`));
 }
 
-// Hills under a sky, with grain, as in photos. They score 41.0 dB. Without sharpening, or the blur it makes
-// up for, they score 38.2 and 39.7 dB.
+// Hills under a sky, with grain, as in photos. They take 10.8 kB and score 41.0 dB. Without transforms of
+// 32x32 pixels they take 11.7 kB. Without sharpening, or the blur it makes up for, they score 38.2 and 39.7 dB.
 {
   const [w, h] = [400, 300];
   const pixels = Buffer.alloc(w * h * 3);
@@ -241,7 +241,7 @@ for (const [w, h] of SIZES) {
   const file = convert(module, png(w, h, 3, pixels));
   const { decoded, problem } = decode(file, source);
   const score = decoded ? psnr(source, decoded) : 0;
-  check("hills", problem ?? (score < 40.3 ? `${score.toFixed(1)} dB, expected 40.3` : file.length > 12_000 && `${file.length} bytes, expected 12000`));
+  check("hills", problem ?? (score < 40.3 ? `${score.toFixed(1)} dB, expected 40.3` : file.length > 11_300 && `${file.length} bytes, expected 11300`));
   checkDecoder("hills", file, source, decoded);
 }
 

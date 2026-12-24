@@ -400,11 +400,12 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut pl
                     let here = c * 1024 + row * SIDE + col
                     let guess = guess_nonzeros(nonzeros[n], here, col, row)
                     let order = orders.of_class[b.class]
+                    let kind: u64 = if c == 1 { 0 } else { 1 }
                     let count = if ac.len() == 1 {
-                        code_block(order, c, quantized[c], guess, mut ac[n][group])
+                        code_block(order, kind, quantized[c], guess, mut ac[n][group])
                     } else {
                         pass_share(quantized[c], size, n, mut share)
-                        code_block(order, c, share, guess, mut ac[n][group])
+                        code_block(order, kind, share, guess, mut ac[n][group])
                     }
                     // Kept for the guesses to come.
                     for i in 0..shape.blocks() { nonzeros[n][here + i / b.across * SIDE + i % b.across] = count }
@@ -423,9 +424,24 @@ priv fn guess_nonzeros(counts: [u32], here: u64, col: u64, row: u64) -> u32 {
     (counts[here - SIDE] + counts[here - 1] + 1) / 2
 }
 
+/// The kind of a block by channel (Y, X, B) and `Block.class`. Each kind has contexts of its own. Telling
+/// the sizes of blocks apart as well didn't make files smaller.
+priv const BLOCK_KINDS: [u8; 39] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+]
+priv const KINDS: u64 = 2
+/// How many contexts there are for them.
+priv const AC_CONTEXTS: u64 = 495 * KINDS
+
+/// A token word with room for that many contexts, until [[narrow]] puts each in a group.
+@inline
+priv fn wide_word(context: u64, value: u32) -> u32 { (context.to_u32() << 20) | value }
+
 /// The context of a block's nonzero count.
 @inline
-priv fn count_context(guess: u32, kind: u64) -> u64 { count_bucket(guess) * 4 + kind }
+priv fn count_context(guess: u32, kind: u64) -> u64 { count_bucket(guess) * KINDS + kind }
 
 @inline
 priv fn count_bucket(guess: u32) -> u64 {
@@ -437,7 +453,7 @@ priv fn count_bucket(guess: u32) -> u64 {
 @inline
 priv fn coefficient_context(left: u64, k: u64, log: u64, kind: u64, previous: u64) -> u64 {
     let near = NONZERO_CONTEXT[(left + (1u64 << log) - 1) >> log] + FREQUENCY_CONTEXT[k >> log]
-    4 * 37 + 458 * kind + near.to_u64() * 2 + previous
+    KINDS * 37 + 458 * kind + near.to_u64() * 2 + previous
 }
 
 priv fn store_dc(scale: f32, blocks: u64, at: u64, x: f32, y: f32, b: f32, mut plan: Plan) {
@@ -449,7 +465,7 @@ priv fn store_dc(scale: f32, blocks: u64, at: u64, x: f32, y: f32, b: f32, mut p
 
 /// Appends one channel of a block: its nonzero count, then coefficients in `order` up to the last nonzero.
 /// Returns the count per 8x8 block, rounded up.
-priv fn code_block(order: [u64], c: u64, q: [f32], guess: u32, mut tokens: Vec<u32>) -> u32 {
+priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Vec<u32>) -> u32 {
     let size = order.len()
     let skipped = size / 64
     let log = skipped.trailing_zeros()
@@ -459,14 +475,12 @@ priv fn code_block(order: [u64], c: u64, q: [f32], guess: u32, mut tokens: Vec<u
     }
     let left = size - zeros.reduce_add().to_u64()
     let per_block = (left + skipped - 1) >> log
-    let kind: u64 = (if c == 1 { 0 } else { 2 }) + (if skipped == 1 { 0 } else { 1 })
-    tokens.push(word(AC_CONTEXT_MAP[count_context(guess, kind)].to_u32(), left.to_u32()))
+    tokens.push(wide_word(count_context(guess, kind), left.to_u32()))
     let previous: u64 = if left > size / 16 { 0 } else { 1 }
     let k = skipped
     while left > 0 {
         let v = q[order[k]]
-        let context = AC_CONTEXT_MAP[coefficient_context(left, k, log, kind, previous)]
-        tokens.push(word(context.to_u32(), pack_signed(v.to_i32())))
+        tokens.push(wide_word(coefficient_context(left, k, log, kind, previous), pack_signed(v.to_i32())))
         previous = if v != 0.0 { 1 } else { 0 }
         left -= previous
         k += 1
