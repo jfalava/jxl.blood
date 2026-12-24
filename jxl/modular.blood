@@ -22,26 +22,28 @@ priv const WEIGHTED: u32 = 6
 @derive(Copy)
 priv struct Branch { priv c0: u64, priv c1: u64, priv s0: u64, priv s1: u64 }
 
-/// Writes a sub-image header without transforms, sharing nothing with other sub-images.
-priv fn write_plain_header(mut w: BitWriter) {
-    w.write(1, 0) // own tree
+/// Writes a sub-image that leaves all its pixels to the groups, with the shared tree. libjxl stops
+/// after the header, but other decoders also want a tree and the final state of the coder.
+priv fn write_empty(mut w: BitWriter) {
+    w.write(1, 1) // shared tree
     w.write(1, 1) // default weights
     w.write(2, 0) // no transforms
+    write_ans([], Codes { cluster: [], codes: [] }, mut w)
 }
 
 /// Writes planes of equal size as one sub-image. With `color`, the first three are red, green and
 /// blue, and are stored as differences.
 priv fn write_planes(move planes: Vec<Plane>, color: bool, mut w: BitWriter) {
+    w.write(1, 0) // own tree
+    w.write(1, 1) // default weights
     if color {
-        w.write(1, 0) // own tree
-        w.write(1, 1) // default weights
         w.write(2, 1) // one transform
         w.write(2, 0) // color
         w.write(5, 0) // from the first channel
         w.write(2, 0) // YCoCg
         split_color(mut planes)
     } else {
-        write_plain_header(mut w)
+        w.write(2, 0) // no transforms
     }
 
     // Few values can't pay for many histograms.

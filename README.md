@@ -91,7 +91,8 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 
 ```sh
 blood test
-node wasm/check.mjs out/jxl.wasm  # decodes the output with libjxl's djxl
+npm install --no-save jxl-oxide-wasm@0.12.6
+node wasm/check.mjs out/jxl.wasm  # decodes the output with libjxl's djxl and with jxl-oxide
 ```
 
 ## Licence

@@ -1,10 +1,12 @@
-// Encodes generated images with the built module and decodes them with libjxl's `djxl`.
-// Usage: node wasm/check.mjs out/jxl.wasm
+// Encodes generated images with the built module and decodes them with libjxl's `djxl`. jxl-oxide has
+// to read them as well, because libjxl accepts some files that other decoders don't.
+// Usage: npm install --no-save jxl-oxide-wasm@0.12.6 && node wasm/check.mjs out/jxl.wasm
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
+import { initSync, JxlImage } from "jxl-oxide-wasm";
 import { convert } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048).
@@ -90,9 +92,26 @@ function png(w, h, channels, pixels, icc) {
 
 const dir = mkdtempSync(join(tmpdir(), "jxl-"));
 const module = new WebAssembly.Module(readFileSync(process.argv[2]));
+initSync({ module: readFileSync(new URL("jxl_oxide_wasm_bg.wasm", import.meta.resolve("jxl-oxide-wasm"))) });
 
-/** Pixels `djxl` decodes from a file for a picture, or why it can't. */
+/** Why jxl-oxide can't decode a file, if so. */
+function refusal(file) {
+  const image = new JxlImage();
+  try {
+    image.feedBytes(file);
+    image.tryInit();
+    image.render().free();
+  } catch (error) {
+    return `jxl-oxide refused it: ${error}`;
+  } finally {
+    image.free();
+  }
+}
+
+/** Pixels `djxl` decodes from a file for a picture, or why it or jxl-oxide can't. */
 function decode(file, { w, h, channels }, ...options) {
+  const refused = !options.includes("--allow_partial_files") && refusal(file);
+  if (refused) return { problem: refused };
   writeFileSync(join(dir, "a.jxl"), file);
   const run = spawnSync("djxl", [join(dir, "a.jxl"), join(dir, "a.pam"), ...options], { encoding: "utf8" });
   if (run.error) throw run.error;

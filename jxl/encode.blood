@@ -65,13 +65,18 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
 
     let global = BitWriter.new()
     global.write(1, 1) // default DC weights
-    global.write(1, 0) // no shared tree
     let sections: Vec<BitWriter> = []
     if w <= GROUP && h <= GROUP {
+        global.write(1, 0) // no shared tree
         write_planes(group_planes(rgba, w, h, 0, 0, 0, if alpha { 4 } else { 3 }), true, mut global)
         sections.push(move global)
     } else {
-        write_plain_header(mut global)
+        // A shared tree of one leaf, which only the empty sub-image refers to.
+        global.write(1, 1)
+        write_tree([word(1, 0), word(2, ZERO), word(3, 0), word(4, 0), word(5, 0)], mut global)
+        global.write(1, 0) // no LZ77
+        write_codes(codes_for([], 1), identity(1), mut global)
+        write_empty(mut global)
         sections.push(move global)
         // DC groups, then the AC global section.
         let side = DC_SIDE * 8
@@ -148,7 +153,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let sections: Vec<BitWriter> = []
     let global = dc_global(p, dc.len(), dc_codes)
     if alpha {
-        if grouped { write_plain_header(mut global) } else { write_planes(group_planes(rgba, w, h, 0, 0, 3, 4), false, mut global) }
+        if grouped { write_empty(mut global) } else { write_planes(group_planes(rgba, w, h, 0, 0, 3, 4), false, mut global) }
     }
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }

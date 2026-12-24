@@ -31,6 +31,7 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
           sudo apt-get update
           sudo apt-get install -y clang lld libjxl-tools
+      - run: npm install --no-save jxl-oxide-wasm@0.12.6
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
