@@ -2,7 +2,7 @@
 const FAILURES = {
   "-1": "the input isn't an image this module can decode",
   "-2": "the image can't be encoded",
-  "-3": "the output buffer is too small",
+  "-3": "the result is larger than maxBytes",
 };
 
 /**
@@ -11,10 +11,12 @@ const FAILURES = {
  *
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
- * @param {{ quality?: number, maxSide?: number }} [options] `maxSide` 0 keeps the size.
+ * @param {{ quality?: number, maxSide?: number, maxBytes?: number }} [options] `maxSide` 0 keeps
+ *   the size. Raise `maxBytes`, the most a result can take, for lossless images above about 30
+ *   megapixels.
  * @returns {Uint8Array}
  */
-export function convert(module, file, { quality = 90, maxSide = 0 } = {}) {
+export function convert(module, file, { quality = 90, maxSide = 0, maxBytes = 32 * 1024 * 1024 } = {}) {
   const { exports: wasm } = new WebAssembly.Instance(module, {});
   wasm.__wasm_call_ctors?.();
   const alloc = (size) => {
@@ -24,9 +26,8 @@ export function convert(module, file, { quality = 90, maxSide = 0 } = {}) {
   };
   const input = alloc(file.length);
   new Uint8Array(wasm.memory.buffer).set(file, input);
-  const capacity = 32 * 1024 * 1024;
-  const output = alloc(capacity);
-  const size = wasm.jxl_convert(input, file.length, maxSide, quality, output, capacity);
+  const output = alloc(maxBytes);
+  const size = wasm.jxl_convert(input, file.length, maxSide, quality, output, maxBytes);
   if (size < 0) throw new Error(`jxl: ${FAILURES[size]}`);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
