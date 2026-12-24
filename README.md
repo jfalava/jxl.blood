@@ -41,7 +41,7 @@ writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality:
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.2.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.3.0 --path jxl
 ```
 
 ```blood
@@ -57,7 +57,7 @@ other public names, which can change at any time.
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.2.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.3.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
