@@ -128,16 +128,17 @@ function decode(file, { w, h, channels }, ...options) {
 
 /**
  * Pixels this repository's decoder makes of a file for a picture, or why it can't, and the lossless
- * file made from its result.
+ * file made from its result, and its PNG file.
  */
-function decodeOurselves(file, source, ...options) {
+function decodeOurselves(file, source) {
   writeFileSync(join(dir, "b.jxl"), file);
   const run = spawnSync(process.argv[3], [join(dir, "b.jxl"), join(dir, "b.png")], { encoding: "utf8" });
   if (run.error) throw run.error;
   if (run.status !== 0) return { problem: `refused: ${run.stderr || run.signal}` };
   // The shortest way to the pixels of a PNG file. Lossless files are checked on their own.
-  const again = convert(module, readFileSync(join(dir, "b.png")), { quality: 100 });
-  return { ...decode(again, source, ...options), again };
+  const png = readFileSync(join(dir, "b.png"));
+  const again = convert(module, png, { quality: 100 });
+  return { ...decode(again, source), again, png };
 }
 
 /** Checks this repository's decoder on a file. It may be 1 off, because `djxl` dithers lossy pixels. */
@@ -276,9 +277,11 @@ for (const [name, curve, expected] of [
 
   // Our decoder leaves pixels in the profile's colors, and has to pass the profile on.
   for (const [kind, made] of [["lossy", lossy], ["lossless", lossless]]) {
-    const ours = decodeOurselves(made, source, "--color_space=RGB_D65_SRG_Rel_SRG");
-    const seen = ours.decoded && [...ours.decoded.subarray(0, 3)];
-    check(`${kind} with ${name}, decoded`, ours.problem ?? (seen.some((v, c) => Math.abs(v - expected[c]) > 5) && `${seen}, expected ${expected}`));
+    const ours = decodeOurselves(made, source);
+    // As a lossy file, because older versions of djxl don't convert the colors of lossless ones.
+    const shown = ours.problem ? ours : decode(convert(module, ours.png), source, "--color_space=RGB_D65_SRG_Rel_SRG");
+    const seen = shown.decoded && [...shown.decoded.subarray(0, 3)];
+    check(`${kind} with ${name}, decoded`, shown.problem ?? (seen.some((v, c) => Math.abs(v - expected[c]) > 5) && `${seen}, expected ${expected}`));
     const inWasm = decodeInWasm(module, made);
     const kept = made === lossy || name === "Display P3" ? inWasm.icc.length > 0 : icc.equals(inWasm.icc);
     check(`${kind} with ${name}, decoded in wasm`, !kept && "profile changed");
