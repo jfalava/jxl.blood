@@ -112,7 +112,7 @@ priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { D
     }
     r.expect(1, 1)? // default color transform
     if width > max_pixels / height { fail .TooLarge }
-    out.gray = !out.lossy && colors.gray
+    out.gray = colors.gray
     out.icc = profile_for(colors, mut r)?
     r.check()?
     out

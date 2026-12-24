@@ -285,7 +285,7 @@ priv fn store8(v: [simd<f32, 8>; 8], mut px: [f32], at: u64, stride: u64) {
 }
 
 /// Undoes [[forward]]: turns coefficients back into samples, `stride` apart from row to row.
-priv fn backward(shape: Shape, coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64) {
+priv fn backward(shape: Shape, coeffs: [f32], mut px: [f32], at: u64, stride: u64) {
     match shape {
         .Square => store8(undo_dct8(transpose(undo_dct8(rows8(coeffs, 0, 8)))), mut px, at, stride),
         .Tall => {
@@ -310,10 +310,17 @@ priv fn backward(shape: Shape, coeffs: [f32; 128], mut px: [f32], at: u64, strid
     }
 }
 
+@inline(always)
+priv fn first64(coeffs: [f32]) -> [f32; 64] {
+    let out = [0.0f32; 64]
+    for i in 0..64u64 { out[i] = coeffs[i] }
+    out
+}
+
 /// Two interleaved half-block DCTs, each with its own mean again.
 @inline(always)
-priv fn unmixed_halves(coeffs: [f32; 128]) -> [simd<f32, 8>; 8] {
-    let own = coeffs
+priv fn unmixed_halves(coeffs: [f32]) -> [simd<f32, 8>; 8] {
+    let own = first64(coeffs)
     own[0] = coeffs[0] + coeffs[8]
     own[8] = coeffs[0] - coeffs[8]
     rows8(own, 0, 8)
@@ -326,7 +333,7 @@ priv fn undo_halves(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
     [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
 }
 
-priv fn undo_pixel_steps(coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64) {
+priv fn undo_pixel_steps(coeffs: [f32], mut px: [f32], at: u64, stride: u64) {
     let (a, b, c, d) = (coeffs[0], coeffs[1], coeffs[8], coeffs[9])
     let means = [a + b + c + d, a + b - c - d, a - b + c - d, a - b - c + d]
     for qy in 0..2u64 {
@@ -347,8 +354,8 @@ priv fn undo_pixel_steps(coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64
     }
 }
 
-priv fn undo_haar(coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64) {
-    let out = coeffs
+priv fn undo_haar(coeffs: [f32], mut px: [f32], at: u64, stride: u64) {
+    let out = first64(coeffs)
     let half: u64 = 1
     while half < 8 {
         let from = out
@@ -368,7 +375,3 @@ priv fn undo_haar(coeffs: [f32; 128], mut px: [f32], at: u64, stride: u64) {
     }
     for i in 0..64u64 { px[at + i / 8 * stride + i % 8] = out[i] }
 }
-
-/// Undoes [[block_means]], for a transform that covers two blocks.
-@inline
-priv fn from_means(first: f32, second: f32) -> (f32, f32) { ((first + second) * 0.5, (first - second) * 0.5544687) }

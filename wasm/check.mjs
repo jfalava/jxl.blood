@@ -1,7 +1,7 @@
 // Encodes generated images with the built module and decodes them with libjxl's `djxl`. jxl-oxide has
 // to read them as well, because libjxl accepts some files that other decoders don't. The built
-// command-line tool and the module have to decode them to the same pixels, and lossless files of
-// libjxl's `cjxl` as well.
+// command-line tool and the module have to decode them to the same pixels, and files of libjxl's
+// `cjxl` as well.
 // Usage: npm install --no-save jxl-oxide-wasm@0.12.6 && node wasm/check.mjs out/jxl.wasm out/bjxl
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -84,7 +84,7 @@ function png(w, h, channels, pixels, icc) {
     out.writeUInt32BE(crc32(body), body.length + 4);
     return out;
   };
-  const header = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 8, channels === 4 ? 6 : 2, 0, 0, 0]);
+  const header = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 8, { 1: 0, 3: 2, 4: 6 }[channels], 0, 0, 0]);
   header.writeUInt32BE(w);
   header.writeUInt32BE(h, 4);
   const row = w * channels;
@@ -294,18 +294,18 @@ for (const [name, curve, expected] of [
   }
 }
 
-/** What libjxl's `cjxl` makes of a PNG file. */
+/** What libjxl's `cjxl` makes of a PNG or JPEG file. */
 function cjxl(file, ...options) {
-  writeFileSync(join(dir, "p.png"), file);
-  const run = spawnSync("cjxl", [join(dir, "p.png"), join(dir, "c.jxl"), ...options], { encoding: "utf8" });
+  const input = join(dir, file[0] === 0xff ? "p.jpg" : "p.png");
+  writeFileSync(input, file);
+  const run = spawnSync("cjxl", [input, join(dir, "c.jxl"), ...options], { encoding: "utf8" });
   if (run.error) throw run.error;
   if (run.status !== 0) throw new Error(`cjxl ${options.join(" ")}: ${run.stderr}`);
   return readFileSync(join(dir, "c.jxl"));
 }
 
-// Lossless files from `cjxl`, whose settings bring in most of what the format has for them: a smooth
-// picture, the same with transparency, and letters, which `cjxl` stores once each. All take several
-// groups.
+// Files from `cjxl`, whose settings bring in most of what the format has for still pictures: a smooth
+// one, the same with transparency, and letters, which `cjxl` stores once each. All take several groups.
 {
   const text = picture(300, 280);
   let seed = 1;
@@ -320,22 +320,62 @@ function cjxl(file, ...options) {
   }
   text.file = png(300, 280, 3, text.pixels);
   const sources = { smooth: picture(300, 280, { texture: 9 }), clear: picture(300, 280, { texture: 9, clear: true }), text };
-  const settings = [
+  const lossless = [
     ["-e", "1"], ["-e", "2"], ["-e", "3"], ["-e", "4"], ["-e", "7"], ["-e", "9"], ["-e", "3", "-p"], ["-e", "7", "-p"],
     ["-e", "7", "--container=1"], ["-e", "7", "-m", "1", "-g", "0"], ["-e", "7", "-m", "1", "-C", "17"], ["-e", "7", "-m", "1", "-E", "2"],
     ["-e", "5", "-m", "1", "-P", "13"], ["-e", "4", "-m", "1", "--modular_lossy_palette", "--modular_palette_colors=0"],
   ];
+  // Low distances bring in small transforms, and high ones large ones.
+  const lossy = [
+    ["-d", "1", "-e", "1"], ["-d", "1", "-e", "5"], ["-d", "4", "-e", "5"], ["-d", "0.3", "-e", "7"], ["-d", "2", "-e", "7"],
+    ["-d", "8", "-e", "7"], ["-d", "3", "-e", "9"], ["-d", "1", "-p"], ["-d", "2", "--resampling=2"], ["-d", "1", "--epf=3"], ["-d", "1", "--gaborish=0"],
+    ["-d", "3", "-m", "1", "--epf=2"], ["-d", "2", "--progressive_dc=1"],
+  ];
   for (const [kind, source] of Object.entries(sources)) {
-    for (const options of settings) {
+    for (const options of lossless) {
       const name = `cjxl ${options.join(" ")}, ${kind}`;
       const file = cjxl(source.file, "-d", "0", ...options);
       // jxl-oxide can't read all of these.
       const { decoded, problem } = djxl(file, source);
-      const lossless = !options.includes("--modular_lossy_palette");
-      check(name, problem ?? (lossless && !decoded.equals(source.pixels) && "djxl changed pixels"));
+      const exact = !options.includes("--modular_lossy_palette");
+      check(name, problem ?? (exact && !decoded.equals(source.pixels) && "djxl changed pixels"));
       checkDecoder(name, file, source, decoded, true);
     }
+    for (const options of lossy) {
+      const name = `cjxl ${options.join(" ")}, ${kind}`;
+      const file = cjxl(source.file, ...options);
+      const { decoded, problem } = djxl(file, source);
+      check(name, problem);
+      checkDecoder(name, file, source, decoded);
+    }
   }
+
+  // Lossy gray, which our decoder returns as three equal channels.
+  const [w, h] = [300, 280];
+  const gray = { w, h, channels: 1, pixels: Buffer.from(sources.smooth.pixels.filter((_, i) => i % 3 === 0)) };
+  const file = cjxl(png(w, h, 1, gray.pixels), "-d", "4");
+  const { decoded, problem } = djxl(file, gray);
+  check("cjxl, gray", problem);
+  checkDecoder("cjxl, gray", file, { w, h, channels: 3 }, decoded && Uint8Array.from({ length: w * h * 3 }, (_, i) => decoded[Math.floor(i / 3)]));
+}
+
+// A colorful JPEG file with a quarter of the color samples, which `cjxl` repacks instead of storing its pixels.
+{
+  const jpeg = Buffer.from(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/" +
+    "2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAAlAC0DASIAAhEBAxEB/8QA" +
+    "GQABAAMBAQAAAAAAAAAAAAAABQADBAEC/8QAIBAAAQQDAQEAAwAAAAAAAAAAAAECAwQREjEhBRRBUf/EABgBAQEBAQEAAAAAAAAAAAAAAAUEAQMG/8QAIREA" +
+    "AgICAgEFAAAAAAAAAAAAAQMAAgQREiExBRQVIjL/2gAMAwEAAhEDEQA/AHoajUbwqs1m4Xw0fkIxvTFYuN/pNj+oBp1eZlNspehDZqSOdw9V/m+8NMczXuE6" +
+    "uip+it6KMr9YPiljGbMyR0tG8K5I8OFpHNRoXPIm4P7bIWd1jeRkldAJhtXMIvoPPdVXdOWZ1XJgwr3Ho/iFkcqTM3VrcYnWtrnoxBf1b0ArwONL9mNDGpam" +
+    "3USwcOlacjFp/qedDZPobO6E2ZnoqmRJXKI42TUDVxDM5QvfQiczcuPdaFqr6QhzxHM4+ZNYkt7jFeuzU5ZgbqpCF368xw2IV1BrNdquUqZVZghCHKqB4gQv" +
+    "YsOzP//Z",
+    "base64",
+  );
+  const source = { w: 45, h: 37, channels: 3 };
+  const file = cjxl(jpeg);
+  const { decoded, problem } = djxl(file, source);
+  check("a repacked JPEG", problem);
+  checkDecoder("a repacked JPEG", file, source, decoded);
 }
 
 // Files the module's decoder has to refuse, and why.
@@ -346,7 +386,7 @@ function cjxl(file, ...options) {
     ["an empty file", Buffer.alloc(0), {}, /damaged/],
     ["half a file", good.subarray(0, good.length / 2), {}, /damaged/],
     ["too many pixels", good, { maxPixels: 64 * 48 - 1 }, /maxPixels/],
-    ["cjxl's lossy file", cjxl(picture(64, 48).file), {}, /only lossless files/],
+    ["added noise", cjxl(picture(64, 48).file, "--photon_noise_iso=3200"), {}, /can't read/],
   ];
   for (const [name, file, options, reason] of cases) {
     let message = "decoded";

@@ -8,7 +8,7 @@ const CONVERT_FAILURES = {
 /** Statuses `jxl_probe` and `jxl_decode` return instead of a length. */
 const DECODE_FAILURES = {
   "-1": "the file is damaged, or isn't a JPEG XL file",
-  "-2": "only lossless files, and those this encoder made, can be decoded",
+  "-2": "the file has something this decoder can't read, such as animation or layers",
   "-3": "the picture has more than maxPixels pixels",
 };
 
@@ -53,7 +53,7 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxBytes = 32
 }
 
 /**
- * Decodes a JPEG XL file that `convert` made, or a lossless one of another encoder.
+ * Decodes a JPEG XL file with a still picture.
  *
  * `rgba` fits `new ImageData(rgba, width, height)`. It holds colors as the profile in `icc` means
  * them, or sRGB if that is empty. A canvas ignores the profile.

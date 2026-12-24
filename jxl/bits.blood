@@ -111,8 +111,13 @@ pub fn BitReader.check(r: BitReader) fails { DecodeError } {
 /// Fails unless the next `n` bits are `value`, the only one supported there.
 pub fn BitReader.expect(mut r: BitReader, n: u64, value: u64) fails { DecodeError } {
     let v = r.read(n)
+    r.need(v == value)?
+}
+
+/// Fails unless what was just read is `supported`. A file that ended before is damaged instead.
+pub fn BitReader.need(r: BitReader, supported: bool) fails { DecodeError } {
     r.check()?
-    if v != value { fail .Unsupported }
+    if !supported { fail .Unsupported }
 }
 
 /// Moves to the next whole byte, past bits that must be zero.

@@ -345,7 +345,7 @@ priv fn code_group(g: Group, weights: Weights, p: Params, mut plan: Plan, mut ac
 
 /// How many nonzeros a block should have, going by those to its left and on top.
 @inline
-priv fn guess_nonzeros(counts: [u32; 3072], here: u64, col: u64, row: u64) -> u32 {
+priv fn guess_nonzeros(counts: [u32], here: u64, col: u64, row: u64) -> u32 {
     if row == 0 && col == 0 { return 32 }
     if col == 0 { return counts[here - SIDE] }
     if row == 0 { return counts[here - 1] }
@@ -362,9 +362,11 @@ priv fn note_nonzeros(shape: Shape, here: u64, count: u32, mut counts: [u32; 307
 
 /// The context of a block's nonzero count.
 @inline
-priv fn count_context(guess: u32, kind: u64) -> u64 {
-    let bucket: u32 = if guess < 8 { guess } else if guess >= 64 { 36 } else { 4 + guess / 2 }
-    bucket.to_u64() * 4 + kind
+priv fn count_context(guess: u32, kind: u64) -> u64 { count_bucket(guess) * 4 + kind }
+
+@inline
+priv fn count_bucket(guess: u32) -> u64 {
+    (if guess < 8 { guess } else if guess >= 64 { 36 } else { 4 + guess / 2 }).to_u64()
 }
 
 /// The context of a coefficient: `left` nonzeros are still to come, this one included, and

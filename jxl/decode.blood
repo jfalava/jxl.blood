@@ -1,5 +1,4 @@
-/// Decodes what this encoder writes, and lossless files of others. Refuses everything else a JPEG XL
-/// file can hold.
+/// Decodes still pictures. Refuses what few of them have, such as layers or noise.
 namespace jxl
 
 @derive(Eq, Show, Copy)
@@ -36,96 +35,116 @@ pub fn probe(file: [u8], max_pixels: u64) -> Info fails { DecodeError } {
     Info { width, height, icc: header.icc }
 }
 
-/// Decodes a file that [[encode]] made, or a lossless one, of up to `max_pixels` pixels. Values of more
-/// than 8 bits are rounded to 8.
+/// Decodes a file of up to `max_pixels` pixels. Values of more than 8 bits are rounded to 8.
 pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
     let (header, r) = open(file, max_pixels)?
     let (width, height) = shown_size(header)
-    let icc = header.icc.clone()
-    let rgba: Vec<u8> = []
-    if header.lossy {
-        // The colors don't depend on a profile. sRGB does if the file's can't be used.
-        let colors: Option<Unspace> = if space_of(icc) is .Some(space) { undo_space(space) } else { .None }
-        if colors is .None {
-            colors = undo_space(space_with(SRGB_MIX, .None))
-            icc = []
-        }
-        rgba = decode_lossy(header, colors ?? fail .Unsupported, mut r)?
-    } else {
-        let channels = decode_lossless(header, max_pixels, mut r)?
-        rgba = Vec.filled<u8>(header.width * header.height * 4, 255)
-        for c in 0..4u64 {
-            if c == 3 {
-                if header.alpha { put_plane(channels[channels.len() - 1], header.alpha_bits, header.width, 0, 0, 3, mut rgba) }
-            } else { put_plane(channels[if header.gray { 0 } else { c }], header.bits, header.width, 0, 0, c, mut rgba) }
+    // Frames that later ones take parts from, in four places, and the means of blocks.
+    let stored: Vec<Content> = [Content.empty(), Content.empty(), Content.empty(), Content.empty()]
+    let means: Vec<f32> = []
+    // An encoder needs one of each. The limit is for files that would only take time.
+    for _ in 0..6 {
+        let frame = read_frame_header(header, max_pixels, mut r)?
+        let content = read_frame(header, frame, stored, std.mem.replace<Vec<f32>>(mut means, []), mut r)?
+        r.align()?
+        if header.lossy || !frame.whole { finish_colors(frame, mut content) }
+        apply_patches(header, frame, stored, mut content)
+        match frame.role {
+            .Parts(place) => { stored[place] = move content },
+            .Means => {
+                for row in 0..3 * frame.height {
+                    let from = row / frame.height * content.sheet.size + row % frame.height * content.sheet.stride
+                    for x in 0..frame.width { means.push(content.sheet.px[from + x]) }
+                }
+            },
+            .Picture => {
+                let icc = header.icc.clone()
+                let rgba = if header.lossy || !frame.whole {
+                    draw_lossy(header, frame, move content, mut icc)
+                } else { draw_lossless(header, content.channels) }
+                let upright = turn(move rgba, header.width.to_u32(), header.height.to_u32(), header.orientation)
+                return Picture { rgba: move upright, width, height, icc: move icc }
+            },
         }
     }
-    let upright = turn(move rgba, header.width.to_u32(), header.height.to_u32(), header.orientation)
-    Picture { rgba: move upright, width, height, icc: move icc }
+    fail .Unsupported
 }
 
-priv fn decode_lossy(header: Header, colors: Unspace, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
-    let (w, h) = (header.width, header.height)
-    let s = read_lossy_header(header.alpha, mut r)?
-    let plan = new_plan(w, h)
-    let groups = group_count(plan)
-    if groups == 1 && s.passes > 1 { fail .Unsupported }
-    let dc_across = count_for(plan.bw, DC_SIDE)
-    let dc_groups = dc_across * count_for(plan.bh, DC_SIDE)
-    let sections = read_sections(if groups == 1 { 1 } else { 2 + dc_groups + groups * s.passes }, mut r)?
-    let rgba = Vec.filled<u8>(w * h * 4, 255)
+priv fn draw_lossless(header: Header, channels: Vec<Channel>) -> Vec<u8> {
+    let rgba = Vec.filled<u8>(header.width * header.height * 4, 255)
+    for c in 0..3u64 { put_plane(channels[if header.gray { 0 } else { c }], header.bits, c, mut rgba) }
+    if header.alpha { put_plane(channels[channels.len() - 1], header.alpha_bits, 3, mut rgba) }
+    rgba
+}
 
-    // A single group is one section, which everything comes from in turn.
-    read_scales(mut s, mut sections[0])?
-    sections[0].expect(1, 1)? // has a tree
-    let tree: Option<Tree> = .Some(read_tree(w * h, mut sections[0])?)
+/// Gets the final X, Y and B of a lossy frame, but for the parts of others.
+priv fn finish_colors(frame: Frame, mut content: Content) {
+    let (w, h) = (frame.width, frame.height)
+    if frame.whole {
+        content.sheet = sheet_of(content.channels, content.steps, w, h)
+        content.limits = Vec.filled<f32>(content.sheet.size / 64, -1.1715729 / frame.filters.sigma)
+    }
+    for c in 0..3u64 { stretch(c, frame.thinned[c].0, frame.thinned[c].1, w, h, mut content.sheet) }
+    if frame.filters.soften { soften(w, h, mut content.sheet) }
+    smooth(content.limits, frame.filters.smooth, w, h, mut content.sheet)
+}
+
+/// Turns what a lossy frame holds into pixels. Empties `icc` if it can't be used, which leaves sRGB.
+priv fn draw_lossy(header: Header, frame: Frame, move content: Content, mut icc: Vec<u8>) -> Vec<u8> {
+    let (w, h) = (frame.width, frame.height)
+    // X, Y and B don't depend on a profile.
+    let colors: Option<Unspace> = if space_of(icc) is .Some(space) { undo_space(space) } else { .None }
+    if header.lossy && colors is .None {
+        colors = undo_space(space_with(SRGB_MIX, .None))
+        icc = []
+    }
+    let sheet = std.mem.replace<Sheet>(mut content.sheet, Sheet { px: [], stride: 0, size: 0 })
+    let rgba = Vec.filled<u8>(header.width * header.height * 4, 255)
+    if frame.larger == 2 {
+        let px = Vec.with_capacity<f32>(12 * w * h)
+        for c in 0..3u64 { enlarge(sheet.px, c * sheet.size, sheet.stride, w, h, mut px) }
+        sheet = Sheet { px: move px, stride: 2 * w, size: 4 * w * h }
+    }
+    if !header.lossy {
+        put_plain_colors(sheet, frame.ycc, w, h, mut rgba)
+    } else if colors is .Some(space) {
+        if header.gray {
+            // As bright as the color would be.
+            for i in 0..3u64 {
+                let luma = space.mix[i] * 0.2126 + space.mix[3 + i] * 0.7152 + space.mix[6 + i] * 0.0722
+                for c in 0..3u64 { space.mix[c * 3 + i] = luma }
+            }
+        }
+        put_colors(sheet, space, header.width, header.height, mut rgba)
+    }
     if header.alpha {
-        // Nothing but how it is coded, if it is in the groups.
-        let set = Set { channels: [Channel { w, h, across: 0, down: 0, px: [] }], palettes: 0, bits: header.alpha_bits, changes: [], tuning: USUAL_TUNING }
-        let _ = read_set(mut set, GROUP, 0, tree, mut sections[0])?
-        if groups > 1 && set.changes.len() > 0 { fail .Unsupported }
-        if groups == 1 { for p in undo_changes(move set)? { put_plane(p, header.alpha_bits, w, 0, 0, 3, mut rgba) } }
+        let alpha = content.channels[content.channels.len() - 1]
+        if frame.larger == 2 {
+            let small: Vec<f32> = []
+            for v in alpha.px { small.push(v.to_f32()) }
+            let large: Vec<f32> = []
+            enlarge(small, 0, w, w, h, mut large)
+            let white = ((1u32 << header.alpha_bits) - 1).to_f32()
+            for i in 0..header.width * header.height {
+                let v = large[i / header.width * 2 * w + i % header.width] / white
+                rgba[i * 4 + 3] = (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            }
+        } else { put_plane(alpha, header.alpha_bits, 3, mut rgba) }
     }
-    for i in 0..dc_groups {
-        let section = if groups == 1 { 0 } else { 1 + i }
-        read_dc_group(tree, i, dc_groups, i % dc_across * DC_SIDE, i / dc_across * DC_SIDE, mut plan, mut sections[section])?
-    }
-    let books = read_ac_global(groups, s.passes, mut sections[if groups == 1 { 0 } else { 1 + dc_groups }])?
-    let px = Vec.filled<f32>(3 * 64 * plan.bw * plan.bh, 0.0)
-    let weights = weights()
-    let across = count_for(plan.bw, SIDE)
-    for i in 0..groups {
-        let gx = i % across * SIDE
-        let gy = i / across * SIDE
-        let readers: Vec<BitReader> = []
-        for n in 0..s.passes {
-            let section = if groups == 1 { 0 } else { 2 + dc_groups + n * groups + i }
-            readers.push(std.mem.replace<BitReader>(mut sections[section], BitReader.new([])))
-        }
-        read_group(plan, s, weights, books, gx, gy, mut readers, mut px)?
-        if header.alpha && groups > 1 {
-            let size = (std.num.min(GROUP, w - gx * 8), std.num.min(GROUP, h - gy * 8))
-            let planes = read_planes([size], header.alpha_bits, 18 + 3 * dc_groups + i, tree, mut readers[0])?
-            put_plane(planes[0], header.alpha_bits, w, gx * 8, gy * 8, 3, mut rgba)
-        }
-    }
-    smooth(plan, s, w, h, mut px)
-    put_colors(px, plan, colors, w, h, mut rgba)
     rgba
 }
 
 /// Converts X, Y and B to red, green and blue.
-priv fn put_colors(px: Vec<f32>, plan: Plan, colors: Unspace, w: u64, h: u64, mut rgba: [u8]) {
-    let stride = plan.bw * 8
-    let plane = stride * plan.bh * 8
+priv fn put_colors(sheet: Sheet, colors: Unspace, w: u64, h: u64, mut rgba: [u8]) {
+    let (stride, plane) = (sheet.stride, sheet.size)
     let mix = colors.mix
     for y in 0..h {
         for x in 0..w {
             let from = y * stride + x
-            let luma = px[plane + from] + BIAS_ROOT
-            let l = luma + px[from]
-            let m = luma - px[from]
-            let s = px[2 * plane + from] + BIAS_ROOT
+            let luma = sheet.px[plane + from] + BIAS_ROOT
+            let l = luma + sheet.px[from]
+            let m = luma - sheet.px[from]
+            let s = sheet.px[2 * plane + from] + BIAS_ROOT
             l = l * l * l - BIAS
             m = m * m * m - BIAS
             s = s * s * s - BIAS
@@ -135,14 +154,25 @@ priv fn put_colors(px: Vec<f32>, plan: Plan, colors: Unspace, w: u64, h: u64, mu
     }
 }
 
-/// Copies a plane of `bits` bits per value into channel `c` of the picture, `w` pixels wide.
-priv fn put_plane(p: Channel, bits: u32, w: u64, x0: u64, y0: u64, c: u64, mut rgba: [u8]) {
-    let white = (1u32 << bits) - 1
-    for y in 0..p.h {
-        for x in 0..p.w {
-            let v = std.num.clamp(p.px[y * p.w + x], 0, white.to_i32()).to_u32()
-            if bits != 8 { v = (v * 255 + white / 2) / white }
-            rgba[((y0 + y) * w + x0 + x) * 4 + c] = v.to_u8()
+/// The same for colors as JPEG files have them: Cb, Y and Cr if `ycc`, else red, green and blue.
+priv fn put_plain_colors(sheet: Sheet, ycc: bool, w: u64, h: u64, mut rgba: [u8]) {
+    for i in 0..w * h {
+        let from = i / w * sheet.stride + i % w
+        let color = [sheet.px[from], sheet.px[sheet.size + from], sheet.px[2 * sheet.size + from]]
+        if ycc {
+            let y = color[1] + 0.5019608
+            color = [y + 1.402 * color[2], y - 0.34413629 * color[0] - 0.71413629 * color[2], y + 1.772 * color[0]]
         }
+        for c in 0..3u64 { rgba[i * 4 + c] = (std.num.clamp(color[c], 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+    }
+}
+
+/// Copies a plane of `bits` bits per value into channel `c` of the picture.
+priv fn put_plane(p: Channel, bits: u32, c: u64, mut rgba: [u8]) {
+    let white = (1u32 << bits) - 1
+    for i in 0..p.px.len() {
+        let v = std.num.clamp(p.px[i], 0, white.to_i32()).to_u32()
+        if bits != 8 { v = (v * 255 + white / 2) / white }
+        rgba[i * 4 + c] = v.to_u8()
     }
 }

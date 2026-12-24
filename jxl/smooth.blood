@@ -1,5 +1,5 @@
-/// The filter that evens out blocks and ringing but keeps edges. After libjxl's epf.cc and
-/// stage_epf.cc.
+/// Filters for decoded pixels, one of which evens out blocks and ringing but keeps edges. After libjxl's
+/// epf.cc, stage_epf.cc, stage_gaborish.cc, stage_upsampling.cc and compressed_dc.cc.
 namespace jxl
 
 /// How far a filter pass can look, in pixels.
@@ -7,43 +7,49 @@ priv const REACH: u64 = 3
 /// Rows it can see at a time.
 priv const WINDOW_ROWS: u64 = 7
 
-/// Filters X, Y and B in place. They are whole blocks wide and high, of which the picture is the
-/// first `w` by `h` pixels.
-priv fn smooth(plan: Plan, s: Settings, w: u64, h: u64, mut px: Vec<f32>) {
-    if s.epf_iters == 0 { return }
-    // How different two pixels have to be to stay apart, inverted, per block. The more finely a block
-    // is quantized, the less.
-    let limits: Vec<f32> = []
-    for q in plan.quant {
-        let sigma = 0.46 / (s.scale * q.to_f32() * -1.1715729) * (4.0 / 7.0)
-        limits.push(1.0 / std.num.min(sigma, -0.0001))
+/// X, Y and B of a picture, each `size` samples in rows of `stride`. They can be wider and higher than the
+/// picture, by less than a block.
+priv struct Sheet { priv px: Vec<f32>, priv stride: u64, priv size: u64 }
+
+/// How different two pixels have to be to stay apart, inverted, per block. The more finely a block is
+/// quantized, the less.
+priv fn edge_limits(f: Field, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..f.strengths.len() {
+        let sigma = 0.46 / (scale * f.strengths[i].to_f32() * -1.1715729) * (f.softness[i].to_f32() / 7.0)
+        out.push(1.0 / std.num.min(sigma, -0.0001))
     }
+    out
+}
+
+/// Filters a picture of `w` by `h` pixels in place, up to three times.
+priv fn smooth(limits: Vec<f32>, times: u32, w: u64, h: u64, mut s: Sheet) {
+    if times == 0 { return }
     let cross: [(i64, i64); 5] = [(0, 0), (0, -1), (-1, 0), (1, 0), (0, 1)]
-    if s.epf_iters == 3 {
+    if times == 3 {
         let near: [(i64, i64); 12] = [
             (0, -2), (-1, -1), (0, -1), (1, -1), (-2, 0), (-1, 0), (1, 0), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2),
         ]
-        smooth_once(plan, limits, near, cross, 0.9 * 1.65, w, h, mut px)
+        smooth_once(limits, near, cross, 0.9 * 1.65, w, h, mut s)
     }
-    smooth_once(plan, limits, cross[1..], cross, 1.65, w, h, mut px)
-    if s.epf_iters >= 2 { smooth_once(plan, limits, cross[1..], cross[..1], 6.5 * 1.65, w, h, mut px) }
+    smooth_once(limits, cross[1..], cross, 1.65, w, h, mut s)
+    if times >= 2 { smooth_once(limits, cross[1..], cross[..1], 6.5 * 1.65, w, h, mut s) }
 }
 
 /// Averages each pixel with those at the steps `near`, as (x, y). How much each counts depends on
 /// how alike the pixels at the steps `compared` from both are, the first of which is no step at all.
-priv fn smooth_once(plan: Plan, limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)], scale: f32, w: u64, h: u64, mut px: Vec<f32>) {
-    let stride = plan.bw * 8
-    let plane = stride * plan.bh * 8
+priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)], scale: f32, w: u64, h: u64, mut s: Sheet) {
+    let (stride, plane) = (s.stride, s.size)
     // The rows around the current one as they were, with room on both sides.
     let wide = stride + 16
     let rows = Vec.filled<f32>(3 * WINDOW_ROWS * wide, 0.0)
-    for y in 0..std.num.min(REACH, h) { keep_row(px, plane, stride, w, y, mut rows) }
+    for y in 0..std.num.min(REACH, h) { keep_row(s, w, y, mut rows) }
     let middle = [scale * 2.0 / 3.0, scale, scale, scale, scale, scale, scale, scale * 2.0 / 3.0]
     // Where in the window the current row's first pixel is, moved by each step: those of `compared`
     // first, then of `near`, then of both together.
     let at = Vec.filled<u64>(compared.len() + near.len() * (1 + compared.len()), 0)
     for y in 0..h {
-        if y + REACH < h { keep_row(px, plane, stride, w, y + REACH, mut rows) }
+        if y + REACH < h { keep_row(s, w, y + REACH, mut rows) }
         for k in 0..compared.len() { at[k] = place(compared[k], y, h, wide) }
         for n in 0..near.len() {
             let (dx, dy) = near[n]
@@ -54,7 +60,7 @@ priv fn smooth_once(plan: Plan, limits: Vec<f32>, near: [(i64, i64)], compared: 
         }
         let border = if y % 8 == 0 || y % 8 == 7 { splat(scale * 2.0 / 3.0) } else { std.simd.f32x8.from_array(middle) }
         for bx in 0..count_for(w, 8) {
-            let limit = limits[y / 8 * plan.bw + bx]
+            let limit = limits[y / 8 * (stride / 8) + bx]
             // Too finely quantized to need it.
             if limit < -3.9052432 { continue }
             let strength = splat(limit) * border
@@ -79,7 +85,7 @@ priv fn smooth_once(plan: Plan, limits: Vec<f32>, near: [(i64, i64)], compared: 
                     sums[c] = sums[c] + weight * std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + at[compared.len() + n])
                 }
             }
-            for c in 0..3u64 { std.simd.f32x8.store_slice(sums[c] / total, mut px, c * plane + y * stride + bx * 8) }
+            for c in 0..3u64 { std.simd.f32x8.store_slice(sums[c] / total, mut s.px, c * plane + y * stride + bx * 8) }
         }
     }
 }
@@ -94,16 +100,16 @@ priv fn place(step: (i64, i64), y: u64, h: u64, wide: u64) -> u64 {
 priv const CHANNEL_SCALES: [f32; 3] = [40.0, 5.0, 3.5]
 
 /// Copies row `y` of every plane into the window, and mirrors its ends.
-priv fn keep_row(px: Vec<f32>, plane: u64, stride: u64, w: u64, y: u64, mut rows: Vec<f32>) {
-    let wide = stride + 16
-    for c in 0..3u64 {
-        let to = (c * WINDOW_ROWS + y % WINDOW_ROWS) * wide + 8
-        let from = c * plane + y * stride
-        for x in 0..w { rows[to + x] = px[from + x] }
-        for i in 1..REACH + 1 {
-            rows[to - i] = px[from + mirrored(-i.to_i64(), w)]
-            rows[to + w - 1 + i] = px[from + mirrored((w - 1 + i).to_i64(), w)]
-        }
+priv fn keep_row(s: Sheet, w: u64, y: u64, mut rows: Vec<f32>) {
+    for c in 0..3u64 { copy_row(s.px, c * s.size + y * s.stride, w, mut rows, (c * WINDOW_ROWS + y % WINDOW_ROWS) * (s.stride + 16) + 8) }
+}
+
+/// Copies `w` samples, and mirrors what a filter reaches past both ends.
+priv fn copy_row(px: [f32], from: u64, w: u64, mut rows: Vec<f32>, to: u64) {
+    for x in 0..w { rows[to + x] = px[from + x] }
+    for i in 1..REACH + 1 {
+        rows[to - i] = px[from + mirrored(-i.to_i64(), w)]
+        rows[to + w - 1 + i] = px[from + mirrored((w - 1 + i).to_i64(), w)]
     }
 }
 
@@ -113,4 +119,122 @@ priv fn mirrored(i: i64, n: u64) -> u64 {
     let at = i
     while at < 0 || at >= size { at = if at < 0 { -1 - at } else { 2 * size - 1 - at } }
     at.to_u64()
+}
+
+/// Averages each pixel a little with those around it, which undoes what an encoder did to sharpen them.
+priv fn soften(w: u64, h: u64, mut s: Sheet) {
+    let wide = s.stride + 16
+    for c in 0..3u64 {
+        // The rows above, at and below the current one, as they were.
+        let rows = Vec.filled<f32>(3 * wide, 0.0)
+        for i in [2u64, 0] { copy_row(s.px, c * s.size, w, mut rows, i * wide + 8) }
+        for y in 0..h {
+            copy_row(s.px, c * s.size + mirrored(y.to_i64() + 1, h) * s.stride, w, mut rows, (y + 1) % 3 * wide + 8)
+            let (above, here, below) = ((y + 2) % 3 * wide + 8, y % 3 * wide + 8, (y + 1) % 3 * wide + 8)
+            for i in 0..count_for(w, 8) {
+                let x = i * 8
+                let middle = std.simd.f32x8.load_slice(rows, here + x)
+                let sides = std.simd.f32x8.load_slice(rows, above + x) + std.simd.f32x8.load_slice(rows, below + x) +
+                    std.simd.f32x8.load_slice(rows, here + x - 1) + std.simd.f32x8.load_slice(rows, here + x + 1)
+                let corners = std.simd.f32x8.load_slice(rows, above + x - 1) + std.simd.f32x8.load_slice(rows, above + x + 1) +
+                    std.simd.f32x8.load_slice(rows, below + x - 1) + std.simd.f32x8.load_slice(rows, below + x + 1)
+                let sum = (middle + sides * splat(0.115169525) + corners * splat(0.061248593)) * splat(0.58627903)
+                std.simd.f32x8.store_slice(sum, mut s.px, c * s.size + y * s.stride + x)
+            }
+        }
+    }
+}
+
+/// Evens out block means that differ by less than their quantization can tell.
+priv fn smooth_means(steps: [f32; 3], mut f: Field) {
+    let (w, h, blocks) = (f.bw, f.bh, f.bw * f.bh)
+    if w <= 2 || h <= 2 { return }
+    let old = f.means.clone()
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let smoothed = [0.0f32; 3]
+            let gap: f32 = 0.5
+            for c in 0..3u64 {
+                let at = c * blocks + y * w + x
+                let sides = old[at - 1] + old[at + 1] + old[at - w] + old[at + w]
+                let corners = old[at - w - 1] + old[at - w + 1] + old[at + w - 1] + old[at + w + 1]
+                smoothed[c] = old[at] * 0.05226273 + sides * 0.20345140 + corners * 0.033482919
+                gap = std.num.max(gap, (old[at] - smoothed[c]).abs() / steps[c])
+            }
+            let share = std.num.max(3.0 - 4.0 * gap, 0.0)
+            for c in 0..3u64 {
+                let at = c * blocks + y * w + x
+                f.means[at] = old[at] + (smoothed[c] - old[at]) * share
+            }
+        }
+    }
+}
+
+/// How the 25 pixels around one count for its top left quarter, for those pairs of rows and columns that
+/// aren't the same as an earlier one's.
+priv const ENLARGING: [f32; 15] = [
+    -0.017162, -0.03452303, -0.04022174, -0.02921014, -0.00624645,
+    0.14111091, 0.28896755, 0.00278718, -0.01610267, 0.5666155,
+    0.03777607, -0.01986694, -0.03144731, -0.01185068, -0.00213539,
+]
+
+/// Makes `w` by `h` samples from `from` on twice as wide and high, and adds them to `out`.
+priv fn enlarge(px: [f32], from: u64, stride: u64, w: u64, h: u64, mut out: Vec<f32>) {
+    let wide = w + 24
+    let rows = Vec.filled<f32>(5 * wide, 0.0)
+    for y in 0..4u64 { copy_row(px, from + mirrored(y.to_i64() - 2, h) * stride, w, mut rows, y * wide + 8) }
+    let kernel = [splat(0.0); 25]
+    for i in 0..25u64 {
+        let (low, high) = (std.num.min(i % 5, i / 5), std.num.max(i % 5, i / 5))
+        kernel[i] = splat(ENLARGING[low * (11 - low) / 2 + high - low])
+    }
+    let start = out.len()
+    out.append_copy(Vec.filled<f32>(4 * w * h, 0.0))
+    for y in 0..h {
+        copy_row(px, from + mirrored(y.to_i64() + 2, h) * stride, w, mut rows, (y + 4) % 5 * wide + 8)
+        for i in 0..count_for(w, 8) {
+            let least = splat(std.f32.MAX)
+            let most = splat(-std.f32.MAX)
+            let sums = [splat(0.0); 4]
+            for k in 0..25u64 {
+                let v = std.simd.f32x8.load_slice(rows, (y + k / 5) % 5 * wide + 8 + i * 8 + k % 5 - 2)
+                least = std.simd.f32x8.min(least, v)
+                most = std.simd.f32x8.max(most, v)
+                let (row, column) = (k / 5, k % 5)
+                sums[0] = sums[0] + v * kernel[k]
+                sums[1] = sums[1] + v * kernel[row * 5 + 4 - column]
+                sums[2] = sums[2] + v * kernel[(4 - row) * 5 + column]
+                sums[3] = sums[3] + v * kernel[24 - k]
+            }
+            for q in 0..4u64 {
+                let v = std.simd.f32x8.max(std.simd.f32x8.min(sums[q], most), least).to_array()
+                let to = start + (y * 2 + q / 2) * 2 * w + q % 2
+                for x in 0..std.num.min(8u64, w - i * 8) { out[to + (i * 8 + x) * 2] = v[x] }
+            }
+        }
+    }
+}
+
+/// Doubles the width of channel `c` if `across` is 1, and its height if `down` is, so that it covers `w` by
+/// `h` pixels.
+priv fn stretch(c: u64, across: u64, down: u64, w: u64, h: u64, mut s: Sheet) {
+    let first = c * s.size
+    let rows = count_for(h, 1 + down)
+    if across == 1 {
+        let half = count_for(w, 2)
+        let row = Vec.filled<f32>(half + 16, 0.0)
+        for y in 0..rows {
+            copy_row(s.px, first + y * s.stride, half, mut row, 8)
+            for x in 0..half {
+                for side in 0..2u64 { s.px[first + y * s.stride + 2 * x + side] = row[8 + x] * 0.75 + row[7 + x + 2 * side] * 0.25 }
+            }
+        }
+    }
+    if down == 1 {
+        let old = s.px[first..first + rows * s.stride].to_vec()
+        for y in 0..h {
+            let near = mirrored((y / 2 + y % 2 * 2).to_i64() - 1, rows)
+            for x in 0..w { s.px[first + y * s.stride + x] = old[y / 2 * s.stride + x] * 0.75 + old[near * s.stride + x] * 0.25 }
+        }
+    }
 }

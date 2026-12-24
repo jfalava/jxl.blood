@@ -11,9 +11,8 @@ test "every transform can be undone" {
         forward(shape, px, 0, mut coeffs)
         let (first, second) = block_means(shape, coeffs)
         if shape.blocks() == 2 {
-            let (low, slope) = from_means(first, second)
-            coeffs[0] = low
-            coeffs[1] = slope
+            coeffs[0] = (first + second) * 0.5
+            coeffs[1] = (first - second) * 0.5544687
         }
         let back = Vec.filled<f32>(24 * 16, 9.0)
         backward(shape, coeffs, mut back, 0, 24)
