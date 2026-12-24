@@ -15,3 +15,34 @@ pub fn c_convert(file: [u8], max_side: u32, quality: f32, mut out: [u8]) -> i32 
     for i in 0..bytes.len() { out[i] = bytes[i] }
     bytes.len().to_i32()
 }
+
+/// `jxl.probe` for JavaScript. Stores the width, the height and the length of the profile in `info`.
+/// Returns 0, or -1 when the file is damaged or no JPEG XL file, -2 when the decoder can't read what
+/// is in it, -3 when it has more than `max_pixels` pixels.
+@export("jxl_probe")
+pub fn c_probe(file: [u8], max_pixels: u32, mut info: [u32]) -> i32 {
+    let found = try { jxl.probe(file, max_pixels.to_u64())? } catch {
+        jxl.DecodeError.Malformed => return -1,
+        jxl.DecodeError.Unsupported => return -2,
+        jxl.DecodeError.TooLarge => return -3,
+    }
+    info[0] = found.width
+    info[1] = found.height
+    info[2] = found.icc.len().to_u32()
+    0
+}
+
+/// `jxl.decode` for JavaScript, after `jxl_probe` has told how large `rgba` and `icc` have to be.
+/// Returns the length of the profile, which is 0 if the pixels turned out as sRGB, or a number below
+/// 0 as `jxl_probe` does.
+@export("jxl_decode")
+pub fn c_decode(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8]) -> i32 {
+    let picture = try { jxl.decode(file, max_pixels.to_u64())? } catch {
+        jxl.DecodeError.Malformed => return -1,
+        jxl.DecodeError.Unsupported => return -2,
+        jxl.DecodeError.TooLarge => return -3,
+    }
+    for i in 0..picture.rgba.len() { rgba[i] = picture.rgba[i] }
+    for i in 0..picture.icc.len() { icc[i] = picture.icc[i] }
+    picture.icc.len().to_i32()
+}

@@ -20,6 +20,14 @@ pub struct Picture {
     pub icc: Vec<u8>,
 }
 
+/// A picture without its pixels.
+pub struct Info {
+    pub width: u32,
+    pub height: u32,
+    /// The color profile in the file, or empty for sRGB.
+    pub icc: Vec<u8>,
+}
+
 /// What the headers say.
 priv struct Header {
     priv width: u64,
@@ -29,14 +37,26 @@ priv struct Header {
     priv icc: Vec<u8>,
 }
 
-/// Decodes a file that [[encode]] made, of up to `max_pixels` pixels.
-pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
+/// Reads the size and the profile of a file that [[encode]] made, without decoding its pixels.
+pub fn probe(file: [u8], max_pixels: u64) -> Info fails { DecodeError } {
+    let (header, _) = open(file, max_pixels)?
+    Info { width: header.width.to_u32(), height: header.height.to_u32(), icc: header.icc }
+}
+
+/// Reads up to where the frame starts.
+priv fn open(file: [u8], max_pixels: u64) -> (Header, BitReader) fails { DecodeError } {
     if !has(file, 0, b"\xff\x0a") {
         fail if has(file, 0, b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a") { DecodeError.Unsupported } else { DecodeError.Malformed }
     }
     let r = BitReader.new(file)
     let header = read_image_header(max_pixels, mut r)?
     r.align()?
+    (header, r)
+}
+
+/// Decodes a file that [[encode]] made, of up to `max_pixels` pixels.
+pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
+    let (header, r) = open(file, max_pixels)?
     let (width, height) = (header.width.to_u32(), header.height.to_u32())
     if !header.lossy { return Picture { rgba: decode_lossless(header, mut r)?, width, height, icc: header.icc } }
     // Lossy files hold colors that don't depend on a profile. sRGB does if theirs can't be used.

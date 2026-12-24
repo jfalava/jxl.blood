@@ -33,7 +33,10 @@ test "lossless files come back exactly, with their profile" {
         for (w, h) in [(9u64, 7u64), (1030, 3), (3, 1030)] {
             let px = sample(w, h, kind)
             let icc = profile_of(kind)
-            let back = decode(encode(px, w.to_u32(), h.to_u32(), 0.0, icc)?, w * h)?
+            let file = encode(px, w.to_u32(), h.to_u32(), 0.0, icc)?
+            let info = probe(file, w * h)?
+            assert info.width.to_u64() == w && info.height.to_u64() == h && info.icc == icc
+            let back = decode(file, w * h)?
             assert back.width.to_u64() == w && back.height.to_u64() == h
             assert back.rgba == px && back.icc == icc
         }

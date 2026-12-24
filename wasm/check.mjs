@@ -1,6 +1,6 @@
 // Encodes generated images with the built module and decodes them with libjxl's `djxl`. jxl-oxide has
 // to read them as well, because libjxl accepts some files that other decoders don't. The built
-// command-line tool has to decode them to the same pixels.
+// command-line tool and the module have to decode them to the same pixels.
 // Usage: npm install --no-save jxl-oxide-wasm@0.12.6 && node wasm/check.mjs out/jxl.wasm out/bjxl
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert } from "./convert.mjs";
+import { convert, decode as decodeInWasm } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -146,6 +146,11 @@ function checkDecoder(name, file, source, decoded, exact) {
   const { decoded: ours, problem } = decodeOurselves(file, source);
   let off = 0;
   for (let i = 0; ours && i < ours.length; i++) off = Math.max(off, Math.abs(ours[i] - decoded[i]));
+  // The module has to agree with the command-line tool.
+  const { width, height, rgba } = decodeInWasm(module, file);
+  const same = ours && [width, height].join() === [source.w, source.h].join() && rgba.length === width * height * 4 &&
+    rgba.every((v, i) => (i % 4 < source.channels ? ours[Math.floor(i / 4) * source.channels + (i % 4)] : 255) === v);
+  check(`${name}, decoded in wasm`, !same && "not what the command-line tool made");
   check(`${name}, decoded`, problem ?? (off > (exact ? 0 : 1) && `${off} off djxl's pixels`));
 }
 
@@ -274,8 +279,34 @@ for (const [name, curve, expected] of [
     const ours = decodeOurselves(made, source, "--color_space=RGB_D65_SRG_Rel_SRG");
     const seen = ours.decoded && [...ours.decoded.subarray(0, 3)];
     check(`${kind} with ${name}, decoded`, ours.problem ?? (seen.some((v, c) => Math.abs(v - expected[c]) > 5) && `${seen}, expected ${expected}`));
+    const inWasm = decodeInWasm(module, made);
+    const kept = made === lossy || name === "Display P3" ? inWasm.icc.length > 0 : icc.equals(inWasm.icc);
+    check(`${kind} with ${name}, decoded in wasm`, !kept && "profile changed");
     // The same pixels and profile make the same file again.
     if (kind === "lossless") check(`${name} there and back`, !ours.again || Buffer.compare(ours.again, lossless) ? "a different file" : undefined);
+  }
+}
+
+// Files the module's decoder has to refuse, and why.
+{
+  const good = convert(module, picture(64, 48).file);
+  writeFileSync(join(dir, "p.png"), picture(64, 48).file);
+  const run = spawnSync("cjxl", [join(dir, "p.png"), join(dir, "other.jxl")]);
+  const cases = [
+    ["a PNG file", picture(8, 8).file, {}, /damaged/],
+    ["an empty file", Buffer.alloc(0), {}, /damaged/],
+    ["half a file", good.subarray(0, good.length / 2), {}, /damaged/],
+    ["too many pixels", good, { maxPixels: 64 * 48 - 1 }, /maxPixels/],
+    ...(run.status === 0 ? [["cjxl's file", readFileSync(join(dir, "other.jxl")), {}, /only files made with/]] : []),
+  ];
+  for (const [name, file, options, reason] of cases) {
+    let message = "decoded";
+    try {
+      decodeInWasm(module, file, options);
+    } catch (error) {
+      message = error.message;
+    }
+    check(`${name} in wasm`, !reason.test(message) && message);
   }
 }
 
