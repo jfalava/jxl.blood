@@ -17,14 +17,14 @@ priv const SRGB_MIX: [f32; 9] = [
     0.24342269, 0.20476745, 0.55180986,
 ]
 priv const P3_MIX: [f32; 9] = [
-    0.339759, 0.574587, 0.085652,
-    0.251075, 0.663267, 0.085651,
-    0.278703, 0.115253, 0.605826,
+    0.33979117, 0.57454321, 0.08566562,
+    0.25109802, 0.66323472, 0.08566726,
+    0.27873957, 0.11523394, 0.60602649,
 ]
 priv const ADOBE_MIX: [f32; 9] = [
-    0.419472, 0.49919, 0.081336,
-    0.321593, 0.597065, 0.081335,
-    0.340356, 0.084129, 0.575297,
+    0.41950702, 0.49914425, 0.08134873,
+    0.32161838, 0.59703134, 0.08135029,
+    0.34040219, 0.08411043, 0.57548738,
 ]
 
 /// Linear sRGB from the XYZ with a D50 white that profiles use.
@@ -657,6 +657,9 @@ pub struct Unspace {
     priv halfway: [f32; 768],
     /// The byte for light from 0 to 1 in steps of 1/4096, or one a little below it.
     priv near: Vec<u8>,
+    /// The light of each byte, and how fast values rise with light past white, as an exponent.
+    priv light: [f32; 768],
+    priv rise: [f32; 3],
 }
 
 /// `.None` when the space gives several colors the same light, or darker light to a higher byte.
@@ -664,7 +667,7 @@ priv fn undo_space(s: Space) -> Option<Unspace> {
     let m = [0.0f64; 9]
     for i in 0..9u64 { m[i] = s.mix[i].to_f64() }
     let inverse = invert(m)?
-    let out = Unspace { mix: [0.0f32; 9], halfway: [0.0f32; 768], near: Vec.filled<u8>(3 * 4096, 0) }
+    let out = Unspace { mix: [0.0f32; 9], halfway: [0.0f32; 768], near: Vec.filled<u8>(3 * 4096, 0), light: s.linear, rise: [1.0; 3] }
     for i in 0..9u64 { out.mix[i] = inverse[i].to_f32() }
     for c in 0..3u64 {
         for i in 0..255u64 {
@@ -672,6 +675,8 @@ priv fn undo_space(s: Space) -> Option<Unspace> {
             if high < low { return .None }
             out.halfway[c * 256 + i] = (low + high) * 0.5
         }
+        let (white, before) = (s.linear[c * 256 + 255], s.linear[c * 256 + 254])
+        if before > 0.0 && white > before { out.rise[c] = std.f32.ln(255.0 / 254.0) / std.f32.ln(white / before) }
         let byte: u64 = 0
         for i in 0..4096u64 {
             while byte < 255 && i.to_f32() / 4096.0 >= out.halfway[c * 256 + byte] { byte += 1 }
@@ -701,4 +706,16 @@ pub fn Unspace.byte(s: Unspace, c: u64, light: f32) -> u8 {
     let byte = s.near[c * 4096 + std.num.clamp((light * 4096.0).to_i32(), 0, 4095).to_u64()].to_u64()
     while byte < 255 && light >= s.halfway[c * 256 + byte] { byte += 1 }
     byte.to_u8()
+}
+
+/// The same without rounding, as a part of 255, also for light below black or past white.
+pub fn Unspace.value(s: Unspace, c: u64, light: f32) -> f32 {
+    if light < 0.0 { return -s.value(c, -light) }
+    let white = s.light[c * 256 + 255]
+    if light >= white { return if white > 0.0 { std.f32.pow(light / white, s.rise[c]) } else { 1.0 } }
+    let byte = s.byte(c, light).to_u64()
+    while byte > 0 && s.light[c * 256 + byte] > light { byte -= 1 }
+    let (low, high) = (s.light[c * 256 + byte], s.light[c * 256 + byte + 1])
+    let part = if high > low { std.num.max((light - low) / (high - low), 0.0) } else { 0.0 }
+    (byte.to_f32() + part) / 255.0
 }

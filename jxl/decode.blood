@@ -1,4 +1,4 @@
-/// Decodes still pictures. Refuses what few of them have, such as layers or noise.
+/// Decodes still pictures. Refuses what few of them have, such as noise or splines.
 namespace jxl
 
 @derive(Eq, Show, Copy)
@@ -39,18 +39,26 @@ pub fn probe(file: [u8], max_pixels: u64) -> Info fails { DecodeError } {
 pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
     let (header, r) = open(file, max_pixels)?
     let (width, height) = shown_size(header)
-    // Frames that later ones take parts from, in four places, and the means of blocks.
+    let icc = header.icc.clone()
+    let colors = colors_for(header, mut icc)
+    // Frames that later ones take parts from or go on top of, in the same four places, and the means of
+    // blocks.
     let stored: Vec<Content> = [Content.empty(), Content.empty(), Content.empty(), Content.empty()]
+    let pictures: Vec<Canvas> = [Canvas.empty(), Canvas.empty(), Canvas.empty(), Canvas.empty()]
     let means: Vec<f32> = []
-    // An encoder needs one of each. The limit is for files that would only take time.
-    for _ in 0..6 {
+    let drawn: u64 = 0
+    while drawn < MOST_DRAWN {
         let frame = read_frame_header(header, max_pixels, mut r)?
+        drawn += FRAME_COST + std.num.max(frame.shown.0 * frame.shown.1, header.width * header.height)
         let content = read_frame(header, frame, stored, std.mem.replace<Vec<f32>>(mut means, []), mut r)?
         r.align()?
         if header.lossy || !frame.whole { finish_colors(frame, mut content) }
         apply_patches(header, frame, stored, mut content)
         match frame.role {
-            .Parts(place) => { stored[place] = move content },
+            .Parts(place) => {
+                stored[place] = move content
+                pictures[place] = Canvas.empty()
+            },
             .Means => {
                 for row in 0..3 * frame.height {
                     let from = row / frame.height * content.sheet.size + row % frame.height * content.sheet.stride
@@ -58,10 +66,20 @@ pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
                 }
             },
             .Picture => {
-                let icc = header.icc.clone()
-                let rgba = if header.lossy || !frame.whole {
-                    draw_lossy(header, frame, move content, mut icc)
-                } else { draw_lossless(header, content.channels) }
+                let rgba = if frame.last && !frame.layered { draw_whole(header, frame, colors, move content) } else {
+                    let picture = values_of(header, frame, colors, move content)
+                    if frame.layered {
+                        // Parts can't be below, as they aren't red, green and blue yet.
+                        if stored[frame.color.below].channels.len() > 0 || stored[frame.alpha.below].channels.len() > 0 { fail .Malformed }
+                        picture = put_layer(header, frame, picture, mut pictures)
+                    }
+                    if !frame.last {
+                        stored[frame.place] = Content.empty()
+                        pictures[frame.place] = move picture
+                        continue
+                    }
+                    bytes_of(header, picture)
+                }
                 let upright = turn(move rgba, header.width.to_u32(), header.height.to_u32(), header.orientation)
                 return Picture { rgba: move upright, width, height, icc: move icc }
             },
@@ -70,11 +88,33 @@ pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
     fail .Unsupported
 }
 
-priv fn draw_lossless(header: Header, channels: Vec<Channel>) -> Vec<u8> {
-    let rgba = Vec.filled<u8>(header.width * header.height * 4, 255)
-    for c in 0..3u64 { put_plane(channels[if header.gray { 0 } else { c }], header.bits, c, mut rgba) }
-    if header.alpha { put_plane(channels[channels.len() - 1], header.alpha_bits, 3, mut rgba) }
-    rgba
+/// How many pixels the frames of a file can have in all before the last one, and what each counts for
+/// besides. The limit is for files that would only take time.
+priv const MOST_DRAWN: u64 = 536_870_912
+priv const FRAME_COST: u64 = 65_536
+
+/// How X, Y and B become pixels. Empties `icc` if it can't be used, which leaves sRGB.
+priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
+    if !header.lossy { return .None }
+    let own: Option<Unspace> = if space_of(icc) is .Some(_) {
+        // Profiles hold rounded numbers, which is off by up to 1 in dark colors.
+        let (space, name) = colors_of(icc, false)
+        undo_space(match name {
+            .DisplayP3 => space_with(P3_MIX, .None),
+            .AdobeRgb => space_with(ADOBE_MIX, .Some(563.0 / 256.0)),
+            .Srgb | .Profile => space,
+        })
+    } else { .None }
+    if own is .None { icc = [] }
+    let out = own ?? undo_space(space_with(SRGB_MIX, .None))?
+    if header.gray {
+        // As bright as the color would be.
+        for i in 0..3u64 {
+            let luma = out.mix[i] * 0.2126 + out.mix[3 + i] * 0.7152 + out.mix[6 + i] * 0.0722
+            for c in 0..3u64 { out.mix[c * 3 + i] = luma }
+        }
+    }
+    .Some(out)
 }
 
 /// Gets the final X, Y and B of a lossy frame, but for the parts of others.
@@ -89,82 +129,111 @@ priv fn finish_colors(frame: Frame, mut content: Content) {
     smooth(content.limits, frame.filters.smooth, w, h, mut content.sheet)
 }
 
-/// Turns what a lossy frame holds into pixels. Empties `icc` if it can't be used, which leaves sRGB.
-priv fn draw_lossy(header: Header, frame: Frame, move content: Content, mut icc: Vec<u8>) -> Vec<u8> {
-    let (w, h) = (frame.width, frame.height)
-    // X, Y and B don't depend on a profile.
-    let colors: Option<Unspace> = if space_of(icc) is .Some(space) { undo_space(space) } else { .None }
-    if header.lossy && colors is .None {
-        colors = undo_space(space_with(SRGB_MIX, .None))
-        icc = []
-    }
-    let sheet = std.mem.replace<Sheet>(mut content.sheet, Sheet { px: [], stride: 0, size: 0 })
-    let rgba = Vec.filled<u8>(header.width * header.height * 4, 255)
-    if frame.larger == 2 {
-        let px = Vec.with_capacity<f32>(12 * w * h)
-        for c in 0..3u64 { enlarge(sheet.px, c * sheet.size, sheet.stride, w, h, mut px) }
-        sheet = Sheet { px: move px, stride: 2 * w, size: 4 * w * h }
-    }
-    if !header.lossy {
-        put_plain_colors(sheet, frame.ycc, w, h, mut rgba)
-    } else if colors is .Some(space) {
-        if header.gray {
-            // As bright as the color would be.
-            for i in 0..3u64 {
-                let luma = space.mix[i] * 0.2126 + space.mix[3 + i] * 0.7152 + space.mix[6 + i] * 0.0722
-                for c in 0..3u64 { space.mix[c * 3 + i] = luma }
+/// Turns a frame that is the whole picture into bytes.
+priv fn draw_whole(header: Header, frame: Frame, colors: Option<Unspace>, move content: Content) -> Vec<u8> {
+    let (w, h) = (header.width, header.height)
+    let rgba = Vec.filled<u8>(w * h * 4, 255)
+    if header.lossy || !frame.whole {
+        let sheet = enlarged(frame, std.mem.replace<Sheet>(mut content.sheet, Sheet { px: [], stride: 0, size: 0 }))
+        for y in 0..h {
+            for x in 0..w {
+                let (from, to) = (y * sheet.stride + x, (y * w + x) * 4)
+                if colors is .Some(space) {
+                    let light = light_at(sheet, space.mix, from)
+                    for c in 0..3u64 { rgba[to + c] = space.byte(c, light[c]) }
+                } else {
+                    let color = plain_color(sheet, frame.ycc, from)
+                    for c in 0..3u64 { rgba[to + c] = (std.num.clamp(color[c], 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+                }
             }
         }
-        put_colors(sheet, space, header.width, header.height, mut rgba)
+    } else {
+        for c in 0..3u64 { put_plane(content.channels[if header.gray { 0 } else { c }], header.bits, c, mut rgba) }
     }
-    if header.alpha {
-        let alpha = content.channels[content.channels.len() - 1]
-        if frame.larger == 2 {
-            let small: Vec<f32> = []
-            for v in alpha.px { small.push(v.to_f32()) }
-            let large: Vec<f32> = []
-            enlarge(small, 0, w, w, h, mut large)
-            let white = ((1u32 << header.alpha_bits) - 1).to_f32()
-            for i in 0..header.width * header.height {
-                let v = large[i / header.width * 2 * w + i % header.width] / white
-                rgba[i * 4 + 3] = (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
-            }
-        } else { put_plane(alpha, header.alpha_bits, 3, mut rgba) }
-    }
+    if !header.alpha { return rgba }
+    let alpha = content.channels[content.channels.len() - 1]
+    if frame.larger == 2 {
+        let values = enlarged_alpha(header, frame, alpha)
+        for i in 0..w * h { rgba[i * 4 + 3] = (std.num.clamp(values[i], 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+    } else { put_plane(alpha, header.alpha_bits, 3, mut rgba) }
     rgba
 }
 
-/// Converts X, Y and B to red, green and blue.
-priv fn put_colors(sheet: Sheet, colors: Unspace, w: u64, h: u64, mut rgba: [u8]) {
-    let (stride, plane) = (sheet.stride, sheet.size)
-    let mix = colors.mix
-    for y in 0..h {
-        for x in 0..w {
-            let from = y * stride + x
-            let luma = sheet.px[plane + from] + BIAS_ROOT
-            let l = luma + sheet.px[from]
-            let m = luma - sheet.px[from]
-            let s = sheet.px[2 * plane + from] + BIAS_ROOT
-            l = l * l * l - BIAS
-            m = m * m * m - BIAS
-            s = s * s * s - BIAS
-            let to = (y * w + x) * 4
-            for c in 0..3u64 { rgba[to + c] = colors.byte(c, mix[c * 3] * l + mix[c * 3 + 1] * m + mix[c * 3 + 2] * s) }
+/// The same as [[draw_whole]] for a frame of any size, without rounding or limits.
+priv fn values_of(header: Header, frame: Frame, colors: Option<Unspace>, move content: Content) -> Canvas {
+    let (w, h) = frame.shown
+    let out = Canvas { px: Vec.filled<f32>(w * h * 4, 1.0), w, h }
+    if header.lossy || !frame.whole {
+        let sheet = enlarged(frame, std.mem.replace<Sheet>(mut content.sheet, Sheet { px: [], stride: 0, size: 0 }))
+        for i in 0..w * h {
+            let from = i / w * sheet.stride + i % w
+            let color = if colors is .Some(space) {
+                let light = light_at(sheet, space.mix, from)
+                [space.value(0, light[0]), space.value(1, light[1]), space.value(2, light[2])]
+            } else { plain_color(sheet, frame.ycc, from) }
+            for c in 0..3u64 { out.px[i * 4 + c] = color[c] }
+        }
+    } else {
+        let white = ((1u32 << header.bits) - 1).to_f32()
+        for c in 0..3u64 {
+            let plane = content.channels[if header.gray { 0 } else { c }]
+            for i in 0..w * h { out.px[i * 4 + c] = plane.px[i].to_f32() / white }
         }
     }
+    if header.alpha {
+        let values = enlarged_alpha(header, frame, content.channels[content.channels.len() - 1])
+        for i in 0..w * h { out.px[i * 4 + 3] = values[i] }
+    }
+    out
 }
 
-/// The same for colors as JPEG files have them: Cb, Y and Cr if `ycc`, else red, green and blue.
-priv fn put_plain_colors(sheet: Sheet, ycc: bool, w: u64, h: u64, mut rgba: [u8]) {
-    for i in 0..w * h {
-        let from = i / w * sheet.stride + i % w
-        let color = [sheet.px[from], sheet.px[sheet.size + from], sheet.px[2 * sheet.size + from]]
-        if ycc {
-            let y = color[1] + 0.5019608
-            color = [y + 1.402 * color[2], y - 0.34413629 * color[0] - 0.71413629 * color[2], y + 1.772 * color[0]]
-        }
-        for c in 0..3u64 { rgba[i * 4 + c] = (std.num.clamp(color[c], 0.0, 1.0) * 255.0 + 0.5).to_u8() }
-    }
+/// X, Y and B in the size to show.
+priv fn enlarged(frame: Frame, move sheet: Sheet) -> Sheet {
+    if frame.larger == 1 { return sheet }
+    let (w, h) = (frame.width, frame.height)
+    let px = Vec.with_capacity<f32>(12 * w * h)
+    for c in 0..3u64 { enlarge(sheet.px, c * sheet.size, sheet.stride, w, h, mut px) }
+    Sheet { px: move px, stride: 2 * w, size: 4 * w * h }
+}
+
+/// How opaque each pixel is in the size to show, mostly from 0 to 1.
+priv fn enlarged_alpha(header: Header, frame: Frame, alpha: Channel) -> Vec<f32> {
+    let white = ((1u32 << header.alpha_bits) - 1).to_f32()
+    let small = Vec.with_capacity<f32>(alpha.px.len())
+    for v in alpha.px { small.push(v.to_f32() / white) }
+    if frame.larger == 1 { return small }
+    let large: Vec<f32> = []
+    enlarge(small, 0, frame.width, frame.width, frame.height, mut large)
+    let (w, h) = frame.shown
+    let out = Vec.with_capacity<f32>(w * h)
+    for i in 0..w * h { out.push(large[i / w * 2 * frame.width + i % w]) }
+    out
+}
+
+/// Converts X, Y and B to amounts of red, green and blue light.
+@inline
+priv fn light_at(sheet: Sheet, mix: [f32; 9], from: u64) -> [f32; 3] {
+    let luma = sheet.px[sheet.size + from] + BIAS_ROOT
+    let l = luma + sheet.px[from]
+    let m = luma - sheet.px[from]
+    let s = sheet.px[2 * sheet.size + from] + BIAS_ROOT
+    l = l * l * l - BIAS
+    m = m * m * m - BIAS
+    s = s * s * s - BIAS
+    [
+        mix[0] * l + mix[1] * m + mix[2] * s,
+        mix[3] * l + mix[4] * m + mix[5] * s,
+        mix[6] * l + mix[7] * m + mix[8] * s,
+    ]
+}
+
+/// The color of a pixel as JPEG files have them: from Cb, Y and Cr if `ycc`, else red, green and blue.
+@inline
+priv fn plain_color(sheet: Sheet, ycc: bool, from: u64) -> [f32; 3] {
+    let color = [sheet.px[from], sheet.px[sheet.size + from], sheet.px[2 * sheet.size + from]]
+    if !ycc { return color }
+    let y = color[1] + 0.5019608
+    [y + 1.402 * color[2], y - 0.34413629 * color[0] - 0.71413629 * color[2], y + 1.772 * color[0]]
 }
 
 /// Copies a plane of `bits` bits per value into channel `c` of the picture.

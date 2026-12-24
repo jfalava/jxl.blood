@@ -18,8 +18,18 @@ priv struct Frame {
     priv whole: bool,
     priv width: u64,
     priv height: u64,
-    /// How much wider and higher the picture is.
+    /// How much wider and higher to make it, and its size then.
     priv larger: u64,
+    priv shown: (u64, u64),
+    /// Where in the picture it goes, and how. Without layers, it is the whole picture.
+    priv layered: bool,
+    priv x: i64,
+    priv y: i64,
+    priv color: Blending,
+    priv alpha: Blending,
+    priv last: bool,
+    /// Where to keep the picture so far for later frames, if this isn't the last one.
+    priv place: u64,
     /// Whether parts of stored frames get added.
     priv patches: bool,
     /// Whether the frame before has the means of the blocks, and else whether to even them out.
@@ -62,14 +72,16 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
     // Nothing more to say, and blocks with the usual scales and filters.
     let usual = r.read(1) == 1
     let kind = if usual { 0 } else { r.read(2) }
-    r.need(kind != 3)?
+    if kind == 3 { kind = 0 } // like others, but not to be shown before it is whole
     let whole = !usual && r.read(1) == 1
     r.need(whole || kind == 0)?
     let flags = if usual { 0 } else { r.pick([(0, 0), (4, 1), (8, 17), (0, 1 << 32)]) }
     // Not noise, splines, or what comes after them.
     r.need(flags & ~162u64 == 0)?
     let out = Frame {
-        role: .Picture, whole, width: header.width, height: header.height, larger: 1,
+        role: .Picture, whole, width: header.width, height: header.height, larger: 1, shown: (header.width, header.height),
+        layered: false, x: 0, y: 0, last: true, place: 0,
+        color: Blending { mode: .Replace, below: 0, limit: false }, alpha: Blending { mode: .Replace, below: 0, limit: false },
         patches: flags & 2 != 0, means_apart: flags & 32 != 0, even_out: flags & 160 == 0,
         side: GROUP, x_scale: if header.lossy { 3 } else { 2 }, b_scale: 2, ycc: false, thin: false, thinned: [(0, 0); 3], unit: (8, 8),
         passes: [Pass { most: 2, least: 0, late_bits: 0 }], filters: Filters { soften: true, smooth: 2, sigma: 1.0 },
@@ -93,6 +105,7 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
         out.b_scale = r.read(3)
     }
     if kind != 2 { out.passes = read_passes(mut r)? }
+    let partial = false
     if kind == 1 {
         r.expect(2, 0)? // for blocks, not for the means of means
         out.role = .Means
@@ -101,17 +114,28 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
     } else if r.read(1) == 1 {
         // Its own size, and where it goes in the picture.
         let ranges: [(u64, u64); 4] = [(8, 0), (11, 256), (14, 2304), (30, 18_688)]
-        if kind == 0 { r.need(r.pick(ranges) == 0 && r.pick(ranges) == 0)? }
+        if kind == 0 {
+            out.layered = true
+            out.x = unpack_signed(r.pick(ranges).to_u32()).to_i64()
+            out.y = unpack_signed(r.pick(ranges).to_u32()).to_i64()
+        }
         out.width = r.pick(ranges)
         out.height = r.pick(ranges)
         if out.width == 0 || out.height == 0 { fail .Malformed }
-        r.need(kind != 0 || out.width == header.width && out.height == header.height)?
         if out.width > max_pixels / out.height { fail .TooLarge }
+        let (right, bottom) = (out.x + out.width.to_i64(), out.y + out.height.to_i64())
+        partial = out.x > 0 || out.y > 0 || right < header.width.to_i64() || bottom < header.height.to_i64()
+        out.shown = (out.width, out.height)
     }
     if kind == 0 {
-        r.expect(2, 0)? // replaces what is below
-        if header.alpha { r.expect(2, 0)? }
-        r.expect(1, 1)? // last frame
+        out.color = read_blending(header.alpha, partial, mut r)?
+        if header.alpha { out.alpha = read_blending(true, partial, mut r)? }
+        out.layered = out.layered || out.color.mode != .Replace || out.alpha.mode != .Replace
+        out.last = r.read(1) == 1
+        if !out.last {
+            out.place = r.read(2)
+            if out.color.mode == .Replace && !partial { r.expect(1, 0)? } // not stored as X, Y and B
+        }
         out.width = count_for(out.width, out.larger)
         out.height = count_for(out.height, out.larger)
     }
@@ -172,7 +196,7 @@ priv fn read_passes(mut r: BitReader) -> Vec<Pass> fails { DecodeError } {
 
 /// Reads the last fields of a frame header.
 priv fn read_filters(whole: bool, mut r: BitReader) -> Filters fails { DecodeError } {
-    r.expect(2, 0)? // no name
+    for _ in 0..r.pick([(0, 0), (4, 0), (5, 16), (10, 48)]) { let _ = r.read(8) } // its name
     let out = Filters { soften: true, smooth: 2, sigma: 1.0 }
     if r.read(1) == 0 {
         out.soften = r.read(1) == 1

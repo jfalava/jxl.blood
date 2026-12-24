@@ -378,6 +378,61 @@ function cjxl(file, ...options) {
   checkDecoder("a repacked JPEG", file, source, decoded);
 }
 
+// Pictures with layers, which `cjxl` can't make. The first two have seven. They use every way to blend
+// colors and transparency, crops past three edges, all stored places that libjxl's encoder offers, and
+// names. The second is lossy, with one layer at half its size. The third has a layer that is out of view.
+for (const [name, w, h, base64] of [
+  [
+    "lossless layers",
+    44,
+    36,
+      "/woYAVaAlQgAIBVcGFyZHAD8AUsoMd2MvekeVoWH4fJyo6CgoDCegoKCEllCJAKOLmJjsBDOyIzBYuPHNRYiQAIEQQAIuM4lkQEOZ+2xDQB8xvP/QXIkPiAA" +
+      "AgAAgA/EBcHkNAPU+BtqCQiZlo9WA1+jNDW5trPwSYjX/kFd00grbElgPUqkEpbox96Ef2XTHwEIgCRwgAcUIiIAAOQBSygx3Yy96R5WBQUFEyhAcyFEx2AO" +
+      "o4YyxvjzvxABCiAIAkAAkRAAoLNMSkj7fw3VzwESm1CMauJbHLiRvdhE7KSsobu8zHu0zzM5XYxKzZd7Lttjk0GCg8f3OoswluclGnbgvG0zjQtta58SdQGl" +
+      "dkGs7WsatYmAAQiAoEBBBigpFAAABAZLKKO6xXfgs9mMd+vReBTGHyqMR0FBYSwFBQUFBQVHFI1EDUAkohCJUMJuZGuUmJiTI9EZYxhDxjVKCmMYoyo5Arkx" +
+      "MjY2Oio2BjVKirGIEs42QtgqYyRjJOoY5IiICwggMGFTHzArimfImN5c+c5q87cqvVUr6AyChWYt5NXxNm39c59c/Q3WtQcpPK1jKukAAYgAQPiC1GqdaxLw" +
+      "/Cr4jCd76pEzgxl23QMlMEf2AMklXj6o7C2FBXozdueL+9fSWQL5+bizJZM60z9Bk8+dxL6cA4ZmerQt2zvuBKECtW/GFgqg2ZENUz1XYFX8y5aBMoJfNkro" +
+      "AfQCGRSm6u/x+vLsPb1uupHHaxPUm2vflGwKrs2EbjPZwozoepUc1qUSJFH9wYrwbL6tEh5g38ofYIBbWyhQJxkIgSkkLuyFUJaY8lUYHAdyYNXXDqawr5EU" +
+      "EohJGVvzIfJ7kTat7aQR5s9W7YxGCNrFmRSycNxqF3q85gYW7xkkbBYAWmZF8YEACIAAAAELDLcbT2AOLYysjAUkDIQtLK9MDuQujQ4NJAzELaytDOTNDKTt" +
+      "Ta4MhA4tzA3E7E2OLq+lLO0MjQ5ELI+ubA4A8AFLKCI339CgkDD4Xp0ECRKUDCIAAUR7QA1ejB/j50IEGIAgCAABpPgI5ENSswDuBQVBd5oQBP8DzB+Of39/" +
+      "f3x/x37H74fvuO93f/ygDrIP5/+EFroFvW+x4FaunBVMcIUSE89aG/maJc1yaE+xuItSB8ZkltSGdxmANYICCIAIUQAEEEOHAQBoAUsoMd08q8XDQUJBQUlQ" +
+      "AEiNMYyBGExotIEKZIwZZyMAEEAIIIAoCACo3wIA+v9Yyy8rJuz5hHPV/gMABDCH5VU0dWAEnTIlF4AnCycwVUTzXSc58OUVQ6BMAAiADKAAAx4QAACoAUso" +
+      "JdbhVlAwAaBG9XHi/1stBIABCIIAECiq74LKoOPCZRxgRxMAjHoThJCGGITw25b+LCWQGe80s/Uu7tul/WdbXu6a1mZ1+ac3LHk1myX2p1HdpBYUY6smP4MX" +
+      "oTAVxFvIIXq2Mh1ISxoIgJDAggIJAQEAgAJLKDQm/py+VThXQUFBQckFI0QwB6UQIlQr3MIwQoiKkZHaAfsvIEiA20gqAxJESYIwzwFAQbK3AL0IIVl5JEKI" +
+      "LiwysosYKAgrUMAhImJqEQAibPFhwuLZ59cPMtAFPKF3zLIDnqVWElXZ4yXI0aVYSX2e4YwBOE7Ai1VAoTksrYfRWhUdFNw8BCLlX9IvBjOXoUuSx45Jjip3" +
+      "Dfd7HAwJ",
+  ],
+  [
+    "lossy layers",
+    44,
+    36,
+      "/woYAVaAnQBMAKngwuDK5AJ4AtNP8hIKbBvtx4nXDBI/Cs8pKCg4oo0ARCLQKmxsGGPjAIdh6BhjZANHkDFYTnEBEAACTgQABG5kicjZkPhz3+ZGvy6v2ltR" +
+      "LzS3KCGJLqXpKFsA8HfntDe+zP62MeS+Zff3f1zYT5vIdicx/AvsgjwBfFUsw/YoFgcAawqAZw0AYGWQwSZhmauk7JfgurOwrg0AWdetJDEkOTNvmqYBAEwk" +
+      "gQM8oBARCcQB00/yEgpsG+3HidcMEgoKRgBQhw7YtiSUKGPQXQAEAAIC0gDZRrQMzZuFQEv3iL5wv0Q9FfhxxFJh4qB2QZw34NeaSfrKBmBNmDGKPXy/n1BE" +
+      "rPsyFLyCAPSGyAACKUwUgKPsgKoMWNFKEoVGxMFpNABATQQFCjJASaEImAHTT/ISCmwb7ceJ1wwSCgqmgAgl0NPFSBxtxLaNbYyxFwAB4INAQYMpEMykctZE" +
+      "gpdrmWrzMZmzeIuScQX5o+IyIZEjg49tFC4NYoEoTETDIR6KQAJQZAhEiQIQIFYAkVaVJIYkmwwATAQACFhguN14AnNoYWRlLCBhIGxheWVyIHdpdGggYSBu" +
+      "YW1lIG9mIG1vcmUgdGhhbiBmb3J0eS1laWdodCBieXRlcwHsAdNP8hLGZnsuFAwSZoiAI9oYLM/TBUAAADg4KJDHoud7mjjaoNDYB/14pv3HsqWr+rZu9y+f" +
+      "bT6onwb9NwDAV5r092zJ90xPyP4OP5W/rYQcAxHpHIRHSGA8EwkQs3ZZANDJ+LZ2Xn8YRCPIShIJEHf7CxCaRwFsYnoACwBMRIgCIIAYOgwEKAHTT/ISxmZ7" +
+      "LhQMEmYAKNHGIHq5AAgAFwRqC5inOI0lMuv2brQhWTTYDYBFY+vnGAG9jcb8RzahNEFgeKtP4B5Ap9qVJAoNjacDBABMZAAFGPCAAAFoAdNP8hLGZnsuFAwS" +
+      "ZoiAEm0MOk8XAAHggYDOhXWhRaQ9eF9HlCB0eWiSwWr7wAWbb5z+MAFoXbzy3rAbvLnAtHNxKJpyILsQQDCrNcY1FfUCuEaQrSRRSIjXEABMhAQWFEgISAAM" +
+      "AdNP8hLGZnsuFAwSAqBELTlKFwABgHVSBOCByAf4azbBqv8caIXmgwgMAFn5//8B38ED/EAwAcgFAR+APFBJ4ihBNAc=",
+  ],
+  [
+    "a layer left of the picture",
+    30,
+    20,
+      "/wqYQLASCAAgAABkAksosG28bc49BQWFbT3TqqCgoKDkuRgZwXi5lfaxkzF4QAzeEYO3AjVicPxjpWJQGIPJYQxWDqcDZACAmHpjKfF6QyfuNA7FnbgLk1Pi" +
+      "uJJO3MkckjtxdVcnp3xr7sThVp24E249d4ovTdyJAx05cd6io+DgkG6/eCy720dCyO4OzvSyu9NRvexuzXcvuxtJ38tuoHpPwwyBBAiAPKEAAwkiUQAAcABL" +
+      "GIsVANSIMWZmxjuAejjALQsVCG7C5hPmIRAB",
+  ],
+]) {
+  const source = { w, h, channels: 4 };
+  const file = Buffer.from(base64, "base64");
+  const { decoded, problem } = djxl(file, source);
+  check(name, problem);
+  checkDecoder(name, file, source, decoded);
+}
+
 // Files the module's decoder has to refuse, and why.
 {
   const good = convert(module, picture(64, 48).file);

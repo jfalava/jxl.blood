@@ -5,8 +5,8 @@ file and returns a JPEG XL file, as a command-line tool or a WebAssembly module 
 It keeps transparency and color profiles, and turns photos upright. Reading other formats and
 resizing are Blood too, through its `image` package.
 
-There is also a decoder for still pictures. It reads the encoder's own files and nearly all that
-libjxl's `cjxl` makes, lossy or lossless, including the JPEG files it repacks.
+There is also a decoder for still pictures, with or without layers. It reads the encoder's own files
+and nearly all that libjxl's `cjxl` makes, lossy or lossless, including the JPEG files it repacks.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
@@ -113,15 +113,17 @@ without transparency. A 2268x1512 photo at quality 90 appears after 27% of the f
 - Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
   23% larger, and 9% smaller in total.
 - Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
-- The decoder fails with `Unsupported` on animation, layers, previews, CMYK, the HDR curves PQ and HLG,
+- The decoder fails with `Unsupported` on animation, previews, CMYK, the HDR curves PQ and HLG,
   premultiplied transparency, any extra channel but transparency, floating point, and more than 16
   bits.
 - It also refuses lossy files with added noise, splines, blocks above 64x64, a picture stored at a
   quarter or an eighth of its size, a brightness other than the usual 255 nits, or custom filters or
   quantization tables. `cjxl` only makes such files if you ask, for example with
   `--photon_noise_iso`, `--resampling=4`, `--intensity_target` or `--progressive_dc=2`.
-- Of the 27 pictures in libjxl's conformance suite, it reads 13. They are there to cover rare features.
+- Of the 27 pictures in libjxl's conformance suite, it reads 16. They are there to cover rare features.
 - A JPEG that `cjxl` repacked decodes to pixels. Only `djxl` can give you the JPEG file back.
+- The layers of a file can have about 537 million pixels in all, and each counts as at least the whole
+  picture. A small file made to reach that can keep the decoder busy for a minute.
 - Decoded pixels have 8 bits per channel. Files with more get rounded, and gray becomes RGB.
 - The decoder needs the whole file, so it can't show a progressive one early.
 
@@ -134,8 +136,8 @@ node wasm/check.mjs out/jxl.wasm out/bjxl
 ```
 
 The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this
-decoder, natively and in WebAssembly. It also makes files with `cjxl` and decodes those. Lossless
-pixels have to be exact. Lossy ones have to be within 1 of `djxl`'s.
+decoder, natively and in WebAssembly. It also makes files with `cjxl` and decodes those, and three
+files with layers. Lossless pixels have to be exact. Lossy ones have to be within 1 of `djxl`'s.
 
 ## Licence
 

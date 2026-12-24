@@ -1,0 +1,116 @@
+/// Puts frames on top of each other. After libjxl's blending.cc, alpha.cc and stage_blending.cc.
+namespace jxl
+
+/// How the values of a layer go with those below it.
+@derive(Copy, Eq)
+priv enum Mode {
+    Replace,
+    Add,
+    /// As much as the layer is opaque, with what is below showing through.
+    Over,
+    /// Adds as much as the layer is opaque.
+    AddOver,
+    Multiply,
+}
+
+/// What to do with the colors of a layer, or with its transparency.
+@derive(Copy)
+priv struct Blending {
+    priv mode: Mode,
+    /// Which of the four stored pictures is below.
+    priv below: u64,
+    /// Whether to limit what the values below get multiplied with to between 0 and 1.
+    priv limit: bool,
+}
+
+/// A picture as red, green, blue and alpha, from 0 to 1 but for what its frames overshoot. Colors are in
+/// steps like those of bytes, not amounts of light. Without pixels, all are 0.
+priv struct Canvas { priv px: Vec<f32>, priv w: u64, priv h: u64 }
+
+pub fn Canvas.empty() -> Canvas { Canvas { px: [], w: 0, h: 0 } }
+
+priv fn read_blending(alpha: bool, partial: bool, mut r: BitReader) -> Blending fails { DecodeError } {
+    let mode = match r.pick([(0, 0), (0, 1), (0, 2), (2, 3)]) {
+        0 => Mode.Replace,
+        1 => Mode.Add,
+        2 => Mode.Over,
+        3 => Mode.AddOver,
+        4 => Mode.Multiply,
+        _ => fail .Malformed,
+    }
+    let see_through = alpha && (mode == .Over || mode == .AddOver)
+    // Which channel tells how opaque it is.
+    if see_through && r.pick([(0, 0), (0, 1), (0, 2), (3, 3)]) != 0 { fail .Malformed }
+    let limit = (see_through || mode == .Multiply) && r.read(1) == 1
+    let below = if mode != .Replace || partial { r.read(2) } else { 0 }
+    Blending { mode, below, limit }
+}
+
+/// Puts a frame on the stored picture that it goes on. Takes that one if nothing needs it after.
+priv fn put_layer(header: Header, frame: Frame, layer: Canvas, mut stored: Vec<Canvas>) -> Canvas {
+    let (w, h) = (header.width, header.height)
+    let from = frame.color.below
+    let out = if stored[from].px.len() == 0 {
+        Canvas { px: Vec.filled<f32>(4 * w * h, 0.0), w, h }
+    } else if frame.last && frame.alpha.below == from || frame.place == from {
+        std.mem.replace<Canvas>(mut stored[from], Canvas.empty())
+    } else { Canvas { px: stored[from].px.clone(), w, h } }
+    if header.alpha && frame.alpha.below != from {
+        let other = stored[frame.alpha.below]
+        for i in 0..w * h { out.px[i * 4 + 3] = if other.px.len() == 0 { 0.0 } else { other.px[i * 4 + 3] } }
+    }
+
+    let (first, end) = overlap(frame.x, layer.w, w)
+    let (top, bottom) = overlap(frame.y, layer.h, h)
+    // It can be past the left edge, where columns are below 0.
+    if first == end { return out }
+    for y in top..bottom {
+        let to = ((frame.y + y.to_i64()).to_u64() * w + (frame.x + first.to_i64()).to_u64()) * 4
+        for x in first..end { put_pixel(header.alpha, frame, layer.px, (y * layer.w + x) * 4, mut out.px, to + (x - first) * 4) }
+    }
+    out
+}
+
+/// The part of `size` places from `at` on that lies in the first `limit`.
+priv fn overlap(at: i64, size: u64, limit: u64) -> (u64, u64) {
+    let first = std.num.clamp(-at, 0, size.to_i64())
+    (first.to_u64(), std.num.clamp(limit.to_i64() - at, first, size.to_i64()).to_u64())
+}
+
+@inline
+priv fn put_pixel(alpha: bool, frame: Frame, layer: [f32], from: u64, mut out: [f32], to: u64) {
+    let (opaque, below) = (layer[from + 3], out[to + 3])
+    let mode = frame.color.mode
+    let share = if !alpha { 1.0 } else if frame.color.limit { std.num.clamp(opaque, 0.0, 1.0) } else { opaque }
+    let sum = 1.0 - (1.0 - share) * (1.0 - below)
+    for c in 0..3u64 {
+        let (v, old) = (layer[from + c], out[to + c])
+        out[to + c] = match mode {
+            .Replace => v,
+            .Add => old + v,
+            .Over => if !alpha { v } else if sum > 0.0 { (v * share + old * below * (1.0 - share)) / sum } else { 0.0 },
+            .AddOver => old + v * share,
+            .Multiply => old * (if frame.color.limit { std.num.clamp(v, 0.0, 1.0) } else { v }),
+        }
+    }
+    if !alpha { return }
+    let limited = if frame.alpha.limit { std.num.clamp(opaque, 0.0, 1.0) } else { opaque }
+    out[to + 3] = if mode == .Over { sum } else {
+        match frame.alpha.mode {
+            .Replace => opaque,
+            .Add => below + opaque,
+            .Over => 1.0 - (1.0 - limited) * (1.0 - below),
+            .AddOver => below,
+            .Multiply => below * limited,
+        }
+    }
+}
+
+/// Rounds a finished picture to bytes.
+priv fn bytes_of(header: Header, picture: Canvas) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(picture.px.len())
+    for i in 0..picture.px.len() {
+        out.push(if i % 4 == 3 && !header.alpha { 255 } else { (std.num.clamp(picture.px[i], 0.0, 1.0) * 255.0 + 0.5).to_u8() })
+    }
+    out
+}

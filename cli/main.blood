@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.IoError { path, .. } => complain("bjxl: can't read or write $path", 1),
         std.Malformed { .. } => complain(USAGE, 2),
         std.Overflow { .. } => complain(USAGE, 2),
-        jxl.DecodeError.Unsupported => complain("bjxl: ${a[0]} has something bjxl can't read, such as animation or layers", 1),
+        jxl.DecodeError.Unsupported => complain("bjxl: ${a[0]} has something bjxl can't read, such as animation or noise", 1),
         jxl.Error.BadSize => complain("bjxl: the image is larger than 65,535 pixels on a side", 1),
         jxl.Error.BadDistance => complain(USAGE, 2),
         jxl.DecodeError.Malformed | jxl.DecodeError.TooLarge => complain("bjxl: can't decode ${a[0]}", 1),

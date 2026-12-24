@@ -8,7 +8,7 @@ const CONVERT_FAILURES = {
 /** Statuses `jxl_probe` and `jxl_decode` return instead of a length. */
 const DECODE_FAILURES = {
   "-1": "the file is damaged, or isn't a JPEG XL file",
-  "-2": "the file has something this decoder can't read, such as animation or layers",
+  "-2": "the file has something this decoder can't read, such as animation or noise",
   "-3": "the picture has more than maxPixels pixels",
 };
 
@@ -61,7 +61,7 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxBytes = 32
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
  * @param {{ maxPixels?: number }} [options] Decoding takes 20 to 35 bytes of memory per
- *   pixel.
+ *   pixel, and up to about 100 if the file has layers.
  * @returns {{ width: number, height: number, rgba: Uint8ClampedArray, icc: Uint8Array }}
  */
 export function decode(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
