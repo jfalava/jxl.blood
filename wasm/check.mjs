@@ -912,20 +912,31 @@ for (const [name, w, h, base64] of [
   check("an animated PNG file", !(loops === 7 && right) && "has other frames");
 
   // `cjxl` stores the means of the blocks of a smaller frame as if it were as large as the picture.
-  const [wide, part] = [picture(300, 280), picture(120, 100)];
-  const moving = Buffer.concat([
-    wide.file.subarray(0, 33), chunk("acTL", u32(2, 0)), control(0, [300, 280, 0, 0], 0), chunk("IDAT", data(wide.file)),
-    control(1, [120, 100, 101, 87], 0), chunk("fdAT", Buffer.concat([u32(2), data(part.file)])), chunk("IEND", Buffer.alloc(0)),
-  ]);
-  const both = decodeFrames(module, cjxl(moving, "--progressive_dc=1")).frames;
+  // This file is from version 0.13, because 0.11 can fail to make one.
+  const [wide, part] = [picture(60, 50), picture(24, 20)];
+  const moving = Buffer.from(
+      "/wqIIcEAcgIKAAAAIAMAMABQAFBKKLBt+KUDenE0wNCEBhhwKKVynoGGYrATxTAGXGh9ApwIoLZ44E6yc6wC0Aq1CMOsae7mrAKEd7rziBhFmDxXuF8+JCdeApY6gOLi" +
+      "yNCBKGHTsSq3gcpTrCHUr0cveisUzSJTsFFBosut7sfBN+DXZVBGvZMvVY/tmcyiEpHU1ZajUgtFaB5KozxqBkyLvW2WcM1Mgt9hWvO/pt0vbYYQCgIIVtdMm5UQlrXi" +
+      "32mxrB6nqqR2LdDGFFxBQV8NgDNgBeDDBFNGKADcBrWf4CWJUAqkwBl2S7GRMcKR3sSAmwVAQ0EIbQ5zwM/BFgVrBfdlo6SEQIy5GrUqF6Rmqn6AaJs6lhMH8H8BIGFs" +
+      "7B5JyoQUSAHciuQd8/KY8//3ewHAV2exQyH+LrJB+4BQRu0RkY06Lv/xKXIBdjF5upO1YCObvwEInrI4qd7rWm46WMDoUPbsVxYw32/xKr+rwDU8TVgg0vn/jHW5PfIQ" +
+      "lI8FCZQJXhJjbO/di1BkYBUUsz3juVPuBWT+iLFg8ImwXsThiDsc/z1ta399ztN30VTtHs0aGt37rBXqOKyAwzCr1NgHb9H87X19s/3yv5xDjbi1xxnFEfcsgj7boJvB" +
+      "44OHQT/DYPFWIdLScxsX0yCSLXBe9pu+eir9JSDGkqNULK18Jnl9mEgHoxBqYKJkWbmo8zSPEiGQtXzXYclGWPufy6DN/pnUc0Dkb9lLAmId1OuxRo+R/DviFGKR1vw8" +
+      "nJPe9n/5LPloVj/MvKJuaFP6xAIQUyBNvCNrOv/5H2YdrBSdaw9YcRDdiYfG01/3dawV79GhF/KrfpAJWPsp2MIBUQy/r50ojLos49BsOoS5lzhAPAAKAAAAtAEAMABQ" +
+      "AFBKKLBt+KUDenE0wNCEBhhwBMhSr6zOOTd1fZHDGWV8Pa2ZEyfCy75jJx8ldRBQ0lMOVfJo0pMg0VJ30u82XNOnT1cPDQ2tcLTbbZfD4VihV0qRA+IG3IGHQN2AdyaT" +
+      "KeQknbX+3SQB4MNEVBABAwpTJgoAZAO1n+AliVAKSSQC5+0V4A8ch38Ax/FqBIwohetVSIE02G05c3eTd4wx5sQ4aJETAAySofUVd2/yGxEaf6hS/HPoRwdKt6TN5veJ" +
+      "HjRxW+wZfmDmriffJ0FWvvxMxdYjtH9b6W+1MNocUUSDAwtFUMIUCGDZsWoBaT2m3X0k1hmVgGdENMQfQCBK5EN1fan4H4GlIMdsyEsuHO6vgXQH7g2vKzCmWqeTQe3D" +
+      "waJCFnvnXcE5BKGZX/35ZpFyaxpvuAMyrAFB1t8J/fF9L+s3N2Vnjdhndy9XQG8A",
+    "base64",
+  );
+  const both = decodeFrames(module, moving).frames;
   let off = 0;
   both[1].rgba.forEach((v, k) => {
-    const [x, y, c] = [(k >> 2) % 300, Math.floor((k >> 2) / 300), k % 4];
-    const inside = x >= 101 && x < 221 && y >= 87 && y < 187;
-    const from = inside ? part.pixels[((y - 87) * 120 + x - 101) * 3 + c] : wide.pixels[(y * 300 + x) * 3 + c];
+    const [x, y, c] = [(k >> 2) % 60, Math.floor((k >> 2) / 60), k % 4];
+    const inside = x >= 21 && x < 45 && y >= 17 && y < 37;
+    const from = inside ? part.pixels[((y - 17) * 24 + x - 21) * 3 + c] : wide.pixels[(y * 60 + x) * 3 + c];
     if (c < 3) off += (v - from) ** 2;
   });
-  const score = 10 * Math.log10(255 ** 2 / (off / (300 * 280 * 3)));
+  const score = 10 * Math.log10(255 ** 2 / (off / (60 * 50 * 3)));
   check("a smaller frame with its means apart", !(both.length === 2 && score > 30) && `${score.toFixed(1)} dB`);
 }
 
