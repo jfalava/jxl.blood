@@ -279,6 +279,31 @@ for (const [w, h] of SIZES) {
   check("a lossless file without its last byte in wasm", !right && "other pixels");
 }
 
+// Transparent pictures show whole while they load, too. Up to 2048 pixels on a side the coarse transparency comes
+// before all groups, and above with the block means. Without halving it, djxl leaves everything clear at first.
+for (const [w, h] of [[800, 600], [2100, 300]]) {
+  const source = picture(w, h, { clear: true, texture: 40 });
+  const name = `${w}x${h} with alpha`;
+  const file = convert(module, source.file);
+  const { decoded, problem } = decode(file, source);
+  const kept = decoded && psnr(source, decoded, { c0: 3, c1: 4 }) === Infinity;
+  check(name, problem ?? (!kept && "alpha changed"));
+  checkDecoder(name, file, source, decoded);
+  for (const share of [0.3, 0.6]) {
+    const part = file.subarray(0, file.length * share);
+    const { decoded, problem } = djxl(part, source, "--allow_partial_files");
+    const score = decoded ? psnr(source, decoded, { c0: 3, c1: 4 }) : 0;
+    const shown = decodePart(module, part);
+    const off = decoded && shown ? shown.rgba.reduce((most, v, i) => Math.max(most, Math.abs(v - decoded[i])), 0) : 255;
+    check(`${share * 100}% of ${name}`, problem ?? (score < 30 ? `alpha scores ${score.toFixed(1)} dB, expected 30` : off > 1 && `${off} off djxl's in wasm`));
+  }
+
+  const deep = new Uint16Array(w * h * 4);
+  for (let i = 0; i < deep.length; i++) deep[i] = i % 4 === 3 ? Math.min(65535, source.pixels[i] * 256 + (i % 251)) : source.pixels[i] * 257;
+  const back = decodeInWasm(module, encode(module, deep, w, h), { bits: 16 }).rgba;
+  check(`${name} of 16 bits`, back.some((v, i) => i % 4 === 3 && v !== deep[i]) && "alpha changed");
+}
+
 // Rings of pure blue on black. They score 32.5 dB. With blue hardly predicted from the brightness they score
 // 26.6 dB, and with their edges in transforms of several blocks 25.0.
 {

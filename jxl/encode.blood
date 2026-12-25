@@ -28,9 +28,10 @@ pub fn distance_for_quality(quality: f32) -> f32 {
 /// Display P3 or Adobe RGB, and read pixels with any other profile as sRGB.
 ///
 /// `distance` is the visual error to aim for: 1 is hard to notice, higher is smaller, and 0 keeps
-/// every pixel exact. So does any distance when the exact file is smaller, as for many screenshots. Alpha is always exact, and left out when every pixel is opaque. Above 256
-/// pixels on a side, a partly loaded lossy file without alpha shows the whole picture: blurred,
-/// then coarse, then final.
+/// every pixel exact. So does any distance when the exact file is smaller, as for many screenshots. Alpha is
+/// always exact, and left out when every pixel is opaque. Above 256 pixels on a side, a partly loaded lossy
+/// file shows the whole picture: blurred, then coarse, then final. With alpha, it does above 262,144 pixels
+/// in all.
 pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
     encode_any<u8>(rgba, width, height, distance, icc, .None)?
 }
@@ -262,11 +263,10 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
-    // With alpha, two passes would show nothing until the second: libjxl draws no preview once
-    // alpha is complete, and an invisible one before.
     let grouped = w > GROUP || h > GROUP
+    let shades: Option<Shades> = if alpha && turn is .None && w * h > SOON_LOADED && std.num.min(w, h) >= LEAST_HALVED { .Some(new_shades<T>(rgba, w, h)) } else { .None }
     let ac: Vec<Vec<Vec<u32>>> = [[]]
-    if grouped && !alpha { ac.push([]) }
+    if shades is .Some(_) || grouped && !alpha { ac.push([]) }
     for i in 0..group_count(plan) {
         move_to(plan, i, mut g)
         if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
@@ -277,15 +277,35 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         code_group(g, weights, orders, p, mut plan, mut ac)
     }
 
-    let (dc, weighted) = dc_streams(plan)
-    let dc_codes = codes_for(dc, 45)
+    // Transparency of all groups, for the global section and those of the means, then per pass.
+    let across = (w + GROUP - 1) / GROUP
+    let first: Vec<u32> = []
+    let coarse: Vec<Vec<u32>> = []
+    let fine: Vec<Vec<Vec<u32>>> = []
+    if shades is .Some(s) {
+        first = s.first_tokens()
+        let dc_across = count_for(w, GROUP * 8)
+        for i in 0..dc_across * count_for(h, GROUP * 8) {
+            coarse.push(s.square_tokens(i % dc_across * GROUP * 8, i / dc_across * GROUP * 8, GROUP * 8, HALVINGS, 3))
+        }
+        for (most, least) in [(2u64, 1u64), (0u64, 0u64)] {
+            let streams: Vec<Vec<u32>> = []
+            for k in 0..ac[0].len() { streams.push(s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, most, least)) }
+            fine.push(move streams)
+        }
+    }
+    let (dc, weighted) = dc_streams(plan, coarse)
+    let dc_codes = if shades is .Some(_) { codes_with_alpha(dc, first, fine) } else { codes_for(dc, MEANS_CONTEXTS) }
     let ac_codes: Vec<Codes> = []
     for streams in mut ac { ac_codes.push(narrow(mut streams, AC_CONTEXTS, 20)) }
     let sections: Vec<BitWriter> = []
     let global = BitWriter.new()
     if parts is .Some(found) { found.write_places(alpha, mut global) }
-    write_dc_global(p, dc.len(), weighted, dc_codes, mut global)
-    if alpha {
+    write_dc_global(p, dc.len(), weighted, dc_codes, shades, mut global)
+    if shades is .Some(_) {
+        write_halvings(mut global)
+        write_ans(first, dc_codes.codes, dc_codes.cluster, mut global)
+    } else if alpha {
         if grouped { write_empty(mut global) } else { write_alpha<T>(rgba, w, h, 0, 0, mut global) }
     }
     sections.push(move global)
@@ -295,15 +315,20 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         for k in 0..ac[n].len() {
             let s = BitWriter.new()
             write_ans(ac[n][k], ac_codes[n].codes, identity(256), mut s)
-            if alpha && grouped {
-                let across = (w + GROUP - 1) / GROUP
+            if shades is .Some(_) {
+                // Without any pixels, not even a header follows.
+                if fine[n][k].len() > 0 {
+                    s.write(4, 3) // shared tree, default weights, no transforms
+                    write_ans(fine[n][k], dc_codes.codes, dc_codes.cluster, mut s)
+                }
+            } else if alpha && grouped {
                 write_alpha<T>(rgba, w, h, k % across, k / across, mut s)
             }
             sections.push(move s)
         }
     }
 
-    write_lossy_header(p, ac.len(), alpha, parts is .Some(_), turn, mut out)
+    write_lossy_header(p, ac.len(), alpha, shades is .Some(_), parts is .Some(_), turn, mut out)
     write_sections(move sections, mut out)
 }
 
@@ -323,6 +348,24 @@ priv fn codes_for(sections: Vec<Vec<u32>>, contexts: u64) -> Codes {
     let histograms = Vec.filled<Histogram>(contexts, no_counts())
     for tokens in sections { count_tokens(tokens, mut histograms) }
     build_codes(mut histograms)
+}
+
+/// The same for the tokens of DC groups, and those of transparency. The two kinds don't share codes.
+priv fn codes_with_alpha(dc: Vec<Vec<u32>>, first: Vec<u32>, fine: Vec<Vec<Vec<u32>>>) -> Codes {
+    let histograms = Vec.filled<Histogram>(ALL_DC_CONTEXTS, no_counts())
+    for tokens in dc { count_tokens(tokens, mut histograms) }
+    count_tokens(first, mut histograms)
+    for streams in fine {
+        for tokens in streams { count_tokens(tokens, mut histograms) }
+    }
+    let others = histograms[MEANS_CONTEXTS..].to_vec()
+    let kept = histograms[..MEANS_CONTEXTS].to_vec()
+    let out = build_codes(mut kept)
+    let more = build_codes(mut others)
+    let count = out.codes.len().to_u8()
+    for c in more.cluster { out.cluster.push(c + count) }
+    for c in more.codes { out.codes.push(c.clone()) }
+    out
 }
 
 /// Groups the contexts of AC tokens that are alike, and replaces them by the number of their group. The value
@@ -431,7 +474,7 @@ priv fn write_depth(deep: bool, mut w: BitWriter) {
     if deep { w.write(6, 15) }
 }
 
-priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, turn: Option<Turn>, mut w: BitWriter) {
+priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, early: bool, parts: bool, turn: Option<Turn>, mut w: BitWriter) {
     w.write(1, 0) // frame header with explicit fields
     w.write(2, 0) // regular frame
     w.write(1, 0) // VarDCT
@@ -443,8 +486,12 @@ priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, tur
     w.write(3, 2) // B as finely as usual
     w.write(2, passes - 1)
     if passes == 2 {
-        w.write(2, 0) // neither marked as enough for a smaller picture
+        w.write(2, if early { 1 } else { 0 }) // whether one is marked as enough for a smaller picture
         w.write(2, LATE_BITS.to_u64())
+        if early {
+            w.write(2, 1) // of half the size, whose transparency it has
+            w.write(2, 0) // the first
+        }
     }
     write_frame_end(p.epf_iters, p.blur, alpha, turn, mut w)
 }
@@ -541,14 +588,14 @@ priv fn write_sizes(sections: Vec<BitWriter>, mut w: BitWriter) {
     w.align()
 }
 
-priv fn write_dc_global(p: Params, dc_groups: u64, weighted: bool, codes: Codes, mut w: BitWriter) {
+priv fn write_dc_global(p: Params, dc_groups: u64, weighted: bool, codes: Codes, shades: Option<Shades>, mut w: BitWriter) {
     w.write(1, 1) // default DC weights
     write_scales(p.global_scale.to_u64(), p.quant_dc.to_u64(), mut w)
     w.write(1, 0) // own block contexts
     w.write(16, 0) // that depend on neither DC nor quantization
     write_context_map(BLOCK_KINDS, mut w)
     w.write(1, 1) // default chroma from luma
-    write_dc_tree(dc_groups, weighted, codes, mut w)
+    write_dc_tree(dc_groups, weighted, codes, shades, mut w)
 }
 
 /// How finely all coefficients are quantized, and the means.
@@ -582,7 +629,7 @@ priv fn write_scales(scale: u64, quant_dc: u64, mut w: BitWriter) {
 
 /// The fixed tree that picks a context for each DC and metadata value, and its codes. Block means go by
 /// their gradient unless `weighted`.
-priv fn write_dc_tree(dc_groups: u64, weighted: bool, codes: Codes, mut w: BitWriter) {
+priv fn write_dc_tree(dc_groups: u64, weighted: bool, codes: Codes, shades: Option<Shades>, mut w: BitWriter) {
     let tokens: Vec<u32> = []
     for i in 0..TREE_VALUES.len() {
         let value = if i == 1 { pack_signed(1 + dc_groups.to_i32()) } else { TREE_VALUES[i] }
@@ -590,10 +637,16 @@ priv fn write_dc_tree(dc_groups: u64, weighted: bool, codes: Codes, mut w: BitWr
         if !weighted && TREE_CONTEXTS[i] == 2 && value == WEIGHTED { value = GRADIENT }
         tokens.push(word(TREE_CONTEXTS[i].to_u32(), value))
     }
+    let contexts = identity(MEANS_CONTEXTS)
+    if shades is .Some(s) {
+        let (more, all) = s.tree(tokens, dc_groups)
+        tokens = more
+        contexts = all
+    }
     w.write(1, 1) // has a tree
     write_tree(tokens, mut w)
     w.write(1, 0) // no LZ77
-    write_codes(codes, identity(45), mut w)
+    write_codes(codes, contexts, mut w)
 }
 
 priv fn identity(n: u64) -> Vec<u8> {
@@ -657,9 +710,10 @@ priv fn code_sloped(p: Plane, context_of: [u32; 1024], mut tokens: Vec<u32>) {
 }
 
 /// The tokens of all DC groups, and whether block means go by the weighted prediction. Their gradient is better
-/// for drawings, and the other for most photos.
-priv fn dc_streams(plan: Plan) -> (Vec<Vec<u32>>, bool) {
+/// for drawings, and the other for most photos. `alpha` holds the tokens of transparency for each group, if any.
+priv fn dc_streams(plan: Plan, alpha: Vec<Vec<u32>>) -> (Vec<Vec<u32>>, bool) {
     let across = count_for(plan.bw, DC_SIDE)
+    let none: Vec<u32> = []
     let best: Vec<Vec<u32>> = []
     let least = std.f64.MAX
     let choice = false
@@ -667,11 +721,11 @@ priv fn dc_streams(plan: Plan) -> (Vec<Vec<u32>>, bool) {
         let streams: Vec<Vec<u32>> = []
         let all: Vec<u32> = []
         for i in 0..across * count_for(plan.bh, DC_SIDE) {
-            let tokens = dc_tokens(plan, i % across * DC_SIDE, i / across * DC_SIDE, weighted)
+            let tokens = dc_tokens(plan, i % across * DC_SIDE, i / across * DC_SIDE, weighted, if i < alpha.len() { alpha[i][..] } else { none[..] })
             all.append_copy(tokens)
             streams.push(move tokens)
         }
-        let size = size_of(all, 45)
+        let size = size_of(all, ALL_DC_CONTEXTS)
         if size < least {
             least = size
             best = move streams
@@ -682,7 +736,7 @@ priv fn dc_streams(plan: Plan) -> (Vec<Vec<u32>>, bool) {
 }
 
 /// Tokens of one DC group: block means, chroma factors, shapes, quantization, filter strength.
-priv fn dc_tokens(plan: Plan, bx: u64, by: u64, weighted: bool) -> Vec<u32> {
+priv fn dc_tokens(plan: Plan, bx: u64, by: u64, weighted: bool, alpha: [u32]) -> Vec<u32> {
     let w = std.num.min(DC_SIDE, plan.bw - bx)
     let h = std.num.min(DC_SIDE, plan.bh - by)
     let blocks = plan.bw * plan.bh
@@ -698,6 +752,10 @@ priv fn dc_tokens(plan: Plan, bx: u64, by: u64, weighted: bool) -> Vec<u32> {
             means.px.append_copy(plan.dc[at..at + means.w].to_vec())
         }
         if weighted { code_weighted(means, steps, 0, MEAN_CONTEXTS, mut tokens) } else { code_sloped(means, contexts_by(steps, MEAN_CONTEXTS), mut tokens) }
+    }
+    if alpha.len() > 0 {
+        tokens.push(word(RAW + 4, 3))
+        for t in alpha { tokens.push(t) }
     }
 
     let firsts: Vec<u64> = []

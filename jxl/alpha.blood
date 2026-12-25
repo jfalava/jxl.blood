@@ -1,0 +1,321 @@
+/// Transparency of lossy pictures that shows up while they load. It is halved three times in width and in
+/// height, without losing anything: what is left comes with the means of the blocks, and the details in the
+/// passes. Decoders only draw it early if it was halved, as otherwise groups have it all or not at all.
+/// After libjxl's modular/transform/squeeze.cc.
+namespace jxl
+
+priv const HALVINGS: u64 = 6
+/// Shorter sides than this run out of pixels to halve.
+priv const LEAST_HALVED: u64 = 8
+/// Pictures of up to this many pixels load too soon for a preview, which would make them 7 to 11% larger.
+priv const SOON_LOADED: u64 = 512 * 512
+
+/// The contexts of transparency follow those of block means and metadata. First those of what is left after
+/// halving, by how far off the last predictions were, then those of what the halvings lost.
+priv const MEANS_CONTEXTS: u64 = 45
+priv const LEFT_CONTEXTS: u64 = 10
+priv const LOST_CONTEXTS: u64 = 49
+priv const ALL_DC_CONTEXTS: u64 = 104
+
+/// More properties a tree can split on: how the pixels around differ from each other.
+priv const CORNER_TOP: u32 = 11
+priv const TOP_RIGHT: u32 = 12
+priv const TOP_FURTHER: u32 = 13
+priv const LEFT_FURTHER: u32 = 14
+
+/// A node of a tree to write, as its values are spelled: the property plus one and the split point, or 0 and
+/// the four values of a leaf.
+@derive(Copy)
+priv struct Twig { priv values: [u32; 5], priv high: u64, priv low: u64, priv context: u8 }
+
+/// Channels after halving, coarse ones first, and how many times each was halved both ways.
+pub struct Shades {
+    priv channels: Vec<Plane>,
+    priv halved: Vec<(u64, u64)>,
+    /// How many of them, at the start, are small enough to come before all groups.
+    priv small: u64,
+    /// What the tree that picks contexts has for values that the halvings lost.
+    priv twigs: Vec<Twig>,
+    priv root: u64,
+    priv shift: u32,
+}
+
+/// Halves the transparency of a picture.
+priv fn new_shades<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Shades {
+    let px = Vec.with_capacity<i32>(w * h)
+    for i in 0..w * h { px.push(Sample.level<T>(rgba[i * 4 + 3]).to_i32()) }
+    let left = Plane { w, h, px: move px }
+    let lost: Vec<Plane> = []
+    let halved: Vec<(u64, u64)> = []
+    let (across, down) = (0u64, 0u64)
+    for i in 0..HALVINGS {
+        let width = i % 2 == 1
+        if width { across += 1 } else { down += 1 }
+        let (half, rest) = halve(left, width)
+        left = move half
+        lost.push(move rest)
+        halved.push((across, down))
+    }
+    let channels: Vec<Plane> = [move left]
+    let places: Vec<(u64, u64)> = [(across, down)]
+    for back in 1..HALVINGS + 1 {
+        let blank = Plane { w: 0, h: 0, px: [] }
+        channels.push(std.mem.replace<Plane>(mut lost[HALVINGS - back], move blank))
+        places.push(halved[HALVINGS - back])
+    }
+    let small: u64 = 0
+    while small < channels.len() && channels[small].w <= GROUP && channels[small].h <= GROUP { small += 1 }
+    let shift: u32 = if is_deep<T>() { 8 } else { 0 }
+    let twigs: Vec<Twig> = []
+    let root = lost_twigs(shift, mut twigs)
+    Shades { channels: move channels, halved: move places, small, twigs: move twigs, root, shift }
+}
+
+/// The means of every two values in a row or, if not `width`, in a column, and how much more than expected the
+/// first is than the second. [[widen]] and [[heighten]] undo it.
+priv fn halve(p: Plane, width: bool) -> (Plane, Plane) {
+    let (step, w, h) = if width { (1u64, (p.w + 1) / 2, p.h) } else { (p.w, p.w, (p.h + 1) / 2) }
+    let (rest_w, rest_h) = if width { (p.w / 2, p.h) } else { (p.w, p.h / 2) }
+    let means = Vec.with_capacity<i32>(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let at = if width { y * p.w + 2 * x } else { 2 * y * p.w + x }
+            let first = p.px[at]
+            if x < rest_w && y < rest_h {
+                let second = p.px[at + step]
+                means.push((first + second + (if first > second { 1 } else { 0 })) >> 1)
+            } else {
+                means.push(first)
+            }
+        }
+    }
+    let rest = Vec.with_capacity<i32>(rest_w * rest_h)
+    let next = if width { 1 } else { w }
+    for y in 0..rest_h {
+        for x in 0..rest_w {
+            let at = if width { y * p.w + 2 * x } else { 2 * y * p.w + x }
+            let i = y * w + x
+            let (n, count) = if width { (x, w) } else { (y, h) }
+            let mean = means[i].to_i64()
+            let before = if n > 0 { p.px[at - step].to_i64() } else { mean }
+            let after = if n + 1 < count { means[i + next].to_i64() } else { mean }
+            rest.push((p.px[at].to_i64() - p.px[at + step].to_i64() - likely_difference(before, mean, after)).to_i32())
+        }
+    }
+    (Plane { w, h, px: move means }, Plane { w: rest_w, h: rest_h, px: move rest })
+}
+
+/// The tokens of all channels that come before the groups.
+pub fn Shades.first_tokens(s: Shades) -> Vec<u32> {
+    let tokens: Vec<u32> = []
+    for i in 0..s.small { s.code(i, 0, 0, s.channels[i].w, s.channels[i].h, mut tokens) }
+    tokens
+}
+
+/// The tokens of one square of the picture, of channels that were halved both ways between `least` and `most`
+/// times. The other side of [[read_squares]].
+pub fn Shades.square_tokens(s: Shades, x: u64, y: u64, side: u64, most: u64, least: u64) -> Vec<u32> {
+    let tokens: Vec<u32> = []
+    for i in s.small..s.channels.len() {
+        let (across, down) = s.halved[i]
+        let halvings = std.num.min(across, down)
+        if halvings < least || halvings > most { continue }
+        let (x0, y0) = (x >> across, y >> down)
+        let c = s.channels[i]
+        if x0 >= c.w || y0 >= c.h { continue }
+        s.code(i, x0, y0, std.num.min(side >> across, c.w - x0), std.num.min(side >> down, c.h - y0), mut tokens)
+    }
+    tokens
+}
+
+/// Appends the tokens of a part of a channel.
+priv fn Shades.code(s: Shades, i: u64, x0: u64, y0: u64, w: u64, h: u64, mut tokens: Vec<u32>) {
+    let px = Vec.with_capacity<i32>(w * h)
+    let from = s.channels[i]
+    for y in y0..y0 + h {
+        for v in from.px[y * from.w + x0..y * from.w + x0 + w] { px.push(v) }
+    }
+    let p = Plane { w, h, px: move px }
+    if i == 0 {
+        let contexts: Vec<u32> = []
+        for k in 0..LEFT_CONTEXTS { contexts.push((MEANS_CONTEXTS + k).to_u32()) }
+        code_weighted(p, left_steps(), s.shift, contexts, mut tokens)
+        return
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * w + x
+            let left: i32 = if x > 0 { p.px[at - 1] } else if y > 0 { p.px[at - w] } else { 0 }
+            let top = if y > 0 { p.px[at - w] } else { left }
+            let corner = if x > 0 && y > 0 { p.px[at - w - 1] } else { left }
+            let right = if x + 1 < w && y > 0 { p.px[at - w + 1] } else { top }
+            let further_up = if y > 1 { p.px[at - 2 * w] } else { top }
+            let further_left = if x > 1 { p.px[at - 2] } else { left }
+            let n = s.root
+            while s.twigs[n].values[0] > 0 {
+                let t = s.twigs[n]
+                let v = match t.values[0] - 1 {
+                    TOP => top,
+                    LEFT => left,
+                    CORNER_TOP => corner - top,
+                    TOP_RIGHT => top - right,
+                    TOP_FURTHER => top - further_up,
+                    _ => left - further_left,
+                }
+                n = if v > unpack_signed(t.values[1]) { t.high } else { t.low }
+            }
+            tokens.push(word(s.twigs[n].context.to_u32(), pack_signed(p.px[at])))
+        }
+    }
+}
+
+/// Every fourth of `ERROR_STEPS`.
+priv fn left_steps() -> Vec<i32> {
+    let steps: Vec<i32> = []
+    for i in 0..ERROR_STEPS.len() {
+        if i % 4 == 0 { steps.push(ERROR_STEPS[i]) }
+    }
+    steps
+}
+
+/// Writes how the transparency was halved, before the tokens that come first.
+priv fn write_halvings(mut w: BitWriter) {
+    w.write(1, 1) // shared tree
+    w.write(1, 1) // default weights
+    w.write(2, 1) // one transform
+    w.write(2, 2) // halving
+    w.write(2, 1)
+    w.write(4, HALVINGS - 1)
+    for i in 0..HALVINGS {
+        w.write(1, i % 2) // whether of the width
+        w.write(1, 1) // what is lost goes right after
+        w.write(5, 0) // from the first channel
+        w.write(2, 0) // which is the only one
+    }
+}
+
+priv fn add_leaf(context: u64, predictor: u32, mut twigs: Vec<Twig>) -> u64 {
+    twigs.push(Twig { values: [0, predictor, 0, 0, 0], high: 0, low: 0, context: context.to_u8() })
+    twigs.len() - 1
+}
+
+/// Adds nodes that go to `nodes[n]` for values of a property above `n` of `limits`.
+priv fn add_splits(property: u32, limits: [i32], nodes: [u64], mut twigs: Vec<Twig>) -> u64 {
+    if limits.len() == 0 { return nodes[0] }
+    let mid = limits.len() / 2
+    let high = add_splits(property, limits[mid + 1..], nodes[mid + 1..], mut twigs)
+    let low = add_splits(property, limits[..mid], nodes[..mid + 1], mut twigs)
+    twigs.push(Twig { values: [property + 1, pack_signed(limits[mid]), 0, 0, 0], high, low, context: 0 })
+    twigs.len() - 1
+}
+
+/// Adds the nodes for values that the halvings lost, which are mostly 0. What counts is whether those around
+/// are too, and otherwise their sign and size.
+priv fn lost_twigs(shift: u32, mut twigs: Vec<Twig>) -> u64 {
+    let next = MEANS_CONTEXTS + LEFT_CONTEXTS
+    let unit = 1i32 << shift.to_i32()
+    let quiet = add_leaf(next, ZERO, mut twigs)
+    next += 1
+    for property in [TOP_FURTHER, CORNER_TOP, LEFT_FURTHER, TOP_RIGHT] {
+        let below = add_leaf(next, ZERO, mut twigs)
+        let above = add_leaf(next + 1, ZERO, mut twigs)
+        next += 2
+        quiet = add_splits(property, [-1, 0], [below, quiet, above], mut twigs)
+    }
+    let by_top: Vec<u64> = []
+    for i in 0..7u64 {
+        if i == 3 {
+            by_top.push(quiet)
+        } else {
+            by_top.push(add_leaf(next, ZERO, mut twigs))
+            next += 1
+        }
+    }
+    let sides: Vec<u64> = []
+    for side in 0..2u64 {
+        let nodes: Vec<u64> = []
+        for i in 0..5u64 {
+            let sizes: Vec<u64> = []
+            for _ in 0..(if i == 2 { 3u64 } else { 2 }) {
+                if i == 2 {
+                    let leaves: Vec<u64> = []
+                    for k in 0..3u64 { leaves.push(add_leaf(next + k, ZERO, mut twigs)) }
+                    next += 3
+                    sizes.push(add_splits(TOP_RIGHT, [-1, 0], leaves, mut twigs))
+                } else {
+                    sizes.push(add_leaf(next, ZERO, mut twigs))
+                    next += 1
+                }
+            }
+            let limits: Vec<i32> = if i == 2 {
+                if side == 0 { [-32 * unit - 1, -4 * unit - 1] } else { [4 * unit, 32 * unit] }
+            } else {
+                if side == 0 { [-16 * unit - 1] } else { [16 * unit] }
+            }
+            nodes.push(add_splits(LEFT, limits, sizes, mut twigs))
+        }
+        sides.push(add_splits(TOP, [-16 * unit - 1, -1, 0, 16 * unit], nodes, mut twigs))
+    }
+    let zero = add_splits(TOP, [-32 * unit - 1, -4 * unit - 1, -1, 0, 4 * unit, 32 * unit], by_top, mut twigs)
+    add_splits(LEFT, [-1, 0], [sides[0], zero, sides[1]], mut twigs)
+}
+
+/// The tree for a frame with halved transparency, as tokens, and the contexts of its leaves in order. `fixed`
+/// spells the tree for everything else, whose root tells block means from metadata.
+pub fn Shades.tree(s: Shades, fixed: Vec<u32>, dc_groups: u64) -> (Vec<u32>, Vec<u8>) {
+    let twigs: Vec<Twig> = []
+    let next: u64 = 1
+    let leaves: u8 = 0
+    let at: u64 = 0
+    while at < fixed.len() {
+        let t = Twig { values: [0u32; 5], high: 0, low: 0, context: 0 }
+        let inner = (fixed[at] & 0xff_ffff) > 0
+        let count: u64 = if inner { 2 } else { 5 }
+        for i in 0..count { t.values[i] = fixed[at + i] & 0xff_ffff }
+        at += count
+        if inner {
+            t.high = next
+            t.low = next + 1
+            next += 2
+        } else {
+            t.context = leaves
+            leaves += 1
+        }
+        twigs.push(t)
+    }
+    let lost = lost_twigs(s.shift, mut twigs)
+    let coarse_lost = lost_twigs(s.shift, mut twigs)
+    let steps: Vec<i32> = []
+    for step in left_steps() { steps.push(step << s.shift.to_i32()) }
+    let nodes: Vec<u64> = []
+    for i in 0..LEFT_CONTEXTS { nodes.push(add_leaf(MEANS_CONTEXTS + i, WEIGHTED, mut twigs)) }
+    let left = add_splits(ERROR, steps, nodes, mut twigs)
+    let coarse = add_splits(CHANNEL, [0], [left, coarse_lost], mut twigs)
+    // Streams are numbered: 0 comes first, then for all DC groups block means, transparency and metadata.
+    let n = dc_groups.to_i32()
+    let (means, metadata) = (twigs[0].low, twigs[0].high)
+    let root = if s.small > 0 {
+        add_splits(STREAM, [0, n, 3 * n], [coarse, means, metadata, lost], mut twigs)
+    } else {
+        add_splits(STREAM, [n, 2 * n, 3 * n], [means, coarse, metadata, lost], mut twigs)
+    }
+
+    let tokens: Vec<u32> = []
+    let contexts: Vec<u8> = []
+    let queue: Vec<u64> = [root]
+    let done: u64 = 0
+    while done < queue.len() {
+        let t = twigs[queue[done]]
+        done += 1
+        tokens.push(word(1, t.values[0]))
+        if t.values[0] > 0 {
+            tokens.push(word(0, t.values[1]))
+            queue.push(t.high)
+            queue.push(t.low)
+        } else {
+            for i in 1..5u64 { tokens.push(word((i + 1).to_u32(), t.values[i])) }
+            contexts.push(t.context)
+        }
+    }
+    (tokens, contexts)
+}

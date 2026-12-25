@@ -188,10 +188,16 @@ blood pkg add github:jfalava/jxl.blood@v0.21.0 --path convert --name jxl.convert
 ## Progressive loading
 
 A decoder that draws partly loaded files shows the whole picture early. It starts blurred, then has
-coarse detail everywhere, then is final. This works for lossy images above 256 pixels on a side
-without transparency. A 2268x1512 photo at quality 90 appears after 21% of the file. Files are up to 3%
-larger than with a single pass, and the final pixels are the same. A drawing with few colors gets stored
-exactly if that is smaller, and then it has no such preview.
+coarse detail everywhere, then is final. This works for lossy images above 256 pixels on a side. A
+2268x1512 photo at quality 90 appears after 21% of the file. Files are up to 3% larger than with a single
+pass, and the final pixels are the same.
+
+Images with transparency do the same above 262,144 pixels, the size of 512x512, and their transparency
+stays exact. Ten drawings and renders appeared after 13 to 24% of the file at quality 90, and took 3 to 12%
+more bytes than without a preview. In smaller ones the preview would cost about as much and save little time.
+
+A drawing with few colors gets stored exactly if that is smaller, and then it has no preview. Animations
+with transparency have none either.
 
 ## Packages
 
