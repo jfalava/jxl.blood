@@ -108,7 +108,7 @@ other files.
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.16.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.17.0 --path jxl
 ```
 
 ```blood
@@ -172,7 +172,7 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.16.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.17.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
