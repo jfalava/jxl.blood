@@ -6,6 +6,12 @@ namespace jxl
 priv const REACH: u64 = 3
 /// Rows it can see at a time.
 priv const WINDOW_ROWS: u64 = 7
+/// How much wider than the picture they are.
+priv const ROOM: u64 = 24
+/// Rows of differences between pixels that it keeps.
+priv const APART_ROWS: u64 = 8
+/// Blocks with a lower limit are too finely quantized to need the filter.
+priv const LEAST_LIMIT: f32 = -3.9052432
 
 /// X, Y and B of a picture, each `size` samples in rows of `stride`. They can be wider and higher than the
 /// picture, by less than a block.
@@ -38,69 +44,92 @@ priv fn smooth(limits: Vec<f32>, filters: Filters, w: u64, h: u64, mut s: Sheet)
 }
 
 /// Averages each pixel with those at the steps `near`, as (x, y). How much each counts depends on
-/// how alike the pixels at the steps `compared` from both are, the first of which is no step at all.
+/// how alike the pixels at the steps `compared` from both are. The second half of `near` has the opposites of the
+/// first half, from the last to the first. So each difference between two pixels is needed many times, but only
+/// taken once.
 priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)], scale: f32, filters: Filters, w: u64, h: u64, mut s: Sheet) {
     let (stride, plane) = (s.stride, s.size)
+    let wide = stride + ROOM
     // The rows around the current one as they were, with room on both sides.
-    let wide = stride + 16
     let rows = Vec.filled<f32>(3 * WINDOW_ROWS * wide, 0.0)
     for y in 0..std.num.min(REACH, h) { keep_row(s, w, y, mut rows) }
     let edge = scale * filters.border
     let middle = [edge, scale, scale, scale, scale, scale, scale, edge]
-    // Where in the window the current row's first pixel is, moved by each step: those of `compared`
-    // first, then of `near`, then of both together.
-    let at = Vec.filled<u64>(compared.len() + near.len() * (1 + compared.len()), 0)
+    let (across, half) = (count_for(w, 8), near.len() / 2)
+    let filtered: Vec<bool> = []
+    for by in 0..count_for(h, 8) {
+        filtered.push(for limit in limits[by * (stride / 8)..by * (stride / 8) + across] {
+            if limit >= LEAST_LIMIT { break true }
+        } else { false })
+    }
+    // For each step of the second half, how much pixels differ from those a step away, in the rows around.
+    let apart = Vec.filled<f32>(half * APART_ROWS * wide, 0.0)
+    // Where the differences for each of `near` are, moved by each of `compared`.
+    let at = Vec.filled<u64>(near.len() * compared.len(), 0)
     for y in 0..h {
         if y + REACH < h { keep_row(s, w, y + REACH, mut rows) }
-        for k in 0..compared.len() { at[k] = place(compared[k], y, h, wide) }
+        let last = y.to_i64() + 1
+        for r in (if y == 0 { last - 4 } else { last })..last + 1 {
+            if !filtered[(std.num.max(r - 1, 0) / 8).to_u64()] && !filtered[std.num.min((r + 3).to_u64(), h - 1) / 8] { continue }
+            for d in 0..half {
+                let (here, there) = (place((0, 0), r, h, wide), place(near[half + d], r, h, wide))
+                let to = apart_row(d, r, wide)
+                for i in 0..count_for(w + 5, 8) {
+                    let sum = splat(0.0)
+                    for c in 0..3u64 {
+                        let from = c * WINDOW_ROWS * wide + i * 8
+                        let difference = std.simd.f32x8.load_slice(rows, from + here - 3) - std.simd.f32x8.load_slice(rows, from + there - 3)
+                        sum = sum + std.simd.f32x8.abs(difference) * splat(filters.scales[c])
+                    }
+                    std.simd.f32x8.store_slice(sum, mut apart, to + i * 8 - 3)
+                }
+            }
+        }
+        if !filtered[y / 8] { continue }
         for n in 0..near.len() {
-            let (dx, dy) = near[n]
-            at[compared.len() + n] = place(near[n], y, h, wide)
+            // Those of the first half are the other way around, from where the step leads.
+            let first = n < half
+            let d = if first { half - 1 - n } else { n - half }
             for k in 0..compared.len() {
-                at[compared.len() + near.len() + n * compared.len() + k] = place((dx + compared[k].0, dy + compared[k].1), y, h, wide)
+                let (dx, dy) = if first { (compared[k].0 + near[n].0, compared[k].1 + near[n].1) } else { compared[k] }
+                at[n * compared.len() + k] = (apart_row(d, y.to_i64() + dy, wide).to_i64() + dx).to_u64()
             }
         }
         let border = if y % 8 == 0 || y % 8 == 7 { splat(edge) } else { std.simd.f32x8.from_array(middle) }
-        for bx in 0..count_for(w, 8) {
+        let here = place((0, 0), y.to_i64(), h, wide)
+        let steps = Vec.with_capacity<u64>(near.len())
+        for step in near { steps.push(place(step, y.to_i64(), h, wide)) }
+        for bx in 0..across {
             let limit = limits[y / 8 * (stride / 8) + bx]
-            // Too finely quantized to need it.
-            if limit < -3.9052432 { continue }
+            if limit < LEAST_LIMIT { continue }
             let strength = splat(limit) * border
             let total = splat(1.0)
             let sums = [splat(0.0); 3]
-            for c in 0..3u64 { sums[c] = std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + at[0]) }
+            for c in 0..3u64 { sums[c] = std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + here) }
             for n in 0..near.len() {
-                let apart = splat(0.0)
-                for c in 0..3u64 {
-                    let from = c * WINDOW_ROWS * wide + bx * 8
-                    let difference = splat(0.0)
-                    for k in 0..compared.len() {
-                        let here = std.simd.f32x8.load_slice(rows, from + at[k])
-                        let there = std.simd.f32x8.load_slice(rows, from + at[compared.len() + near.len() + n * compared.len() + k])
-                        difference = difference + std.simd.f32x8.abs(here - there)
-                    }
-                    apart = apart + difference * splat(filters.scales[c])
-                }
-                let weight = larger(apart * strength + splat(1.0), splat(0.0))
+                let difference = splat(0.0)
+                for k in 0..compared.len() { difference = difference + std.simd.f32x8.load_slice(apart, at[n * compared.len() + k] + bx * 8) }
+                let weight = larger(difference * strength + splat(1.0), splat(0.0))
                 total = total + weight
-                for c in 0..3u64 {
-                    sums[c] = sums[c] + weight * std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + at[compared.len() + n])
-                }
+                for c in 0..3u64 { sums[c] = sums[c] + weight * std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + steps[n]) }
             }
             for c in 0..3u64 { std.simd.f32x8.store_slice(sums[c] / total, mut s.px, c * plane + y * stride + bx * 8) }
         }
     }
 }
 
+/// Where row `r` of the differences for a step starts. They go from 3 rows above the current one to 1 below.
+priv fn apart_row(d: u64, r: i64, wide: u64) -> u64 { (d * APART_ROWS + (r + 8).to_u64() % APART_ROWS) * wide + 8 }
+
 /// Where in the window of a plane row `y` starts, moved by a step. Past the edges, the picture is
 /// mirrored.
-priv fn place(step: (i64, i64), y: u64, h: u64, wide: u64) -> u64 {
-    ((mirrored(y.to_i64() + step.1, h) % WINDOW_ROWS * wide + 8).to_i64() + step.0).to_u64()
+priv fn place(step: (i64, i64), y: i64, h: u64, wide: u64) -> u64 {
+    ((mirrored(y + step.1, h) % WINDOW_ROWS * wide + 8).to_i64() + step.0).to_u64()
 }
 
 /// Copies row `y` of every plane into the window, and mirrors its ends.
 priv fn keep_row(s: Sheet, w: u64, y: u64, mut rows: Vec<f32>) {
-    for c in 0..3u64 { copy_row(s.px, c * s.size + y * s.stride, w, mut rows, (c * WINDOW_ROWS + y % WINDOW_ROWS) * (s.stride + 16) + 8) }
+    for c in 0..3u64 { copy_row(s.px, c * s.size + y * s.stride, w, mut rows, (c * WINDOW_ROWS + y % WINDOW_ROWS) * (s.stride + ROOM) + 8) }
 }
 
 /// Copies `w` samples, and mirrors what a filter reaches past both ends.
