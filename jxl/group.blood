@@ -18,11 +18,13 @@ priv struct Params {
     priv blur: bool,
     /// Whether blocks with a hard edge should stay on their own. In larger ones it would ring further.
     priv drawn: bool,
+    /// Whether most of the picture is smooth colors, which get finer means and coarser other coefficients.
+    priv soft: bool,
 }
 
-priv fn params(distance: f32, blur: bool, drawn: bool) -> Params {
+priv fn params(distance: f32, blur: bool, drawn: bool, soft: bool) -> Params {
     let bent = 2.9 * std.f32.pow(distance / 2.9, 0.57)
-    let dc = std.num.min(1.12 / std.num.clamp(bent, 0.5 * distance, distance), 50.0)
+    let dc = std.num.min((if soft { 1.96 } else { 1.12 }) / std.num.clamp(bent, 0.5 * distance, distance), 50.0)
     let wanted = std.num.clamp(65536.0 * 0.8 / (distance * 5.0), 1.0, 32768.0).to_u32()
     let global_scale = std.num.clamp(wanted, 1, (dc * 4096.0 * 1.6).to_u32())
     let scale = global_scale.to_f32() / 65536.0
@@ -34,7 +36,7 @@ priv fn params(distance: f32, blur: bool, drawn: bool) -> Params {
     let epf_iters: u32 = 0
     if distance >= 0.7 { epf_iters += 1 }
     if distance >= 1.5 { epf_iters += 1 }
-    Params { distance, global_scale, quant_dc, scale, scale_dc: quant_dc.to_f32() * scale, x_scale, epf_iters, blur, drawn }
+    Params { distance, global_scale, quant_dc, scale, scale_dc: quant_dc.to_f32() * scale, x_scale, epf_iters, blur, drawn, soft }
 }
 
 /// What the DC groups code later, for the whole image.

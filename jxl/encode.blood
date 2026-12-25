@@ -295,8 +295,11 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
     // Blur would only hurt the sharp edges of drawn pages.
-    let drawn = parts is .None && is_hard_edged(contrast_of<T>(rgba, w, h, space, mut g.px))
-    let p = params(distance, parts is .None && !drawn, drawn)
+    let (drawn, soft) = if parts is .None {
+        let sum = contrast_of<T>(rgba, w, h, space, mut g.px)
+        (is_hard_edged(sum), !is_hard_edged(sum) && is_soft(sum))
+    } else { (false, false) }
+    let p = params(distance, parts is .None && !drawn, drawn, soft)
     let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
@@ -310,7 +313,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         move_to(plan, i, mut g)
         if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
         if parts is .Some(found) { found.take_out(i, mut g) }
-        measure(mut g, distance)
+        measure(mut g, distance, p.soft)
         if p.blur { sharpen(wide, mut g) }
         plan_group(g, weights.inverse, p, mut trial, mut plan)
         code_group(g, weights, orders, p, mut plan, mut ac)

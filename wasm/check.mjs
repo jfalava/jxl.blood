@@ -676,9 +676,11 @@ function cjxl(file, ...options) {
     return Math.round(128 + 50 * Math.sin(x / 140 + c) * Math.cos(y / 170 - c));
   }));
   const soft = { w: 300, h: 280, channels: 3, pixels: slope };
-  const { decoded: shown, problem: refused } = decode(convert(module, png(300, 280, 3, slope), { quality: 90 }), soft);
+  // They need finer means and little else.
+  const slopeFile = convert(module, png(300, 280, 3, slope), { quality: 95 });
+  const { decoded: shown, problem: refused } = decode(slopeFile, soft);
   const close = refused ? 0 : psnr(soft, shown);
-  check("smooth colors", refused ?? (close < 51.5 && `${close.toFixed(1)} dB`));
+  check("smooth colors", refused ?? ((close < 53 || slopeFile.length > 1400) && `${close.toFixed(1)} dB in ${slopeFile.length} bytes`));
 
   // A gray profile that doesn't say what the numbers mean.
   const vague = Buffer.from(profile([2.2]));

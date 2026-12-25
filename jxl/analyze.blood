@@ -186,13 +186,14 @@ priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
     out
 }
 
-/// Contrast in brightness: that of all blocks, and of those with a hard edge.
+/// Contrast in brightness: that of all blocks, and of those with a hard edge. Also how many blocks have any, and how
+/// many of these are smooth.
 @derive(Copy)
-priv struct Contrast { priv all: f32, priv hard: f32 }
+priv struct Contrast { priv all: f32, priv hard: f32, priv uneven: u64, priv smooth: u64 }
 
 /// Goes by every other row of blocks. `px` is room for a group.
 priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut px: Vec<f32>) -> Contrast {
-    let sum = Contrast { all: 0.0, hard: 0.0 }
+    let sum = Contrast { all: 0.0, hard: 0.0, uneven: 0, smooth: 0 }
     let bw = (w + 7) / 8
     for row in 0..(h + 15) / 16 {
         for first in 0..(bw + SIDE - 1) / SIDE {
@@ -202,6 +203,10 @@ priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, m
                 let (is_hard, squares) = hard_edge(px, PLANE + col * 8)
                 sum.all += squares
                 if is_hard { sum.hard += squares }
+                if squares > 0.0 {
+                    sum.uneven += 1
+                    if is_smooth(px, col * 8) { sum.smooth += 1 }
+                }
             }
         }
     }
@@ -212,8 +217,11 @@ priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, m
 /// pages of text and drawings, with noise or without, from 0.79 on.
 priv fn is_hard_edged(sum: Contrast) -> bool { sum.hard > sum.all * 0.65 }
 
-/// Fills `g.field` and `g.masking` from local contrast.
-priv fn measure(mut g: Group, distance: f32) {
+/// Whether most of the picture is made of smooth colors, where errors in the means of blocks show most.
+priv fn is_soft(sum: Contrast) -> bool { sum.smooth * 2 > sum.uneven }
+
+/// Fills `g.field` and `g.masking` from local contrast. `soft` is as for [[params]].
+priv fn measure(mut g: Group, distance: f32, soft: bool) {
     let w = g.bw * 8
     let h = g.bh * 8
     // Mean local difference in each 4x4 cell.
@@ -260,8 +268,28 @@ priv fn measure(mut g: Group, distance: f32) {
             g.masking[i] = 1.0 / (calm + 0.001)
             let e = modulation(g.px, by * 8 * GROUP + bx * 8, calm, distance)
             g.field[i] = std.f32.exp2(e * 1.442695) * scale * dampen + (1.0 - dampen) * 0.5 * scale
+            if soft && is_smooth(g.px, by * 8 * GROUP + bx * 8) { g.field[i] *= SMOOTH_SHARE }
         }
     }
+}
+
+/// How finely to quantize smooth blocks, compared with others. What is left in them after their mean is mostly the
+/// rounding to 8 bits.
+priv const SMOOTH_SHARE: f32 = 0.35
+
+/// Whether a block's colors change so evenly that rounding to 8 bits can explain all bends, of X, Y and B.
+priv fn is_smooth(px: [f32], at: u64) -> bool {
+    for c in 0..3u64 {
+        let rows = load8(px, c * PLANE + at)
+        let turned = transpose(rows)
+        let largest = splat(0.0)
+        for i in 1..7u64 {
+            largest = larger(largest, std.simd.f32x8.abs(rows[i + 1] - rows[i] - rows[i] + rows[i - 1]))
+            largest = larger(largest, std.simd.f32x8.abs(turned[i + 1] - turned[i] - turned[i] + turned[i - 1]))
+        }
+        if (largest < splat([0.0003f32, LEAST_EDGE, LEAST_EDGE][c])).bitmask() != 255 { return false }
+    }
+    true
 }
 
 /// The cell plus the four smallest of its 3x3 neighborhood, weighted.

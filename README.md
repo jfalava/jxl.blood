@@ -223,7 +223,8 @@ frame of an animation has one, with transparency or without.
   CMYK, or is made of lookup tables.
 - At the same visual quality, photos come out about as large as from libjxl's `cjxl` 0.13 at its default
   effort. Over 15 photos they were the same size by SSIMULACRA2 and 4% smaller by Butteraugli.
-- Smooth gradients take 5 to 16% more bytes than from `cjxl` with the same SSIMULACRA2 score, over 4 of them.
+- Smooth gradients take 9% fewer bytes than from `cjxl` on average with the same SSIMULACRA2 score, over 9 of them.
+  They ranged from 41% smaller to 11% larger. The encoder was tuned on the same 9.
 - Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
   that was 60% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
   44%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at

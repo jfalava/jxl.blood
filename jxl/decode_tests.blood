@@ -163,9 +163,10 @@ test "the first bytes of a file show what is there" {
     }
     assert clear > 0 && clear < w * h
 
-    // Lossy files have blurred parts instead, which is close for a smooth picture.
+    // Lossy files have blurred parts instead, which is close for a smooth picture with a faint grid. Without the
+    // grid, nothing would be missing.
     for i in 0..px.len() {
-        if i % 4 != 3 { px[i] = (90 + (i / 4 % w + i / 4 / w) * 80 / (w + h) + i % 4 * 10).to_u8() }
+        if i % 4 != 3 { px[i] = (90 + (i / 4 % w + i / 4 / w) * 80 / (w + h) + i % 4 * 10 + (i / 4 % w + i / 4 / w) % 2 * 4).to_u8() }
     }
     // [[encode]] would return an exact one, which is smaller here.
     let lossy = encode_as<u8>(px, w, h, 0.5, b"", .None, false, std.u64.MAX)
