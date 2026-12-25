@@ -117,7 +117,7 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.22.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.23.0 --path jxl
 ```
 
 ```blood
@@ -182,7 +182,7 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance, max_pixels)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.22.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.23.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
@@ -212,7 +212,7 @@ with transparency have none either.
 
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
-- Lossless 16-bit photos take about as much as from `cjxl`: 0 to 2% less over 4 of them.
+- Lossless 16-bit photos take 2 to 3% less than from `cjxl`, over 4 of them.
 - Animated GIF, PNG and WebP files stay animated, with 8 bits per sample. Frames that ask for up to 10 ms get 100,
   as in browsers. Every frame is drawn in full first, so many large frames take long:
   about 4 s per 16 megapixels. All frames together can draw 67 megapixels, and 256 more pixels per byte of
@@ -230,11 +230,15 @@ with transparency have none either.
 - The same quality number gives sharp drawings fewer bytes than in `cjxl`, and less detail. Blue rings on
   black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
 - Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors can take longer,
-  because the encoder also tries to store them exactly. A 2600x2200 page of text takes 1.0 s at quality 90
-  and 1.7 s at 95. Above about a megapixel it first tries an eighth of the picture, and skips the exact file
-  if that looks much larger. Patterns that repeat hundreds of rows apart can fool it at low quality.
-- Lossless screenshots land close to lossless WebP. Of 11 screenshots and pages of text, 9 came out smaller.
-  They ranged from 47% smaller to 10% larger.
+  because the encoder also tries to store them exactly. A 2600x2200 page of text takes 2.5 s at quality 90.
+  Above about a megapixel it first tries an eighth of the picture, and skips the exact file
+  if that looks much larger.
+- Lossless files are smaller than `cjxl` makes them at its default effort. Two photos took 2 and 3% less, 18
+  transparent drawings and renders 0.4 to 41% less, and 19 screenshots and pages of text 2 to 85% less. Against
+  lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
+- That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 5 s
+  to store exactly, where `cjxl` takes 4 s, and 1.7 s to open. Drawings with transparency take up to three times
+  as long as in `cjxl`.
 - Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
   smaller.
 - The decoder reads all 27 pictures of libjxl's conformance suite. In 26 of them, every sample is
