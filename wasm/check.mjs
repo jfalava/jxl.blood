@@ -910,6 +910,23 @@ for (const [name, w, h, base64] of [
     });
   });
   check("an animated PNG file", !(loops === 7 && right) && "has other frames");
+
+  // `cjxl` stores the means of the blocks of a smaller frame as if it were as large as the picture.
+  const [wide, part] = [picture(300, 280), picture(120, 100)];
+  const moving = Buffer.concat([
+    wide.file.subarray(0, 33), chunk("acTL", u32(2, 0)), control(0, [300, 280, 0, 0], 0), chunk("IDAT", data(wide.file)),
+    control(1, [120, 100, 101, 87], 0), chunk("fdAT", Buffer.concat([u32(2), data(part.file)])), chunk("IEND", Buffer.alloc(0)),
+  ]);
+  const both = decodeFrames(module, cjxl(moving, "--progressive_dc=1")).frames;
+  let off = 0;
+  both[1].rgba.forEach((v, k) => {
+    const [x, y, c] = [(k >> 2) % 300, Math.floor((k >> 2) / 300), k % 4];
+    const inside = x >= 101 && x < 221 && y >= 87 && y < 187;
+    const from = inside ? part.pixels[((y - 87) * 120 + x - 101) * 3 + c] : wide.pixels[(y * 300 + x) * 3 + c];
+    if (c < 3) off += (v - from) ** 2;
+  });
+  const score = 10 * Math.log10(255 ** 2 / (off / (300 * 280 * 3)));
+  check("a smaller frame with its means apart", !(both.length === 2 && score > 30) && `${score.toFixed(1)} dB`);
 }
 
 // Repacked JPEG files have to come back byte for byte, whether `cjxl` or this encoder made them. `cjpeg` made these from one 50x30 picture.

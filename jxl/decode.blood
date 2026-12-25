@@ -170,7 +170,9 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
         f.count = if ends { (f.count.0 + 1, 0) } else { (f.count.0, f.count.1 + 1) }
         let level: u64 = if frame.role is .Means(n) { n } else { 0 }
         if frame.means_apart && level == 4 { fail .Malformed }
-        let means: Vec<f32> = if frame.means_apart { f.means[level].clone() } else { [] }
+        let means: Vec<f32> = if frame.means_apart {
+            corner(f.means[level], count_for(f.header.width, 8u64 << 3 * level), count_for(frame.width, 8), count_for(frame.height, 8))?
+        } else { [] }
         let content = read_frame(f.header, frame, f.stored, move means, if f.partial { .Part } else { .Picture }, mut f.r)?
         f.r.align()?
         draw_all(f.header, frame, f.stored, f.count, mut content)?
@@ -226,6 +228,18 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
         }
     }
     fail .Unsupported
+}
+
+/// The top left `w` by `h` means of each color. Means are always as many as for the whole picture, also when the
+/// frame they are for is smaller.
+priv fn corner(means: [f32], across: u64, w: u64, h: u64) -> Vec<f32> fails { DecodeError } {
+    let size = means.len() / 3
+    if w > across || h * across > size { fail .Malformed }
+    let out = Vec.with_capacity<f32>(3 * w * h)
+    for c in 0..3u64 {
+        for y in 0..h { out.append_copy(means[c * size + y * across..c * size + y * across + w].to_vec()) }
+    }
+    out
 }
 
 /// Makes the groups that start at `gaps` fully clear.
