@@ -146,8 +146,8 @@ exactly if that is smaller, and then it has no such preview.
   black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
 - Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors take longer, because
   the encoder also tries to store them exactly: 3.3 s for a page of 2600x2200 pixels.
-- Lossless screenshots land close to lossless WebP. Over 8 pages, files were between 35% smaller and
-  23% larger, and 9% smaller in total.
+- Lossless screenshots land close to lossless WebP. Of 11 screenshots and pages of text, 9 came out smaller.
+  They ranged from 47% smaller to 10% larger.
 - Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
 - The decoder fails with `Unsupported` on previews, CMYK, the HDR curves PQ and HLG, premultiplied
   transparency, any extra channel but transparency, floating point, and more than 16 bits.
