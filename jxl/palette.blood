@@ -184,7 +184,7 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: 
     for c in 0..planes.len() {
         for color in palette { entries.push(channel(color, least, c)) }
     }
-    code_plane(entries, colors, 0, 0, colors, planes.len(), .Some(of_palette), mut tokens)
+    code_plane(entries, colors, 0, 0, colors, planes.len(), of_palette, mut tokens)
     let width = planes[0].w
     let index = Vec.with_capacity<u32>(planes[0].px.len())
     let last = palette[0]

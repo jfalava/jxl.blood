@@ -16,6 +16,8 @@ priv const ERROR_STEPS: [i32; 33] = [
 priv const CHANNEL: u32 = 0
 priv const TOP: u32 = 6
 priv const LEFT: u32 = 7
+/// Left plus top less the corner between them.
+priv const SLOPE: u32 = 9
 priv const ERROR: u32 = 15
 priv const ZERO: u32 = 0
 priv const GRADIENT: u32 = 5
@@ -297,18 +299,24 @@ pub fn Weighted.learn(mut p: Weighted, x: u64, y: u64, v: i32) {
     }
 }
 
+/// The context of every number from -512 to 511, by how many of `steps` it is above.
+priv fn contexts_by(steps: Vec<i32>, contexts: [u32]) -> [u32; 1024] {
+    let out = [0u32; 1024]
+    for i in 0..1024u64 {
+        let above: u64 = 0
+        while above < steps.len() && i.to_i32() - 512 > steps[above] { above += 1 }
+        out[i] = contexts[above]
+    }
+    out
+}
+
 /// Appends the differences from the weighted prediction.
 priv fn code_weighted(p: Plane, steps: Vec<i32>, shift: u32, contexts: [u32], mut tokens: Vec<u32>) {
     let w = p.w
     let px = p.px
-    // Context by recent error, from -512 to 511 times 2^shift, rounded up.
+    // Recent errors count in units of 2^shift, rounded up.
     let up = (1i32 << shift.to_i32()) - 1
-    let context_of = [0u32; 1024]
-    for i in 0..1024u64 {
-        let above: u64 = 0
-        while above < steps.len() && i.to_i32() - 512 > steps[above] { above += 1 }
-        context_of[i] = contexts[above]
-    }
+    let context_of = contexts_by(steps, contexts)
     let weighted = Weighted.new(w, USUAL_TUNING)
     for y in 0..p.h {
         for x in 0..w {

@@ -662,11 +662,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
         ac.push(move tokens)
     }
 
-    let dc: Vec<Vec<u32>> = []
-    for i in 0..count_for(plan.bw, DC_SIDE) * count_for(plan.bh, DC_SIDE) {
-        let across = count_for(plan.bw, DC_SIDE)
-        dc.push(dc_tokens(plan, i % across * DC_SIDE, i / across * DC_SIDE))
-    }
+    let (dc, weighted) = dc_streams(plan)
     let dc_codes = codes_for(dc, 45)
     let ac_codes = narrow(mut ac, kinds * ALL_CONTEXTS, VALUE_BITS)
 
@@ -685,7 +681,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
     global.write(34, 0)
     global.write(8, 128)
     global.write(8, 128)
-    write_dc_tree(dc.len(), dc_codes, mut global)
+    write_dc_tree(dc.len(), weighted, dc_codes, mut global)
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
 

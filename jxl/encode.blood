@@ -277,24 +277,14 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         code_group(g, weights, orders, p, mut plan, mut ac)
     }
 
-    let dc: Vec<Vec<u32>> = []
-    let by: u64 = 0
-    while by < plan.bh {
-        let bx: u64 = 0
-        while bx < plan.bw {
-            dc.push(dc_tokens(plan, bx, by))
-            bx += DC_SIDE
-        }
-        by += DC_SIDE
-    }
-
+    let (dc, weighted) = dc_streams(plan)
     let dc_codes = codes_for(dc, 45)
     let ac_codes: Vec<Codes> = []
     for streams in mut ac { ac_codes.push(narrow(mut streams, AC_CONTEXTS, 20)) }
     let sections: Vec<BitWriter> = []
     let global = BitWriter.new()
     if parts is .Some(found) { found.write_places(alpha, mut global) }
-    write_dc_global(p, dc.len(), dc_codes, mut global)
+    write_dc_global(p, dc.len(), weighted, dc_codes, mut global)
     if alpha {
         if grouped { write_empty(mut global) } else { write_alpha<T>(rgba, w, h, 0, 0, mut global) }
     }
@@ -551,14 +541,14 @@ priv fn write_sizes(sections: Vec<BitWriter>, mut w: BitWriter) {
     w.align()
 }
 
-priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWriter) {
+priv fn write_dc_global(p: Params, dc_groups: u64, weighted: bool, codes: Codes, mut w: BitWriter) {
     w.write(1, 1) // default DC weights
     write_scales(p.global_scale.to_u64(), p.quant_dc.to_u64(), mut w)
     w.write(1, 0) // own block contexts
     w.write(16, 0) // that depend on neither DC nor quantization
     write_context_map(BLOCK_KINDS, mut w)
     w.write(1, 1) // default chroma from luma
-    write_dc_tree(dc_groups, codes, mut w)
+    write_dc_tree(dc_groups, weighted, codes, mut w)
 }
 
 /// How finely all coefficients are quantized, and the means.
@@ -590,11 +580,14 @@ priv fn write_scales(scale: u64, quant_dc: u64, mut w: BitWriter) {
     }
 }
 
-/// The fixed tree that picks a context for each DC and metadata value, and its codes.
-priv fn write_dc_tree(dc_groups: u64, codes: Codes, mut w: BitWriter) {
+/// The fixed tree that picks a context for each DC and metadata value, and its codes. Block means go by
+/// their gradient unless `weighted`.
+priv fn write_dc_tree(dc_groups: u64, weighted: bool, codes: Codes, mut w: BitWriter) {
     let tokens: Vec<u32> = []
     for i in 0..TREE_VALUES.len() {
         let value = if i == 1 { pack_signed(1 + dc_groups.to_i32()) } else { TREE_VALUES[i] }
+        if !weighted && TREE_CONTEXTS[i] == 1 && value == ERROR + 1 { value = SLOPE + 1 }
+        if !weighted && TREE_CONTEXTS[i] == 2 && value == WEIGHTED { value = GRADIENT }
         tokens.push(word(TREE_CONTEXTS[i].to_u32(), value))
     }
     w.write(1, 1) // has a tree
@@ -632,16 +625,14 @@ priv fn gradient(top: i32, left: i32, corner: i32) -> i32 {
     if corner < low { high } else if corner > high { low } else { top + left - corner }
 }
 
-/// Appends a rectangle of a plane as differences from its prediction. Contexts follow the local
-/// slope when `fixed` is `.None`.
-priv fn code_plane(plane: [i32], stride: u64, x0: u64, y0: u64, w: u64, h: u64, fixed: Option<u32>, mut tokens: Vec<u32>) {
+/// Appends a rectangle of a plane as differences from its gradient.
+priv fn code_plane(plane: [i32], stride: u64, x0: u64, y0: u64, w: u64, h: u64, context: u32, mut tokens: Vec<u32>) {
     for y in 0..h {
         for x in 0..w {
             let at = (y0 + y) * stride + x0 + x
             let left: i32 = if x > 0 { plane[at - 1] } else if y > 0 { plane[at - stride] } else { 0 }
             let top = if y > 0 { plane[at - stride] } else { left }
             let corner = if x > 0 && y > 0 { plane[at - stride - 1] } else { left }
-            let context = fixed ?? GRADIENT_CONTEXTS[std.num.clamp(512 + top + left - corner, 0, 1023).to_u64()].to_u32()
             tokens.push(word(context, pack_signed(plane[at] - gradient(top, left, corner))))
         }
     }
@@ -651,17 +642,62 @@ priv fn code_plane(plane: [i32], stride: u64, x0: u64, y0: u64, w: u64, h: u64, 
 @inline
 priv fn size_class(v: i32) -> u32 { if v > 11 { 0 } else if v > 5 { 1 } else if v > 3 { 2 } else { 3 } }
 
+/// Appends the differences from the gradient, with contexts by how steep that is.
+priv fn code_sloped(p: Plane, context_of: [u32; 1024], mut tokens: Vec<u32>) {
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let at = y * p.w + x
+            let left: i32 = if x > 0 { p.px[at - 1] } else if y > 0 { p.px[at - p.w] } else { 0 }
+            let top = if y > 0 { p.px[at - p.w] } else { left }
+            let corner = if x > 0 && y > 0 { p.px[at - p.w - 1] } else { left }
+            let context = context_of[std.num.clamp(512 + top + left - corner, 0, 1023).to_u64()]
+            tokens.push(word(context, pack_signed(p.px[at] - gradient(top, left, corner))))
+        }
+    }
+}
+
+/// The tokens of all DC groups, and whether block means go by the weighted prediction. Their gradient is better
+/// for drawings, and the other for most photos.
+priv fn dc_streams(plan: Plan) -> (Vec<Vec<u32>>, bool) {
+    let across = count_for(plan.bw, DC_SIDE)
+    let best: Vec<Vec<u32>> = []
+    let least = std.f64.MAX
+    let choice = false
+    for weighted in [false, true] {
+        let streams: Vec<Vec<u32>> = []
+        let all: Vec<u32> = []
+        for i in 0..across * count_for(plan.bh, DC_SIDE) {
+            let tokens = dc_tokens(plan, i % across * DC_SIDE, i / across * DC_SIDE, weighted)
+            all.append_copy(tokens)
+            streams.push(move tokens)
+        }
+        let size = size_of(all, 45)
+        if size < least {
+            least = size
+            best = move streams
+            choice = weighted
+        }
+    }
+    (best, choice)
+}
+
 /// Tokens of one DC group: block means, chroma factors, shapes, quantization, filter strength.
-priv fn dc_tokens(plan: Plan, bx: u64, by: u64) -> Vec<u32> {
+priv fn dc_tokens(plan: Plan, bx: u64, by: u64, weighted: bool) -> Vec<u32> {
     let w = std.num.min(DC_SIDE, plan.bw - bx)
     let h = std.num.min(DC_SIDE, plan.bh - by)
     let blocks = plan.bw * plan.bh
     let tokens: Vec<u32> = []
     tokens.push(word(RAW + 2, 0)) // no extra DC precision
     tokens.push(word(RAW + 4, 3)) // shared tree, default predictor weights, no transforms
+    let steps = ERROR_STEPS.to_vec()
     for c in [1u64, 0, 2] {
         let (across, down) = plan.thinned[c]
-        code_plane(plan.dc[c * blocks..(c + 1) * blocks], plan.bw, bx >> across, by >> down, w >> across, h >> down, .None, mut tokens)
+        let means = Plane { w: w >> across, h: h >> down, px: [] }
+        for y in 0..means.h {
+            let at = c * blocks + ((by >> down) + y) * plan.bw + (bx >> across)
+            means.px.append_copy(plan.dc[at..at + means.w].to_vec())
+        }
+        if weighted { code_weighted(means, steps, 0, MEAN_CONTEXTS, mut tokens) } else { code_sloped(means, contexts_by(steps, MEAN_CONTEXTS), mut tokens) }
     }
 
     let firsts: Vec<u64> = []
@@ -675,8 +711,8 @@ priv fn dc_tokens(plan: Plan, bx: u64, by: u64) -> Vec<u32> {
     let tiles = plan.tw * plan.th
     let tw = (w + TILE - 1) / TILE
     let th = (h + TILE - 1) / TILE
-    code_plane(plan.chroma[..tiles], plan.tw, bx / TILE, by / TILE, tw, th, .Some(2), mut tokens)
-    code_plane(plan.chroma[tiles..], plan.tw, bx / TILE, by / TILE, tw, th, .Some(1), mut tokens)
+    code_plane(plan.chroma[..tiles], plan.tw, bx / TILE, by / TILE, tw, th, 2, mut tokens)
+    code_plane(plan.chroma[tiles..], plan.tw, bx / TILE, by / TILE, tw, th, 1, mut tokens)
     let left: i32 = 0
     for at in firsts {
         let code = plan.shapes[at].to_i32()
