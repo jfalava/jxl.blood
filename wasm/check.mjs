@@ -1022,6 +1022,11 @@ for (const [name, w, h, base64] of [
   sources.push(["a profile in two parts", extend(plain, ...parts)]);
   sources.push(["comments and unknown data", extend(plain, segment(0xfe, "The information of the government"), segment(0xed, "Photoshop 3.0\0 8BIM"))]);
   sources.push(["data after the end", Buffer.concat([plain, Buffer.from("more data after the end of the file")])]);
+  // Text of all lengths, with repeats near and far, then bytes that can't be packed.
+  const edits = Array.from({ length: 300 }, (_, i) => `<rdf:li id="${(i * 2654435761) >>> 0}" when="2026-0${(i % 9) + 1}-1${i % 10}"/>${" ".repeat(i % 40)}`);
+  const wild = Uint8Array.from({ length: 60_000 }, (_, i) => Math.imul(i + 1, 2654435761) >>> 23);
+  const long = extend(plain, segment(0xe1, "http://ns.adobe.com/xap/1.0/\0", edits.join("\n")), segment(0xfe, edits.reverse().join("")), segment(0xfe, Buffer.from(wild).toString("latin1")));
+  sources.push(["long metadata", Buffer.concat([long, long, Buffer.from(edits.join(""))])]);
   // Bits that fill up the last byte before a marker are usually 1.
   const filled = Buffer.from(restarts);
   const at = filled.findIndex((v, i) => v === 255 && filled[i + 1] >= 0xd0 && filled[i + 1] <= 0xd7 && filled[i - 1] & 1 && filled[i - 2] !== 255);
@@ -1045,6 +1050,9 @@ for (const [name, w, h, base64] of [
       check(`the same with bjxl, ${name}`, run.status !== 0 ? run.stderr : !source.equals(readFileSync(join(dir, "b.jpg"))) && "came back different");
     }
   }
+  const described = extend(plain, segment(0xe1, "http://ns.adobe.com/xap/1.0/\0", edits.join("\n")), segment(0xfe, edits.join("")));
+  const added = encodeJpeg(module, described).length - encodeJpeg(module, plain).length;
+  check("metadata gets packed", added > 6000 && `${added} bytes for ${described.length - plain.length}`);
   check("a PNG file to repack", encodeJpeg(module, picture(8, 8).file) !== null && "repacked it");
   check("half a JPEG file to repack", encodeJpeg(module, plain.subarray(0, plain.length / 2)) !== null && "repacked it");
   check("no JPEG file", decodeJpeg(module, convert(module, plain)) !== null && "restored one from pixels");

@@ -251,9 +251,9 @@ with transparency have none either.
 - It still fails with `Unsupported` on losslessly stored XYB colors, gray profiles without a curve, and kinds
   of channels that the format has no name for yet.
 - Repacked JPEG files come out about as large as from `cjxl`, which is a fifth smaller than the JPEG
-  file. Over 116 files they were 0.2% larger in all, and under 2 KB about 100 bytes larger each. Metadata
-  isn't compressed, which `cjxl` does, so files with a lot of it gain less. Every result is restored once before
-  it is returned. JPEG files with four inks, 12 bits or arithmetic coding can't be repacked.
+  file. Over 381 files they were 0.3% larger in all, and under 2 KB about 100 bytes larger each. Every result
+  is restored once before it is returned. JPEG files with four inks, 12 bits or arithmetic coding can't be
+  repacked.
 - The layers of a JPEG XL file can have 34 million pixels in all, plus 4 times the picture's size and 128 per byte
   of the file, up to 537 million. Each shown frame adds twice the picture's size, and each layer counts as at
   least the whole picture. Files with more are refused before those layers are drawn. A small file made to stay just

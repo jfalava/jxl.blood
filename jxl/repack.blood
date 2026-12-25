@@ -38,11 +38,20 @@ priv fn encode_parsed(file: [u8], max_pixels: u64) -> Vec<u8> fails { DecodeErro
         // Where in it the data starts comes first.
         let body: Vec<u8> = [0, 0, 0, 0]
         body.append_copy(exif)
-        push_box(b"Exif", body, mut out)
+        push_metadata(b"Exif", body, mut out)
     }
-    if kinds.contains(.Xmp) { push_box(b"xml ", xmp, mut out) }
+    if kinds.contains(.Xmp) { push_metadata(b"xml ", xmp, mut out) }
     if decode_jpeg(out, max_pixels)? != .Some(file.to_vec()) { fail .Unsupported }
     out
+}
+
+/// Adds a box, or one that holds it packed if that is smaller.
+priv fn push_metadata(name: [u8], body: Vec<u8>, mut out: Vec<u8>) {
+    let w = BitWriter.new()
+    for b in name { w.write(8, b.to_u64()) }
+    pack_brotli(body, mut w)
+    let packed = w.finish()
+    if packed.len() < body.len() { push_box(b"brob", packed, mut out) } else { push_box(name, body, mut out) }
 }
 
 priv fn push_box(name: [u8], body: Vec<u8>, mut out: Vec<u8>) {

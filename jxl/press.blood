@@ -1,0 +1,311 @@
+/// Packs Brotli streams, the other side of brotli.blood: copies of what came before, and prefix codes for the
+/// rest. After RFC 7932.
+namespace jxl
+
+/// How many bytes share codes.
+priv const PRESSED: u64 = 1 << 18
+/// The shortest copy it looks for, and how many earlier places to compare at each byte.
+priv const LEAST_MATCH: u64 = 4
+priv const MATCH_TRIES: u64 = 64
+/// Codes can't be longer than this.
+priv const LONGEST_CODE: u64 = 15
+
+/// Bytes to add from `from` on, then `size` to copy from `distance` back. The last one can copy none.
+@derive(Copy)
+priv struct Command { priv from: u64, priv added: u64, priv size: u64, priv distance: u64 }
+
+/// The bits of each symbol, in the order the stream has them, and how many.
+priv struct PrefixCode { priv bits: Vec<u32>, priv lengths: Vec<u8> }
+
+/// Appends `bytes` as a stream.
+priv fn pack_brotli(bytes: Vec<u8>, mut w: BitWriter) {
+    w.write(4, 15) // distances up to 2^24
+    let heads = Vec.filled<u32>(1 << 15, 0)
+    // For each place, the one before with the same hash, plus one.
+    let before = Vec.filled<u32>(bytes.len(), 0)
+    let recent: [u64; 4] = [4, 11, 15, 16]
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + PRESSED, bytes.len())
+        let commands = find_commands(bytes, at, end, mut heads, mut before)
+        let next = recent
+        let packed = BitWriter.new()
+        write_commands(bytes, commands, mut next, mut packed)
+        w.write(1, 0) // not the last part
+        w.write(2, if end - at > 1 << 16 { 1 } else { 0 })
+        w.write(if end - at > 1 << 16 { 20 } else { 16 }, end - at - 1)
+        if packed.bytes.len() < end - at {
+            w.write(1, 0) // packed
+            w.append(packed)
+            recent = next
+        } else {
+            w.write(1, 1) // as they are
+            w.align()
+            w.bytes.append_copy(bytes[at..end].to_vec())
+        }
+        at = end
+    }
+    w.write(2, 3) // the last part, which is empty
+    w.align()
+}
+
+/// Splits bytes into those to add and to copy, taking the longest copy at each place unless the next one has a
+/// longer one.
+priv fn find_commands(bytes: Vec<u8>, start: u64, end: u64, mut heads: Vec<u32>, mut before: Vec<u32>) -> Vec<Command> {
+    let out: Vec<Command> = []
+    let (at, from) = (start, start)
+    let held = (0u64, 0u64)
+    while at < end {
+        let found = longest_match(bytes, at, end, heads, before)
+        remember(bytes, at, mut heads, mut before)
+        if held.0 > 0 && held.0 >= found.0 {
+            // The one that starts a byte earlier.
+            out.push(Command { from, added: at - 1 - from, size: held.0, distance: held.1 })
+            let next = at - 1 + held.0
+            for i in at + 1..next { remember(bytes, i, mut heads, mut before) }
+            at = next
+            from = next
+            held = (0, 0)
+            continue
+        }
+        held = found
+        at += 1
+    }
+    if from < end { out.push(Command { from, added: end - from, size: 0, distance: 0 }) }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_at(bytes: Vec<u8>, at: u64) -> u64 {
+    let v = bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24
+    ((v * 0x9e37_79b1) >> 17).to_u64()
+}
+
+priv fn remember(bytes: Vec<u8>, at: u64, mut heads: Vec<u32>, mut before: Vec<u32>) {
+    if at + LEAST_MATCH > bytes.len() { return }
+    let h = hash_at(bytes, at)
+    before[at] = heads[h]
+    heads[h] = at.to_u32() + 1
+}
+
+/// The size of the longest copy for `at`, or 0, and how far back it is.
+priv fn longest_match(bytes: Vec<u8>, at: u64, end: u64, heads: Vec<u32>, before: Vec<u32>) -> (u64, u64) {
+    let best = (0u64, 0u64)
+    if at + LEAST_MATCH > end { return best }
+    let place = heads[hash_at(bytes, at)].to_u64()
+    for _ in 0..MATCH_TRIES {
+        if place == 0 || at - (place - 1) > (1 << 24) - 16 { break }
+        let i = place - 1
+        let size: u64 = 0
+        while at + size < end && bytes[i + size] == bytes[at + size] { size += 1 }
+        if size >= LEAST_MATCH && size > best.0 { best = (size, at - i) }
+        if at + size == end { break }
+        place = before[i].to_u64()
+    }
+    best
+}
+
+/// Which of `ranges` holds `v`: the last one that starts at or below it.
+priv fn range_of(ranges: [(u64, u64)], v: u64) -> u64 {
+    let n = ranges.len() - 1
+    while ranges[n].0 > v { n -= 1 }
+    n
+}
+
+/// Writes one part of a stream. `recent` has the last distances, latest first.
+priv fn write_commands(bytes: Vec<u8>, commands: Vec<Command>, mut recent: [u64; 4], mut w: BitWriter) {
+    // Symbols of the commands, and of the distances if they have one, with the bits that follow.
+    let kinds: Vec<u64> = []
+    let places: Vec<(u64, u64, u64)> = []
+    let literal_counts = Vec.filled<u32>(256, 0)
+    let command_counts = Vec.filled<u32>(704, 0)
+    let distance_counts = Vec.filled<u32>(64, 0)
+    for c in commands {
+        for b in bytes[c.from..c.from + c.added] { literal_counts[b] += 1 }
+        let add = range_of(ADDED, c.added)
+        let copy = range_of(REPEATED, std.num.max(c.size, 2))
+        let place = (0u64, 0u64, 0u64)
+        let known = for k in 0..4u64 {
+            if recent[k] == c.distance {
+                place.0 = k
+                break true
+            }
+        } else { false }
+        if c.size > 0 && !known {
+            let d = c.distance + 3
+            let n = floor_log2(d.to_u32()).to_u64() - 1
+            place = (16 + 2 * (n - 1) + (d >> n & 1), n, d & ((1u64 << n) - 1))
+        }
+        if c.size > 0 && place.0 > 0 { recent = [c.distance, recent[0], recent[1], recent[2]] }
+        let implied = (place.0 == 0 || c.size == 0) && add < 8 && copy < 16
+        let row: u64 = if implied { copy / 8 } else { 2 }
+        if !implied { while COMMANDS[row] != (add / 8, copy / 8) { row += 1 } }
+        let kind = row * 64 + add % 8 * 8 + copy % 8
+        kinds.push(kind)
+        command_counts[kind] += 1
+        if c.size > 0 && !implied { distance_counts[place.0] += 1 }
+        places.push(place)
+    }
+    w.write(3, 0) // one type of block each
+    w.write(6, 0) // no distances with symbols of their own
+    w.write(2, 0) // how to pick contexts, which there is one of
+    w.write(2, 0) // one code for literals, and one for distances
+    let literals = write_prefix_code(literal_counts, mut w)
+    let codes = write_prefix_code(command_counts, mut w)
+    let distances = write_prefix_code(distance_counts, mut w)
+    for i in 0..commands.len() {
+        let c = commands[i]
+        codes.write(kinds[i], mut w)
+        let (add, extra) = ADDED[range_of(ADDED, c.added)]
+        w.write(extra, c.added - add)
+        let size = std.num.max(c.size, 2)
+        let (copy, more) = REPEATED[range_of(REPEATED, size)]
+        w.write(more, size - copy)
+        for b in bytes[c.from..c.from + c.added] { literals.write(b.to_u64(), mut w) }
+        if c.size > 0 && kinds[i] >= 128 {
+            let (symbol, n, bits) = places[i]
+            distances.write(symbol, mut w)
+            w.write(n, bits)
+        }
+    }
+}
+
+@inline
+priv fn PrefixCode.write(p: PrefixCode, symbol: u64, mut w: BitWriter) { w.write(p.lengths[symbol].to_u64(), p.bits[symbol].to_u64()) }
+
+/// Describes a code that suits symbols that occur as often as `counts` says. The other side of
+/// [[read_code_lengths]].
+priv fn write_prefix_code(counts: Vec<u32>, mut w: BitWriter) -> PrefixCode {
+    let used: Vec<u64> = []
+    for s in 0..counts.len() { if counts[s] > 0 { used.push(s) } }
+    if used.len() == 0 { used.push(0) }
+    let lengths = code_lengths(counts, LONGEST_CODE)
+    if used.len() > 4 {
+        write_code_lengths(lengths, mut w)
+        return prefix_code(move lengths)
+    }
+    // Few symbols are listed, those with the shortest codes first.
+    let listed: Vec<u64> = []
+    for length in 0..4u64 {
+        for s in used { if lengths[s].to_u64() == length { listed.push(s) } }
+    }
+    w.write(2, 1)
+    w.write(2, listed.len() - 1)
+    for s in listed { w.write(ceil_log2(counts.len()), s) }
+    if listed.len() == 4 { w.write(1, if lengths[listed[0]] == 1 { 1 } else { 0 }) }
+    prefix_code(move lengths)
+}
+
+/// The codes that [[prefix_slots]] takes from these lengths.
+priv fn prefix_code(move lengths: Vec<u8>) -> PrefixCode {
+    let bits = Vec.filled<u32>(lengths.len(), 0)
+    let code: u32 = 0
+    for length in 1..LONGEST_CODE.to_u32() + 1 {
+        for s in 0..lengths.len() {
+            if lengths[s].to_u32() != length { continue }
+            for bit in 0..length { bits[s] |= (code >> bit & 1) << (length - 1 - bit) }
+            code += 1
+        }
+        code <<= 1
+    }
+    PrefixCode { bits: move bits, lengths: move lengths }
+}
+
+/// How long the codes of symbols are that together take the fewest bits, and at most `limit` each. A lone symbol
+/// takes none.
+priv fn code_lengths(counts: Vec<u32>, limit: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(counts.len(), 0)
+    // The higher the least count, the more alike the lengths are.
+    let least: u64 = 1
+    loop {
+        // Leaves first, by count, then the nodes that join two others, whose counts only grow.
+        let leaves: Vec<(u64, u64)> = []
+        for s in 0..counts.len() { if counts[s] > 0 { leaves.push((std.num.max(counts[s].to_u64(), least), s)) } }
+        if leaves.len() < 2 { return out }
+        leaves.sort()
+        let weights: Vec<u64> = []
+        for leaf in leaves { weights.push(leaf.0) }
+        let parents = Vec.filled<u64>(2 * leaves.len() - 1, 0)
+        let (leaf, joined) = (0u64, leaves.len())
+        while weights.len() < parents.len() {
+            let sum: u64 = 0
+            for _ in 0..2 {
+                let first = leaf < leaves.len() && (joined == weights.len() || weights[leaf] <= weights[joined])
+                let n = if first { leaf } else { joined }
+                if first { leaf += 1 } else { joined += 1 }
+                sum += weights[n]
+                parents[n] = weights.len()
+            }
+            weights.push(sum)
+        }
+        let depths = Vec.filled<u64>(parents.len(), 0)
+        let deepest: u64 = 0
+        for back in 1..parents.len() {
+            let n = parents.len() - 1 - back
+            depths[n] = depths[parents[n]] + 1
+            deepest = std.num.max(deepest, depths[n])
+        }
+        if deepest <= limit {
+            for i in 0..leaves.len() { out[leaves[i].1] = depths[i].to_u8() }
+            return out
+        }
+        least *= 2
+    }
+}
+
+/// Writes lengths of more than four codes, with runs of them put as repetitions.
+priv fn write_code_lengths(lengths: Vec<u8>, mut w: BitWriter) {
+    let size = lengths.len()
+    while lengths[size - 1] == 0 { size -= 1 }
+    // Symbols, each with the bits that follow.
+    let tokens: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < size {
+        let length = lengths[at]
+        let run: u64 = 1
+        while at + run < size && lengths[at + run] == length { run += 1 }
+        at += run
+        if length > 0 {
+            tokens.push((length.to_u64(), 0))
+            run -= 1
+        }
+        if run < 3 {
+            for _ in 0..run { tokens.push((length.to_u64(), 0)) }
+            continue
+        }
+        let (symbol, bits): (u64, u64) = if length > 0 { (16, 2) } else { (17, 3) }
+        // Repetitions in a row count like digits, the first one highest.
+        let digits: Vec<u64> = []
+        run -= 3
+        loop {
+            digits.push(run & ((1u64 << bits) - 1))
+            run >>= bits
+            if run == 0 { break }
+            run -= 1
+        }
+        for i in 0..digits.len() { tokens.push((symbol, digits[digits.len() - 1 - i])) }
+    }
+    let counts = Vec.filled<u32>(18, 0)
+    for (symbol, _) in tokens { counts[symbol] += 1 }
+    let of_lengths = code_lengths(counts, 5)
+    let lone = true
+    for l in of_lengths { if l > 0 { lone = false } }
+    // A lone length takes no bits, but its code is described all the same.
+    let described = of_lengths.clone()
+    if lone { described[tokens[0].0] = 5 }
+    w.write(2, 0) // none skipped
+    let space: u64 = 32
+    for s in LENGTH_ORDER {
+        let length = described[s].to_u64()
+        let (bits, code) = [(2u64, 0u64), (4, 7), (3, 3), (2, 2), (2, 1), (4, 15)][length]
+        w.write(bits, code)
+        if length > 0 { space -= 32u64 >> length }
+        if space == 0 { break }
+    }
+    let codes = prefix_code(move of_lengths)
+    for (symbol, bits) in tokens {
+        codes.write(symbol, mut w)
+        if symbol > 15 { w.write(symbol - 14, bits) }
+    }
+}
