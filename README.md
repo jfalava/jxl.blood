@@ -114,7 +114,7 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.18.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.19.0 --path jxl
 ```
 
 ```blood
@@ -179,7 +179,7 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.18.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.19.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading
@@ -210,7 +210,7 @@ exactly if that is smaller, and then it has no such preview.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.
 - At the same visual quality, photos come out about as large as from libjxl's `cjxl` 0.13 at its default
-  effort. Over 15 photos they were 1% larger by SSIMULACRA2 and 3% smaller by Butteraugli.
+  effort. Over 15 photos they were the same size by SSIMULACRA2 and 4% smaller by Butteraugli.
 - Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
   that was 60% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
   44%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at
@@ -235,7 +235,7 @@ exactly if that is smaller, and then it has no such preview.
 - It still fails with `Unsupported` on losslessly stored XYB colors, gray profiles without a curve, and kinds
   of channels that the format has no name for yet.
 - Repacked JPEG files come out about as large as from `cjxl`, which is a fifth smaller than the JPEG
-  file. Over 116 files they were 0.6% larger in all, and under 2 KB about 100 bytes larger each. Metadata
+  file. Over 116 files they were 0.2% larger in all, and under 2 KB about 100 bytes larger each. Metadata
   isn't compressed, which `cjxl` does, so files with a lot of it gain less. Every result is restored once before
   it is returned. JPEG files with four inks, 12 bits or arithmetic coding can't be repacked.
 - The layers of a picture, or of one frame of an animation, can have about 537 million pixels in all.
