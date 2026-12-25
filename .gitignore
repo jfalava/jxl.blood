@@ -1,4 +1,3 @@
-/.blood/
 /out/
 /node_modules/
 *.wasm

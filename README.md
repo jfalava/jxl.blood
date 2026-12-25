@@ -13,7 +13,7 @@ This is an experiment: Blood is pre-alpha, and so is this.
 
 ## Build
 
-You need Blood 0.0.22 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
+You need Blood 0.0.23 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
 `BLOOD_WASM_LD` can point to.
 
 ```sh
@@ -135,7 +135,7 @@ fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
 `jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.Animation`, `jxl.distance_for_quality`,
 `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
 `jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
-API. Blood 0.0.22 can't hide the other public names, which can change at any time.
+API. Blood 0.0.23 can't hide the other public names, which can change at any time.
 
 `jxl.Animation` encodes frames one at a time. Later frames only take room for what changes.
 

@@ -71,7 +71,7 @@ pub fn Animation.finish(move a: Animation) -> Vec<u8> fails { Error } {
 }
 
 /// Appends the last frame to the file, which has to start with one that covers the whole picture.
-pub fn Animation.write_next(mut a: Animation, last: bool) {
+priv fn Animation.write_next(mut a: Animation, last: bool) {
     let (w, h) = (a.width.to_u64(), a.height.to_u64())
     let first = a.before.len() == 0
     let area = if first { Area { x: 0, y: 0, w, h } } else { changed(a.before, a.next, w, h) }
@@ -108,7 +108,7 @@ priv fn cut_out(rgba: [u8], w: u64, area: Area) -> Vec<u8> {
 }
 
 /// Writes what comes before the first frame.
-pub fn Animation.write_start(mut a: Animation, lossy: bool) {
+priv fn Animation.write_start(mut a: Animation, lossy: bool) {
     let (_, colors) = looks(a.icc, a.meaning, if lossy { a.distance } else { 0.0 }, false)
     let out = BitWriter.new()
     write_image_header(a.width, a.height, lossy, a.clear, false, colors, .Some(a.loops), mut out)
