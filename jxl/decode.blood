@@ -394,7 +394,7 @@ priv fn draw_whole<T: Sample + Copy>(header: Header, frame: Frame, colors: Optio
             while x + 8 <= w && space.scene is .None {
                 let light = eight_lights(sheet, space, row + x)
                 for c in 0..3u64 {
-                    for i in 0..8u64 { rgba[out + (x + i) * 4 + c] = space.sample<T>(c, light[c * 8 + i]) }
+                    for i in 0..8u64 { rgba[out + (x + i) * 4 + c] = Sample.of<T>(space.number(c, light[c * 8 + i])) }
                 }
                 x += 8
             }
@@ -403,7 +403,7 @@ priv fn draw_whole<T: Sample + Copy>(header: Header, frame: Frame, colors: Optio
             let to = out + x * 4
             if colors is .Some(space) {
                 let light = light_at(sheet, space, row + x)
-                for c in 0..3u64 { rgba[to + c] = space.sample<T>(c, light[c]) }
+                for c in 0..3u64 { rgba[to + c] = Sample.of<T>(space.number(c, light[c])) }
             } else {
                 let color = plain_color(sheet, frame.ycc, row + x)
                 for c in 0..3u64 { rgba[to + c] = Sample.of<T>(color[c]) }
@@ -422,16 +422,33 @@ priv fn draw_whole<T: Sample + Copy>(header: Header, frame: Frame, colors: Optio
 priv fn values_of(header: Header, frame: Frame, colors: Option<Unspace>, move content: Content) -> Canvas {
     let (w, h) = (content.w, content.h)
     let out = Canvas { px: Vec.filled<f32>(w * h * (3 + header.extras.len()), 0.0), w, h }
-    for i in 0..w * h {
-        let from = i / w * content.sheet.stride + i % w
-        let color = if !header.meaning.xyb && colors is .Some(space) {
-            let light = light_at(content.sheet, space, from)
-            [space.value(0, light[0]), space.value(1, light[1]), space.value(2, light[2])]
-        } else { plain_color(content.sheet, frame.ycc, from) }
-        for c in 0..3u64 { out.px[c * w * h + i] = color[c] }
+    let size = w * h
+    for y in 0..h {
+        let (row, to) = (y * content.sheet.stride, y * w)
+        let x: u64 = 0
+        if !header.meaning.xyb && colors is .Some(space) {
+            // The same as below, for eight pixels at a time.
+            while x + 8 <= w && space.scene is .None {
+                let light = eight_lights(content.sheet, space, row + x)
+                for c in 0..3u64 {
+                    for i in 0..8u64 { out.px[c * size + to + x + i] = space.number(c, light[c * 8 + i]) }
+                }
+                x += 8
+            }
+            while x < w {
+                let light = light_at(content.sheet, space, row + x)
+                for c in 0..3u64 { out.px[c * size + to + x] = space.number(c, light[c]) }
+                x += 1
+            }
+        }
+        while x < w {
+            let color = plain_color(content.sheet, frame.ycc, row + x)
+            for c in 0..3u64 { out.px[c * size + to + x] = color[c] }
+            x += 1
+        }
     }
     for n in 0..content.extras.len() {
-        for i in 0..w * h { out.px[(3 + n) * w * h + i] = content.extras[n].px[i] }
+        for i in 0..size { out.px[(3 + n) * size + i] = content.extras[n].px[i] }
     }
     out
 }

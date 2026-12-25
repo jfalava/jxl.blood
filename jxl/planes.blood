@@ -6,6 +6,8 @@ namespace jxl
 /// channel of the same shape, starting with the last.
 priv const STREAM: u32 = 1
 priv const OTHERS: u32 = 16
+/// Properties below this are kept for each pixel: those that aren't of others, and those of `MOST_OTHERS`.
+priv const KEPT: u32 = 28
 /// Marks a leaf in place of a property.
 priv const LEAF: u32 = 65_535
 /// The most nodes a tree can have.
@@ -139,9 +141,10 @@ priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Valu
     }
     let state = Weighted.new(if weighted { w } else { 0 }, set.tuning)
     let by_error = leaves_by_error(nodes)
+    let forks = if by_error.len() > 0 { [] } else { fork(nodes) }
     let px = Vec.with_capacity<i32>(w * h)
-    // The properties below `OTHERS`, of one pixel.
-    let known = [0i32; 16]
+    // The properties below `KEPT`, of one pixel.
+    let known = [0i32; 28]
     known[0] = c.to_i32()
     known[1] = stream.to_i32()
     for y in 0..h {
@@ -165,10 +168,16 @@ priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Valu
                 known[3] = x.to_i32()
                 look_around(px, w, x, y, left, top, corner, mut known)
                 known[15] = recent
-                while n.property != LEAF {
-                    let v = if n.property < OTHERS { known[n.property] } else { other_property(set, others, n.property - OTHERS, x, y) }
-                    n = nodes[if v > n.split { n.next } else { n.next + 1 }]
+                look_back(set, others, x, y, mut known)
+                let f = forks[0]
+                while f.first != LEAF {
+                    let v = if f.first < KEPT { known[f.first] } else { other_property(set, others, f.first - OTHERS, x, y) }
+                    let side: u64 = if v > f.split { 0 } else { 1 }
+                    let p = f.second[side]
+                    let v2 = if p < KEPT { known[p] } else { other_property(set, others, p - OTHERS, x, y) }
+                    f = forks[f.next + side * 2 + (if v2 > f.splits[side] { 0u64 } else { 1 })]
                 }
+                n = nodes[f.next]
             }
             let guess = if n.predictor == WEIGHTED { (state.guess + 3) >> 3 } else { predict(n.predictor, px, w, x, y, left, top, corner) }
             let v = (unpack_signed(values.next(tree.book, n.next, mut r)?).to_i64() * n.step.to_i64() + guess + n.split.to_i64()).to_i32()
@@ -179,11 +188,43 @@ priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Valu
     px
 }
 
+/// Two levels of a tree in one step: a property and its split, then those of both nodes after it. The four that
+/// follow start at `next`. For a leaf, `next` is its node.
+@derive(Copy)
+priv struct Fork { priv first: u32, priv split: i32, priv second: [u32; 2], priv splits: [i32; 2], priv next: u64 }
+
+priv fn fork(nodes: Vec<Node>) -> Vec<Fork> {
+    let from: Vec<u64> = [0]
+    let out: Vec<Fork> = []
+    while out.len() < from.len() {
+        let at = from[out.len()]
+        let n = nodes[at]
+        let f = Fork { first: n.property, split: n.split, second: [CHANNEL; 2], splits: [0; 2], next: at }
+        if n.property != LEAF {
+            f.next = from.len()
+            for side in 0..2u64 {
+                let below = nodes[n.next + side]
+                if below.property == LEAF {
+                    // Whichever way it goes from there.
+                    for _ in 0..2 { from.push(n.next + side) }
+                } else {
+                    f.second[side] = below.property
+                    f.splits[side] = below.split
+                    from.push(below.next)
+                    from.push(below.next + 1)
+                }
+            }
+        }
+        out.push(f)
+    }
+    out
+}
+
 /// Sets the properties that follow from the values around one, all from 4 to 14. Before that, number 9 is
 /// that of the value to its left.
 @inline(always)
 @overflow(wrap)
-priv fn look_around(px: [i32], w: u64, x: u64, y: u64, left: i32, top: i32, corner: i32, mut known: [i32; 16]) {
+priv fn look_around(px: [i32], w: u64, x: u64, y: u64, left: i32, top: i32, corner: i32, mut known: [i32]) {
     let at = y * w + x
     known[4] = magnitude(top)
     known[5] = magnitude(left)
@@ -242,6 +283,24 @@ priv fn other_property(set: Set, others: Vec<u64>, i: u32, x: u64, y: u64) -> i3
         v -= gradient(top, left, if x > 0 && y > 0 { c.px[at - c.w - 1] } else { left })
     }
     if i % 2 == 0 { magnitude(v) } else { v }
+}
+
+/// Sets the properties that depend on the last channels before, all that [[other_property]] gives for them.
+@inline(always)
+@overflow(wrap)
+priv fn look_back(set: Set, others: Vec<u64>, x: u64, y: u64, mut known: [i32; 28]) {
+    for k in 0..std.num.min(others.len(), MOST_OTHERS) {
+        let c = set.channels[others[k]]
+        let at = y * c.w + x
+        let v = c.px[at]
+        let left = if x > 0 { c.px[at - 1] } else { 0 }
+        let top = if y > 0 { c.px[at - c.w] } else { left }
+        let off = v - gradient(top, left, if x > 0 && y > 0 { c.px[at - c.w - 1] } else { left })
+        known[16 + 4 * k] = magnitude(v)
+        known[17 + 4 * k] = v
+        known[18 + 4 * k] = magnitude(off)
+        known[19 + 4 * k] = off
+    }
 }
 
 /// How far a value is from 0. That of the lowest one doesn't fit, and stays as it is.
