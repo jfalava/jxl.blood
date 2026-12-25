@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
 
 concurrency:
@@ -39,3 +40,28 @@ jobs:
       - run: blood build bjxl.main -o out/bjxl
       - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
       - run: node wasm/check.mjs out/jxl.wasm out/bjxl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: module
+          path: |
+            out/jxl.wasm
+            wasm/convert.mjs
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: module
+          path: module
+      - run: gh release create "$TAG" module/out/jxl.wasm module/wasm/convert.mjs --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "The built WebAssembly module, and its JavaScript loader."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
