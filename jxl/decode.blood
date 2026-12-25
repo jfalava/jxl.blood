@@ -216,7 +216,7 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
                         }
                         picture = put_layer(f.header, frame, picture, mut f.pictures)
                     }
-                    if ends { rgba = samples_of<T>(f.header, f.inks, picture) }
+                    if ends { rgba = samples_of<T>(f.header, f.colors, f.inks, picture) }
                     if kept {
                         f.stored[frame.place] = Content.empty()
                         f.pictures[frame.place] = move picture
@@ -346,6 +346,7 @@ priv fn copy_of(content: Content) -> Content {
 
 /// Whether nothing but how opaque it is can change the colors of a finished picture.
 priv fn is_whole(header: Header) -> bool {
+    if header.meaning.xyb { return false }
     for e in header.extras {
         if e.multiplied || !(e.kind is .Alpha || e.kind is .Other) { return false }
     }
@@ -423,7 +424,7 @@ priv fn values_of(header: Header, frame: Frame, colors: Option<Unspace>, move co
     let out = Canvas { px: Vec.filled<f32>(w * h * (3 + header.extras.len()), 0.0), w, h }
     for i in 0..w * h {
         let from = i / w * content.sheet.stride + i % w
-        let color = if colors is .Some(space) {
+        let color = if !header.meaning.xyb && colors is .Some(space) {
             let light = light_at(content.sheet, space, from)
             [space.value(0, light[0]), space.value(1, light[1]), space.value(2, light[2])]
         } else { plain_color(content.sheet, frame.ycc, from) }
@@ -443,8 +444,13 @@ priv fn black_of(header: Header) -> Option<u64> {
     .None
 }
 
+/// How files that store X, Y and what B has more than Y as numbers from 0 to 1 scale them, and what they add to
+/// the first and last before that.
+priv const XYB_SCALES: [f32; 3] = [22.995788804, 1.183000077, 1.502141333]
+priv const XYB_OFFSETS: [f32; 2] = [0.015386134, 0.27770459]
+
 /// Rounds a finished picture to samples, with all that its channels do to the colors.
-priv fn samples_of<T: Sample + Copy>(header: Header, inks: Option<Inks>, picture: Canvas) -> Vec<T> {
+priv fn samples_of<T: Sample + Copy>(header: Header, colors: Option<Unspace>, inks: Option<Inks>, picture: Canvas) -> Vec<T> {
     let size = picture.w * picture.h
     let out = Vec.filled<T>(4 * size, Sample.of<T>(1.0))
     let plain = is_whole(header)
@@ -473,6 +479,11 @@ priv fn samples_of<T: Sample + Copy>(header: Header, inks: Option<Inks>, picture
                 k.on_screen([1.0 - color[0], 1.0 - color[1], 1.0 - color[2], 1.0 - left])
             } else { [color[0] * left, color[1] * left, color[2] * left] }
         }
+        if header.meaning.xyb && colors is .Some(space) {
+            let y = color[1] / XYB_SCALES[1]
+            let light = light_from(color[0] / XYB_SCALES[0] - XYB_OFFSETS[0], y, color[2] / XYB_SCALES[2] - XYB_OFFSETS[1] + y, space)
+            for c in 0..3u64 { color[c] = space.value(c, light[c]) }
+        }
         for c in 0..3u64 { out[i * 4 + c] = Sample.of<T>(color[c]) }
     }
     out
@@ -481,10 +492,14 @@ priv fn samples_of<T: Sample + Copy>(header: Header, inks: Option<Inks>, picture
 /// Converts X, Y and B to amounts of red, green and blue light.
 @inline
 priv fn light_at(sheet: Sheet, space: Unspace, from: u64) -> [f32; 3] {
-    let (x, y) = (sheet.px[from], sheet.px[sheet.size + from])
+    light_from(sheet.px[from], sheet.px[sheet.size + from], sheet.px[2 * sheet.size + from], space)
+}
+
+@inline
+priv fn light_from(x: f32, y: f32, b: f32, space: Unspace) -> [f32; 3] {
     let l = y + x + space.roots[0]
     let m = y - x + space.roots[1]
-    let s = sheet.px[2 * sheet.size + from] + space.roots[2]
+    let s = b + space.roots[2]
     l = l * l * l - space.biases[0]
     m = m * m * m - space.biases[1]
     s = s * s * s - space.biases[2]

@@ -80,7 +80,7 @@ priv fn known_colors(icc: [u8]) -> Option<(Space, Colors)> {
     }
     let found = space_of(icc, 256)?
     for (primaries, curve) in [(SRGB_PRIMARIES, Curve.Srgb), (P3_PRIMARIES, Curve.Srgb), (ADOBE_PRIMARIES, Curve.Power(563.0 / 256.0))] {
-        let m = Meaning { gray: false, stored: false, white: D65, primaries, curve, brightness: 255.0 }
+        let m = Meaning { gray: false, xyb: false, stored: false, white: D65, primaries, curve, brightness: 255.0 }
         if space_for(m, 256) is .Some(space) {
             if alike(found, space) { return .Some((space, .Named(m))) }
         }
@@ -355,6 +355,8 @@ priv fn near_kind(b: u8) -> u32 {
 @derive(Copy)
 pub struct Meaning {
     priv gray: bool,
+    /// Whether whole numbers stand for X, Y and what B has more than Y, instead of red, green and blue.
+    priv xyb: bool,
     /// Whether a profile follows the header and says the rest.
     priv stored: bool,
     /// The x and y of white, and of red, green and blue.
@@ -380,7 +382,7 @@ priv const ADOBE_PRIMARIES: [f64; 6] = [0.64, 0.33, 0.21, 0.71, 0.15, 0.06]
 priv const BT2100_PRIMARIES: [f64; 6] = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046]
 
 pub fn Meaning.srgb() -> Meaning {
-    Meaning { gray: false, stored: false, white: D65, primaries: SRGB_PRIMARIES, curve: .Srgb, brightness: 255.0 }
+    Meaning { gray: false, xyb: false, stored: false, white: D65, primaries: SRGB_PRIMARIES, curve: .Srgb, brightness: 255.0 }
 }
 
 priv fn is_srgb(m: Meaning) -> bool { m.curve is .Srgb && same_colors(m.white, m.primaries, D65, SRGB_PRIMARIES) }
@@ -464,12 +466,13 @@ priv fn read_colors(lossy: bool, mut r: BitReader) -> Meaning fails { DecodeErro
     out.stored = r.read(1) == 1
     let space = r.pick(name)
     // 2 is for X, Y and B themselves, and 3 for what has no name, such as inks.
-    if space > 3 || space == 2 && !lossy { fail .Unsupported }
+    if space > 3 { fail .Malformed }
     out.gray = space == 1
+    out.xyb = space == 2 && !lossy && !out.stored
     if out.stored { return out }
     if space == 3 { return out }
     if space == 2 {
-        // They become sRGB, like other lossy colors.
+        // They become sRGB.
         let _ = r.pick(name)
         return out
     }
@@ -519,8 +522,8 @@ priv fn profile_for(m: Meaning, icc: Vec<u8>) -> Vec<u8> fails { DecodeError } {
         if !m.gray { return icc.clone() }
         // Equal amounts of any primaries make the same gray.
         let curve = if is_profile_for(icc, b"GRAY") { tag(icc, b"kTRC").to_vec() } else { [] }
-        if curve.len() < 12 { fail .Unsupported }
-        return make_profile(D65, SRGB_PRIMARIES, curve, .None) ?? fail .Unsupported
+        if curve.len() < 12 { return [] }
+        return make_profile(D65, SRGB_PRIMARIES, curve, .None) ?? []
     }
     if is_srgb(m) { return [] }
     make_profile(m.white, m.primaries, curve_tag(m.curve), code_of(m)) ?? fail .Malformed

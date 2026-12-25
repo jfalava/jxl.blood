@@ -74,9 +74,9 @@ priv fn scene_of(m: Meaning, power: f64) -> Option<([f32; 3], f32)> {
     .Some(([lights[3].to_f32(), lights[4].to_f32(), lights[5].to_f32()], power.to_f32()))
 }
 
-/// What a decoded lossy picture's colors become. Empties `icc` if it can't be used, which leaves sRGB.
+/// What the X, Y and B of a decoded picture become. Empties `icc` if it can't be used, which leaves sRGB.
 priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
-    if !header.lossy { return .None }
+    if !header.lossy && !header.meaning.xyb { return .None }
     let m = header.meaning
     let from_sum = [0.0f64; 9]
     let numbers: Vec<f32> = []

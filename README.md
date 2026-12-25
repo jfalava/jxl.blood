@@ -248,8 +248,8 @@ with transparency have none either.
   roughly right.
 - HDR pictures keep their PQ or HLG numbers. Their profile dims what is brighter than usual
   screens can show, and names the real curve for programs that know it.
-- It still fails with `Unsupported` on losslessly stored XYB colors, gray profiles without a curve, and kinds
-  of channels that the format has no name for yet.
+- It fails with `Unsupported` on kinds of channels that the format has no name for yet, as libjxl does. Gray
+  pictures whose profile has no curve are shown as sRGB.
 - Repacked JPEG files come out about as large as from `cjxl`, which is a fifth smaller than the JPEG
   file. Over 381 files they were 0.3% larger in all, and under 2 KB about 100 bytes larger each. Every result
   is restored once before it is returned. JPEG files with four inks, 12 bits or arithmetic coding can't be

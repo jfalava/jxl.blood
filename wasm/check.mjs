@@ -643,6 +643,28 @@ function cjxl(file, ...options) {
     }
   }
 
+  // Numbers that stand for X, Y and B themselves, without loss.
+  const linear = Float64Array.from({ length: 256 }, (_, i) => (i <= 10 ? i / 255 / 12.92 : ((i / 255 + 0.055) / 1.055) ** 2.4));
+  const bias = 0.0037930732552754493;
+  const cones = [[0.3, 0.622, 0.078], [0.23, 0.692, 0.078], [0.2434226892, 0.2047674442, 0.5518098666]];
+  const steps = Buffer.alloc(300 * 280 * 6);
+  for (let i = 0; i < 300 * 280; i++) {
+    const [l, m, s] = cones.map((mix) => Math.cbrt(mix.reduce((sum, v, c) => sum + v * linear[source.pixels[i * 3 + c]], bias)) - Math.cbrt(bias));
+    const [x, y] = [(l - m) / 2, (l + m) / 2];
+    [(x + 0.015386134) * 22.995788804, y * 1.183000077, (s - y + 0.27770459) * 1.502141333].forEach((v, c) => {
+      steps.writeUInt16BE(Math.min(65535, Math.max(0, Math.round(v * 65535))), (i * 3 + c) * 2);
+    });
+  }
+  const xyb = cjxl(Buffer.concat([Buffer.from("P6\n300 280\n65535\n"), steps]), "-d", "0", "-x", "color_space=XYB_Per");
+  checkDecoder("lossless XYB", xyb, source, source.pixels, 0);
+
+  // A gray profile that doesn't say what the numbers mean.
+  const vague = Buffer.from(profile([2.2]));
+  vague.write("GRAY", 16);
+  const level = { w: 300, h: 280, channels: 1, pixels: Buffer.from(source.pixels.filter((_, i) => i % 3 === 0)) };
+  const levels = Buffer.from(source.pixels.map((_, i) => level.pixels[Math.floor(i / 3)]));
+  checkDecoder("gray profile without a curve", cjxl(png(300, 280, 1, level.pixels, vague), "-d", "0"), source, levels, 0);
+
   const fractions = Buffer.alloc(300 * 280 * 12);
   for (let y = 0; y < 280; y++) {
     // Rows go up. Some values are below black or past white, which has to stay between them.
