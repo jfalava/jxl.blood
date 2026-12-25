@@ -383,7 +383,8 @@ priv fn x_ratio(v: i32) -> f32 { v.to_f32() * 0.011904762 }
 priv fn b_ratio(v: i32) -> f32 { 1.0 + v.to_f32() * 0.011904762 }
 
 /// Whether a block is mostly flat but has a sharp edge, as text and drawings do: at least
-/// `FLAT_PAIRS` of its 112 pairs of neighbors differ by under a sixteenth of the largest step.
+/// `FLAT_PAIRS` of its 112 pairs of neighbors differ by under a sixteenth of the largest step, which is at least
+/// `LEAST_EDGE`.
 @inline
 priv fn has_hard_edge(px: [f32], at: u64) -> bool { hard_edge(px, at).0 }
 
@@ -404,6 +405,7 @@ priv fn hard_edge(px: [f32], at: u64) -> (bool, f32) {
     }
     let top: f32 = 0.0
     for v in largest.to_array() { top = std.num.max(top, v) }
+    if top < LEAST_EDGE { return (false, squares.reduce_add()) }
     let small = splat(top * 0.0625)
     let flat = splat(0.0)
     for s in steps { flat = flat + std.simd.f32x8.select(s < small, splat(1.0), splat(0.0)) }
@@ -411,6 +413,8 @@ priv fn hard_edge(px: [f32], at: u64) -> (bool, f32) {
 }
 
 priv const FLAT_PAIRS: f32 = 45.0
+/// Smaller steps aren't edges. One level of 8 bits is up to 0.0042, and smooth colors go up in such steps.
+priv const LEAST_EDGE: f32 = 0.006
 
 /// Room for the coefficients of the largest transform, of Y and of another channel.
 priv struct Trial { priv luma: Vec<f32>, priv coeffs: Vec<f32> }

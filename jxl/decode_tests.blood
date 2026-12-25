@@ -167,7 +167,8 @@ test "the first bytes of a file show what is there" {
     for i in 0..px.len() {
         if i % 4 != 3 { px[i] = (90 + (i / 4 % w + i / 4 / w) * 80 / (w + h) + i % 4 * 10).to_u8() }
     }
-    let lossy = encode(px, w.to_u32(), h.to_u32(), 0.5, b"")?
+    // [[encode]] would return an exact one, which is smaller here.
+    let lossy = encode_as<u8>(px, w, h, 0.5, b"", .None, false, std.u64.MAX)
     let blurred = part(lossy[..lossy.len() - 1], w * h)?
     assert blurred.len() == px.len()
     assert blurred != decode(lossy, w * h)?.rgba

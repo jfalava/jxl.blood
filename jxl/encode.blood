@@ -515,8 +515,8 @@ priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, early: bool, par
     w.write(1, 0) // frame header with explicit fields
     w.write(2, 0) // regular frame
     w.write(1, 0) // VarDCT
-    w.write(2, 2) // flags follow, minus 17
-    w.write(8, 128 - 17 + (if parts { 2 } else { 0 })) // no smoothing of block means, and maybe parts to add
+    w.write(2, if parts { 1 } else { 0 }) // whether flags follow, minus 1
+    if parts { w.write(4, 1) } // parts to add
     w.write(2, 0) // no upsampling
     if alpha { w.write(2, 0) } // nor of alpha
     w.write(3, p.x_scale.to_u64())

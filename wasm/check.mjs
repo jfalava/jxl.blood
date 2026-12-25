@@ -658,6 +658,16 @@ function cjxl(file, ...options) {
   const xyb = cjxl(Buffer.concat([Buffer.from("P6\n300 280\n65535\n"), steps]), "-d", "0", "-x", "color_space=XYB_Per");
   checkDecoder("lossless XYB", xyb, source, source.pixels, 0);
 
+  // Smooth colors go up in steps of one, which aren't edges. If the encoder takes them for some, blocks show.
+  const slope = Buffer.from(Uint8Array.from({ length: 300 * 280 * 3 }, (_, i) => {
+    const [x, y, c] = [Math.floor(i / 3) % 300, Math.floor(i / 900), i % 3];
+    return Math.round(128 + 50 * Math.sin(x / 140 + c) * Math.cos(y / 170 - c));
+  }));
+  const soft = { w: 300, h: 280, channels: 3, pixels: slope };
+  const { decoded: shown, problem: refused } = decode(convert(module, png(300, 280, 3, slope), { quality: 90 }), soft);
+  const close = refused ? 0 : psnr(soft, shown);
+  check("smooth colors", refused ?? (close < 51.5 && `${close.toFixed(1)} dB`));
+
   // A gray profile that doesn't say what the numbers mean.
   const vague = Buffer.from(profile([2.2]));
   vague.write("GRAY", 16);
