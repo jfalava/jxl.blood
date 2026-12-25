@@ -290,7 +290,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
 
     let dc_codes = codes_for(dc, 45)
     let ac_codes: Vec<Codes> = []
-    for streams in mut ac { ac_codes.push(narrow(mut streams)) }
+    for streams in mut ac { ac_codes.push(narrow(mut streams, AC_CONTEXTS, 20)) }
     let sections: Vec<BitWriter> = []
     let global = BitWriter.new()
     if parts is .Some(found) { found.write_places(alpha, mut global) }
@@ -335,20 +335,30 @@ priv fn codes_for(sections: Vec<Vec<u32>>, contexts: u64) -> Codes {
     build_codes(mut histograms)
 }
 
-/// Groups the contexts of AC tokens that are alike, and replaces them by the number of their group.
-priv fn narrow(mut streams: Vec<Vec<u32>>) -> Codes {
-    let histograms = Vec.filled<Histogram>(AC_CONTEXTS, no_counts())
+/// Groups the contexts of AC tokens that are alike, and replaces them by the number of their group. The value
+/// is in the low `bits` of a token.
+priv fn narrow(mut streams: Vec<Vec<u32>>, contexts: u64, bits: u32) -> Codes {
+    let histograms = Vec.filled<Histogram>(contexts, no_counts())
+    let low = (1u32 << bits) - 1
     for tokens in streams {
         for t in tokens {
-            let h = (t >> 20).to_u64()
-            histograms[h].counts[encode_uint(t & 0xf_ffff).token] += 1
+            let h = (t >> bits).to_u64()
+            histograms[h].counts[encode_uint(t & low).token] += 1
             histograms[h].total += 1
         }
     }
     let codes = build_codes(mut histograms)
+    let counts: Vec<Vec<u32>> = []
+    for _ in codes.codes { counts.push([]) }
     for tokens in mut streams {
-        for t in mut tokens { t = word(codes.cluster[(t >> 20).to_u64()].to_u32(), t & 0xf_ffff) }
+        for t in mut tokens {
+            let (c, v) = (codes.cluster[(t >> bits).to_u64()].to_u64(), (t & low).to_u64())
+            while counts[c].len() <= v { counts[c].push(0) }
+            counts[c][v] += 1
+            t = word(c.to_u32(), v.to_u32())
+        }
     }
+    for c in 0..counts.len() { codes.codes[c] = fit_code(counts[c]) }
     codes
 }
 
@@ -543,7 +553,16 @@ priv fn write_sizes(sections: Vec<BitWriter>, mut w: BitWriter) {
 
 priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWriter) {
     w.write(1, 1) // default DC weights
-    let scale = p.global_scale.to_u64()
+    write_scales(p.global_scale.to_u64(), p.quant_dc.to_u64(), mut w)
+    w.write(1, 0) // own block contexts
+    w.write(16, 0) // that depend on neither DC nor quantization
+    write_context_map(BLOCK_KINDS, mut w)
+    w.write(1, 1) // default chroma from luma
+    write_dc_tree(dc_groups, codes, mut w)
+}
+
+/// How finely all coefficients are quantized, and the means.
+priv fn write_scales(scale: u64, quant_dc: u64, mut w: BitWriter) {
     if scale < 2049 {
         w.write(2, 0)
         w.write(11, scale - 1)
@@ -557,7 +576,6 @@ priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWrite
         w.write(2, 3)
         w.write(16, scale - 8193)
     }
-    let quant_dc = p.quant_dc.to_u64()
     if quant_dc == 16 {
         w.write(2, 0)
     } else if quant_dc < 33 {
@@ -570,12 +588,10 @@ priv fn write_dc_global(p: Params, dc_groups: u64, codes: Codes, mut w: BitWrite
         w.write(2, 3)
         w.write(16, quant_dc - 1)
     }
-    w.write(1, 0) // own block contexts
-    w.write(16, 0) // that depend on neither DC nor quantization
-    write_context_map(BLOCK_KINDS, mut w)
-    w.write(1, 1) // default chroma from luma
+}
 
-    // The fixed tree that picks a context for each DC and metadata value.
+/// The fixed tree that picks a context for each DC and metadata value, and its codes.
+priv fn write_dc_tree(dc_groups: u64, codes: Codes, mut w: BitWriter) {
     let tokens: Vec<u32> = []
     for i in 0..TREE_VALUES.len() {
         let value = if i == 1 { pack_signed(1 + dc_groups.to_i32()) } else { TREE_VALUES[i] }
@@ -644,7 +660,8 @@ priv fn dc_tokens(plan: Plan, bx: u64, by: u64) -> Vec<u32> {
     tokens.push(word(RAW + 2, 0)) // no extra DC precision
     tokens.push(word(RAW + 4, 3)) // shared tree, default predictor weights, no transforms
     for c in [1u64, 0, 2] {
-        code_plane(plan.dc[c * blocks..(c + 1) * blocks], plan.bw, bx, by, w, h, .None, mut tokens)
+        let (across, down) = plan.thinned[c]
+        code_plane(plan.dc[c * blocks..(c + 1) * blocks], plan.bw, bx >> across, by >> down, w >> across, h >> down, .None, mut tokens)
     }
 
     let firsts: Vec<u64> = []

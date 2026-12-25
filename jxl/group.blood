@@ -53,6 +53,8 @@ priv struct Plan {
     priv shapes: Vec<u8>,
     /// Chroma factors per tile: X, then B.
     priv chroma: Vec<i32>,
+    /// How often the means of X, Y and B were halved across and down.
+    priv thinned: [(u64, u64); 3],
 }
 
 priv const COVERED: u8 = 255
@@ -70,7 +72,7 @@ priv fn new_plan(w: u64, h: u64) -> Plan {
         quant: Vec.filled<u8>(bw * bh, 1),
         fields: Vec.filled<u8>(bw * bh, 1),
         shapes: Vec.filled<u8>(bw * bh, 0),
-        chroma: Vec.filled<i32>(2 * tw * th, 0),
+        chroma: Vec.filled<i32>(2 * tw * th, 0), thinned: [(0, 0); 3],
     }
 }
 

@@ -94,6 +94,21 @@ priv fn Split.read(s: Split, symbol: u32, mut r: BitReader) -> u32 {
     (top << nbits | r.read(nbits.to_u64()).to_u32()) << s.low | symbol & ((1u32 << s.low) - 1)
 }
 
+/// Splits a value below `COPY`. The other side of [[Split.read]].
+@inline
+@overflow(wrap)
+priv fn split_value(s: Split, v: u32) -> Coded {
+    if v < s.plain { return Coded { token: v, nbits: 0, bits: 0 } }
+    let n = floor_log2(v)
+    let kept = s.high + s.low
+    let nbits = n - kept
+    let top = v >> (n - s.high) & ((1u32 << s.high) - 1)
+    Coded {
+        token: s.plain + ((n - s.exponent) << kept | top << s.low | v & ((1u32 << s.low) - 1)), nbits,
+        bits: v >> s.low & ((1u32 << nbits) - 1),
+    }
+}
+
 priv fn read_context_map(n: u64, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
     let map: Vec<u8> = []
     if r.read(1) == 1 {
