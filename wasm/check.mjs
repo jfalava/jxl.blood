@@ -1013,6 +1013,37 @@ for (const [name, w, h, base64] of [
   });
   check("an animated PNG file", !(loops === 7 && right) && "has other frames");
 
+  // The same with 16 bits: a noisy frame, and one where stripes of it rise by 40,000 and others fall by that much, which
+  // is more than samples can differ by in one direction. The last one is half opaque and goes on top of a part of it.
+  const deepRows = (w, h, sample) => {
+    const rows = Buffer.alloc((w * 8 + 1) * h);
+    for (let i = 0; i < w * h * 4; i++) rows.writeUInt16BE(sample(i >> 2, i % 4), Math.floor(i / (w * 4)) * (w * 8 + 1) + 1 + (i % (w * 4)) * 2);
+    return deflateSync(rows);
+  };
+  const far = (swap) => (i, c) => (c === 3 ? 65535 : ((i * 7919 + c * 104) % 25000) + (((i >> 3) + c) % 2 === 0 === swap ? 40000 : 0));
+  const header = Buffer.concat([u32(60, 50), Buffer.from([16, 6, 0, 0, 0])]);
+  const deepApng = Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", header), chunk("acTL", u32(3, 7)),
+    control(0, [60, 50, 0, 0], 0), chunk("IDAT", deepRows(60, 50, far(false))),
+    control(1, [60, 50, 0, 0], 0), chunk("fdAT", Buffer.concat([u32(2), deepRows(60, 50, far(true))])),
+    control(3, [10, 8, 40, 30], 0), chunk("fdAT", Buffer.concat([u32(4), deepRows(10, 8, (i, c) => [65535, 0, 1001, 32768][c])])),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  const mixed = Uint16Array.from({ length: 60 * 50 * 4 }, (_, k) => {
+    const [i, c] = [k >> 2, k % 4];
+    const inside = i % 60 >= 40 && i % 60 < 50 && i >= 30 * 60 && i < 38 * 60;
+    const below = far(true)(i, c);
+    return inside && c < 3 ? Math.round(([65535, 0, 1001][c] * 32768 + below * 32767) / 65535) : below;
+  });
+  const drawn = [false, true].map((swap) => Uint16Array.from({ length: 60 * 50 * 4 }, (_, k) => far(swap)(k >> 2, k % 4)));
+  const wantedDeep = [...drawn, mixed].map((rgba) => ({ rgba, milliseconds: 50 }));
+  const results = { "an animated PNG file of 16 bits": convert(module, deepApng, { quality: 100 }), "an animation of 16 bits": encodeFrames(module, wantedDeep, 60, 50, { quality: 100 }) };
+  for (const [name, file] of Object.entries(results)) {
+    const found = decodeFrames(module, file, { bits: 16 }).frames;
+    const wrong = found.length !== 3 || found.some(({ rgba }, i) => rgba.some((v, k) => v !== wantedDeep[i].rgba[k]));
+    check(name, refusal(file) ?? (wrong && "has other frames"));
+  }
+
   // `cjxl` stores the means of the blocks of a smaller frame as if it were as large as the picture.
   // This file is from version 0.13, because 0.11 can fail to make one.
   const [wide, part] = [picture(60, 50), picture(24, 20)];

@@ -44,11 +44,22 @@ pub fn c_encode16(rgba: [u16], width: u32, height: u32, quality: f32, mut out: [
 /// each in `times`. Returns the same as `jxl_encode`.
 @export("jxl_encode_frames")
 pub fn c_encode_frames(rgba: [u8], width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 {
+    encode_frames<u8>(rgba, 255, width, height, times, loops, quality, mut out)
+}
+
+/// The same with 16 bits per sample.
+@export("jxl_encode_frames16")
+pub fn c_encode_frames16(rgba: [u16], width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 {
+    encode_frames<u16>(rgba, 65535, width, height, times, loops, quality, mut out)
+}
+
+/// `opaque` is the highest value that alpha can have.
+priv fn encode_frames<T: jxl.Sample + Copy + Eq + std.Storable>(rgba: [T], opaque: T, width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 {
     let bytes = try {
         let clear = for i in 0..rgba.len() / 4 {
-            if rgba[i * 4 + 3] != 255 { break true }
+            if rgba[i * 4 + 3] != opaque { break true }
         } else { false }
-        let all = jxl.Animation.new(width, height, jxl.distance_for_quality(quality), b"", clear)?
+        let all = jxl.Animation.new<T>(width, height, jxl.distance_for_quality(quality), b"", clear)?
         all.loops = loops
         let size = width.to_u64() * height.to_u64() * 4
         if times.len() * size != rgba.len() { return -2 }

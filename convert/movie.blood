@@ -25,6 +25,8 @@ priv struct Movie {
     priv h: u32,
     /// How many times to play it, or 0 for no end.
     priv loops: u32,
+    /// Whether samples have 16 bits.
+    priv deep: bool,
     priv scenes: Vec<Scene>,
 }
 
@@ -58,7 +60,7 @@ priv const CANVAS_SHARE: u64 = 32
 /// Gives each frame of a GIF file the file's first bytes. A file that ends too early has the frames before that.
 priv fn gif_movie(file: [u8]) -> Option<Movie> {
     if file.len() < 13 { return .None }
-    let out = Movie { w: number(file, 6, 2, false), h: number(file, 8, 2, false), loops: 1, scenes: [] }
+    let out = Movie { w: number(file, 6, 2, false), h: number(file, 8, 2, false), loops: 1, deep: false, scenes: [] }
     let palette = file[13..std.num.min(13 + palette_size(file[10]), file.len())]
     let control: [u8] = file[0..0]
     let at = 13 + palette.len()
@@ -120,7 +122,7 @@ priv fn png_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
     let control = png_chunk(file, b"acTL")
     if control.len() != 8 || !starts(file, 12, b"IHDR") || file.len() < 33 { return .None }
     let (w, h) = (number(file, 16, 4, true), number(file, 20, 4, true))
-    let out = Movie { w, h, loops: number(control, 4, 4, true), scenes: [] }
+    let out = Movie { w, h, loops: number(control, 4, 4, true), deep: file[24] == 16, scenes: [] }
     // Colors that all frames share, and the frame so far: how it is shown, and its pixels.
     let shared: Vec<u8> = []
     let about: [u8] = file[0..0]
@@ -173,7 +175,7 @@ priv fn png_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
 priv fn webp_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
     let control = block(file, 0, b"", b"", b"ANIM")
     if control.len() < 6 || file.len() < 30 { return .None }
-    let out = Movie { w: number(file, 24, 3, false) + 1, h: number(file, 27, 3, false) + 1, loops: number(control, 4, 2, false), scenes: [] }
+    let out = Movie { w: number(file, 24, 3, false) + 1, h: number(file, 27, 3, false) + 1, loops: number(control, 4, 2, false), deep: false, scenes: [] }
     let at: u64 = 12
     while at + 8 <= file.len() {
         let size = number(file, at + 4, 4, false).to_u64()
@@ -207,92 +209,134 @@ priv fn push_u32_low(n: u32, mut out: Vec<u8>) {
     for shift in [0u32, 8, 16, 24] { out.push((n >> shift).to_u8()) }
 }
 
-/// Goes through the frames as they are shown.
-priv struct Projector {
-    /// The next frame, the picture so far, and where the last one went.
-    priv place: u64,
-    priv canvas: image.Image,
-    priv last: (u64, u64, u64, u64),
-    /// What was below the last frame, for as long as that matters.
-    priv below: Vec<u8>,
+/// Samples of 8 or 16 bits, and what the two take different ways to do.
+priv trait Depth {
+    /// A value that is sure to fit.
+    fn from(v: u64) -> Self
+    /// The size and the pixels of a still picture.
+    fn read(still: [u8]) -> (u64, u64, Vec<Self>) fails { image.Error }
+    /// Makes a picture smaller, from the size `from` to the size `to`.
+    fn shrunk(rgba: Vec<Self>, from: (u32, u32), to: (u32, u32)) -> Vec<Self> fails { image.Error }
 }
 
-priv fn projector(m: Movie) -> Projector {
-    let canvas = image.Image { w: m.w, h: m.h, pixels: Vec.filled<u8>(m.w.to_u64() * m.h.to_u64() * 4, 0) }
-    Projector { place: 0, canvas, last: (0, 0, 0, 0), below: [] }
+impl Depth for u8 {
+    @inline(always)
+    fn from(v: u64) -> u8 { v.to_u8() }
+    fn read(still: [u8]) -> (u64, u64, Vec<u8>) fails { image.Error } {
+        let part = image.decode(still, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?
+        (part.w.to_u64(), part.h.to_u64(), std.mem.replace<Vec<u8>>(mut part.pixels, []))
+    }
+    fn shrunk(rgba: Vec<u8>, from: (u32, u32), to: (u32, u32)) -> Vec<u8> fails { image.Error } {
+        let out = image.resample(image.Image { w: from.0, h: from.1, pixels: rgba.clone() }, to.0, to.1, .Lanczos)?
+        std.mem.replace<Vec<u8>>(mut out.pixels, [])
+    }
+}
+
+impl Depth for u16 {
+    @inline(always)
+    fn from(v: u64) -> u16 { v.to_u16() }
+    fn read(still: [u8]) -> (u64, u64, Vec<u16>) fails { image.Error } {
+        let part = read_deep(still, image.MAX_RASTER_PIXELS)? ?? fail .Malformed
+        (part.w, part.h, std.mem.replace<Vec<u16>>(mut part.rgba, []))
+    }
+    fn shrunk(rgba: Vec<u16>, from: (u32, u32), to: (u32, u32)) -> Vec<u16> fails { image.Error } {
+        let out = shrink(Deep { w: from.0.to_u64(), h: from.1.to_u64(), rgba: rgba.clone() }, to.0.to_u64(), to.1.to_u64())
+        std.mem.replace<Vec<u16>>(mut out.rgba, [])
+    }
+}
+
+/// Goes through the frames as they are shown.
+priv struct Projector<T: Copy> {
+    /// The next frame, the picture so far, and where the last one went.
+    priv place: u64,
+    priv canvas: Vec<T>,
+    priv last: (u64, u64, u64, u64),
+    /// What was below the last frame, for as long as that matters.
+    priv below: Vec<T>,
+}
+
+priv fn projector<T: Depth + Copy>(m: Movie) -> Projector<T> {
+    Projector { place: 0, canvas: Vec.filled<T>(m.w.to_u64() * m.h.to_u64() * 4, Depth.from<T>(0)), last: (0, 0, 0, 0), below: [] }
 }
 
 /// Draws the next frame of `m` onto the canvas, and returns how long to show it. `.None` after the last one.
-priv fn project(m: Movie, mut p: Projector) -> Option<f64> fails { image.Error } {
+priv fn project<T: Depth + jxl.Sample + Copy + std.Storable>(m: Movie, mut p: Projector<T>) -> Option<f64> fails { image.Error } {
     if p.place == m.scenes.len() { return .None }
     if p.place > 0 {
         let last = m.scenes[p.place - 1]
-        if last.after == .Undo { p.canvas.pixels = std.mem.replace<Vec<u8>>(mut p.below, []) }
-        if last.after == .Clear { wipe(p.last, mut p.canvas) }
+        if last.after == .Undo { p.canvas = std.mem.replace<Vec<T>>(mut p.below, []) }
+        if last.after == .Clear { wipe<T>(p.last, m.w.to_u64(), mut p.canvas) }
     }
     let scene = m.scenes[p.place]
-    if scene.after == .Undo { p.below = p.canvas.pixels.clone() }
-    let part = image.decode(scene.still, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?
+    if scene.after == .Undo { p.below = p.canvas.clone() }
+    let (w, h, part) = Depth.read<T>(scene.still)?
     // The pixels of a WebP frame have a size of their own.
-    if part.w.to_u64() != scene.w || part.h.to_u64() != scene.h { fail .Malformed }
+    if w != scene.w || h != scene.h { fail .Malformed }
     // Frames of GIF files can stick out.
     let (left, top) = (std.num.min(scene.x, m.w.to_u64()), std.num.min(scene.y, m.h.to_u64()))
-    p.last = (left, top, std.num.min(part.w.to_u64(), m.w.to_u64() - left), std.num.min(part.h.to_u64(), m.h.to_u64() - top))
+    p.last = (left, top, std.num.min(w, m.w.to_u64() - left), std.num.min(h, m.h.to_u64() - top))
     for y in 0..p.last.3 {
         for x in 0..p.last.2 {
-            let from = (y * part.w.to_u64() + x) * 4
+            let from = (y * w + x) * 4
             let to = ((scene.y + y) * m.w.to_u64() + scene.x + x) * 4
-            let above = [part.pixels[from], part.pixels[from + 1], part.pixels[from + 2], part.pixels[from + 3]]
-            let color = if scene.over { over([p.canvas.pixels[to], p.canvas.pixels[to + 1], p.canvas.pixels[to + 2], p.canvas.pixels[to + 3]], above) } else { above }
-            for c in 0..4u64 { p.canvas.pixels[to + c] = color[c] }
+            let above = [part[from].clone(), part[from + 1].clone(), part[from + 2].clone(), part[from + 3].clone()]
+            let color = if scene.over { over<T>([p.canvas[to], p.canvas[to + 1], p.canvas[to + 2], p.canvas[to + 3]], above) } else { above }
+            for c in 0..4u64 { p.canvas[to + c] = color[c] }
         }
     }
     p.place += 1
     .Some(shown_for(scene.milliseconds))
 }
 
-/// Makes a rectangle fully clear.
-priv fn wipe(area: (u64, u64, u64, u64), mut canvas: image.Image) {
+/// Makes a rectangle of a picture that is `w` wide fully clear.
+priv fn wipe<T: Depth + Copy>(area: (u64, u64, u64, u64), w: u64, mut canvas: Vec<T>) {
     for y in area.1..area.1 + area.3 {
-        let row = y * canvas.w.to_u64()
-        for i in (row + area.0) * 4..(row + area.0 + area.2) * 4 { canvas.pixels[i] = 0 }
+        let row = y * w
+        for i in (row + area.0) * 4..(row + area.0 + area.2) * 4 { canvas[i] = Depth.from<T>(0) }
     }
 }
 
+/// The level of white, and of alpha that is opaque.
+@inline(always)
+priv fn full<T: jxl.Sample>() -> u64 { jxl.Sample.level<T>(jxl.Sample.of<T>(1.0)) }
+
 /// A color with another one on top of it, rounded.
-priv fn over(below: [u8; 4], above: [u8; 4]) -> [u8; 4] {
-    if above[3] == 255 { return above }
-    if above[3] == 0 { return below }
-    let (a, rest) = (above[3].to_u32() * 255, below[3].to_u32() * (255 - above[3].to_u32()))
-    let out = [0u8, 0, 0, ((a + rest + 127) / 255).to_u8()]
-    for c in 0..3u64 { out[c] = ((above[c].to_u32() * a + below[c].to_u32() * rest + (a + rest) / 2) / (a + rest)).to_u8() }
+priv fn over<T: Depth + jxl.Sample + Copy>(below: [T; 4], above: [T; 4]) -> [T; 4] {
+    let (alpha, most) = (jxl.Sample.level<T>(above[3]), full<T>())
+    if alpha == most { return above }
+    if alpha == 0 { return below }
+    let (a, rest) = (alpha * most, jxl.Sample.level<T>(below[3]) * (most - alpha))
+    let out = above
+    out[3] = Depth.from<T>((a + rest + most / 2) / most)
+    for c in 0..3u64 {
+        out[c] = Depth.from<T>((jxl.Sample.level<T>(above[c]) * a + jxl.Sample.level<T>(below[c]) * rest + (a + rest) / 2) / (a + rest))
+    }
     out
 }
 
-priv fn convert_movie(file: [u8], m: Movie, max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
+priv fn convert_movie<T: Depth + jxl.Sample + Copy + Eq + std.Storable>(file: [u8], m: Movie, max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
     let turned = orientation(file)
     let long = std.num.max(m.w, m.h)
     let (w, h) = if max_side != 0 && long > max_side { (fit(m.w, max_side, long), fit(m.h, max_side, long)) } else { (m.w, m.h) }
     // Whether anything is ever clear has to be known before the first frame is encoded.
     let clear = false
-    let scout = projector(m)
-    while project(m, mut scout)? is .Some(_) {
-        let px = scout.canvas.pixels
+    let scout = projector<T>(m)
+    while project<T>(m, mut scout)? is .Some(_) {
+        let px = scout.canvas
         if !clear {
             clear = for i in 0..px.len() / 4 {
-                if px[i * 4 + 3] != 255 { break true }
+                if jxl.Sample.level<T>(px[i * 4 + 3]) != full<T>() { break true }
             } else { false }
         }
     }
-    let out = jxl.Animation.new(if turned >= 5 { h } else { w }, if turned >= 5 { w } else { h }, distance, profile(file), clear)?
+    let out = jxl.Animation.new<T>(if turned >= 5 { h } else { w }, if turned >= 5 { w } else { h }, distance, profile(file), clear)?
     out.loops = m.loops
     out.meaning = meaning(file)
-    let p = projector(m)
+    let p = projector<T>(m)
     loop {
-        let .Some(milliseconds) = project(m, mut p)? else { break }
-        let picture = image.Image { w: m.w, h: m.h, pixels: p.canvas.pixels.clone() }
-        if w != m.w || h != m.h { picture = image.resample(picture, w, h, .Lanczos)? }
-        out.add(upright(move picture, turned).pixels, milliseconds)?
+        let .Some(milliseconds) = project<T>(m, mut p)? else { break }
+        let rgba = if w != m.w || h != m.h { Depth.shrunk<T>(p.canvas, (m.w, m.h), (w, h))? } else { p.canvas.clone() }
+        out.add(jxl.turn<T>(move rgba, w, h, turned), milliseconds)?
     }
     out.finish()?
 }

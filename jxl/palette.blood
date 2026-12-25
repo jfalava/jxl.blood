@@ -13,11 +13,16 @@ priv const CLASSES: u64 = 7
 /// they are red, green and blue, `limit` is as for `write_values`, and `deep` says that samples have 16 bits.
 priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u64, mut w: BitWriter) {
     // Colors aren't negative, but differences and other values can be.
-    let least: i32 = 0
+    let (least, most) = (0i32, 0i32)
     for p in planes {
-        for v in p.px { if v < 0 { least = -32_768 } }
+        for v in p.px {
+            least = std.num.min(least, v)
+            most = std.num.max(most, v)
+        }
     }
-    let .Some(palette) = find_palette(planes, least) else {
+    // Differences between samples of 16 bits can need 17, which don't fit in the number for a color.
+    let found: Option<Vec<u64>> = if most - least > 65_535 { .None } else { find_palette(planes, least) }
+    let .Some(palette) = found else {
         // In a picture of one color, there is nothing to choose by.
         let (mix, shift, _) = if all_flat(planes) { (0u64, 0u32, 0.0f64) } else { best_coding(planes, color, deep, std.f64.MAX) }
         write_planes(move planes, mix, shift, limit, mut w)

@@ -95,7 +95,7 @@ for (const { rgba, milliseconds } of frames) {
 }
 ```
 
-`encodeFrames` is the way back. `convert` does the same for animated GIF, PNG and WebP files.
+`encodeFrames` is the way back, also from frames of 16 bits. `convert` does the same for animated GIF, PNG and WebP files.
 
 ```js
 const file = encodeFrames(module, frames, width, height, { loops, quality: 90 });
@@ -164,15 +164,15 @@ former. They return `.None` for other files.
 
 `jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.Animation`, `jxl.distance_for_quality`,
 `jxl.Error`, `jxl.decode`, `jxl.decode_part`, `jxl.encode_jpeg`, `jxl.decode_jpeg`, `jxl.Picture`, `jxl.decode16`,
-`jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
+`jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info`, `jxl.Sample` and `jxl.DecodeError` are the
 API. Blood 0.0.23 can't hide the other public names, which can change at any time.
 
-`jxl.Animation` encodes frames one at a time. Later frames only take room for what changes.
+`jxl.Animation` encodes frames one at a time, of `u8` or `u16` samples. Later frames only take room for what changes.
 
 ```blood
 /// Two pictures in turn, half a second each, without end.
 fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
-    let all = jxl.Animation.new(width, height, jxl.distance_for_quality(90.0), b"", false)?
+    let all = jxl.Animation.new<u8>(width, height, jxl.distance_for_quality(90.0), b"", false)?
     all.add(one, 500.0)?
     all.add(other, 500.0)?
     all.finish()?
@@ -213,11 +213,11 @@ frame of an animation has one, with transparency or without.
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Lossless 16-bit photos take 2 to 3% less than from `cjxl`, over 4 of them.
-- Animated GIF, PNG and WebP files stay animated, with 8 bits per sample. Frames that ask for up to 10 ms get 100,
-  as in browsers. Every frame is drawn in full first, so many large frames take long:
-  about 4 s per 16 megapixels. All frames together can draw 67 megapixels, and 256 more pixels per byte of
-  the file, up to `maxPixels`. Files with more are refused before any frame is decoded. That includes long
-  recordings of a nearly blank screen that redraw all of it in every frame.
+- Animated GIF, PNG and WebP files stay animated. Frames that ask for up to 10 ms get 100, as in browsers.
+  Every frame is drawn in full first, so many large frames take long: about 4 s per 16 megapixels, more if they
+  have detail, and 1.2 to 2.2 times that with 16 bits per sample. All frames together can draw 67 megapixels, and
+  256 more pixels per byte of the file, up to `maxPixels`. Files with more are refused before any frame is
+  decoded. That includes long recordings of a nearly blank screen that redraw all of it in every frame.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.

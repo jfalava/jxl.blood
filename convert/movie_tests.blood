@@ -2,7 +2,7 @@ namespace jxl.convert
 
 /// An animation of a square that moves over stripes, with a frame that takes long.
 priv fn moving_square(clear: bool) -> Vec<u8> fails { jxl.Error } {
-    let all = jxl.Animation.new(40, 30, 0.0, b"", clear)?
+    let all = jxl.Animation.new<u8>(40, 30, 0.0, b"", clear)?
     all.loops = 3
     for n in 0..4u64 {
         let px: Vec<u8> = []

@@ -354,7 +354,7 @@ priv fn is_whole(header: Header) -> bool {
 }
 
 /// What pixels can be made of.
-priv trait Sample {
+pub trait Sample {
     /// Rounds a value from 0 to 1, or the closer one of those.
     fn of(v: f32) -> Self
     /// Its place among all values, from 0 on.
