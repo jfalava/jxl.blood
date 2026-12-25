@@ -18,8 +18,8 @@ jobs:
     timeout-minutes: 15
     env:
       # Keep in step with `toolchain` in workspace.blood.
-      BLOOD_VERSION: 0.0.21
-      BLOOD_SHA256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
+      BLOOD_VERSION: 0.0.22
+      BLOOD_SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Blood, wasm-ld and djxl
