@@ -187,6 +187,11 @@ priv fn read_thinning(mut f: Frame, mut r: BitReader) {
     }
 }
 
+/// How many samples of a channel are in each unit, across and down.
+priv fn per_unit(f: Frame, c: u64) -> (u64, u64) {
+    ((f.unit.0 / 8) >> f.thinned[c].0, (f.unit.1 / 8) >> f.thinned[c].1)
+}
+
 /// Undoes how a frame header lists passes.
 priv fn read_passes(mut r: BitReader) -> Vec<Pass> fails { DecodeError } {
     let count = r.pick([(0, 1), (0, 2), (0, 3), (3, 4)])
@@ -270,7 +275,7 @@ priv fn skip_preview(header: Header, max_pixels: u64, mut r: BitReader) fails { 
     let .Some((width, height)) = header.preview else { return }
     let small = Header {
         width, height, orientation: 1, lossy: header.lossy, gray: header.gray, depth: header.depth, extras: header.extras.clone(),
-        alpha: header.alpha, meaning: Meaning.srgb(), icc: [], clock: header.clock, preview: .None, mix: header.mix,
+        alpha: header.alpha, meaning: Meaning.srgb(), icc: [], stored_icc: [], clock: header.clock, preview: .None, mix: header.mix,
         biases: header.biases, restored: header.restored, enlarging: [[], [], []],
     }
     let _ = read_sections(section_count(read_frame_header(small, max_pixels, mut r)?), false, mut r)?
@@ -378,24 +383,30 @@ priv struct Content {
     priv base: [f32; 2],
     /// The groups of a partial file without any pixels, by where they start.
     priv gaps: Vec<(u64, u64)>,
+    /// Instead of pixels, if those were wanted.
+    priv blocks: Coefficients,
 }
 
 pub fn Content.empty() -> Content {
     Content {
         w: 0, h: 0, sheet: Sheet { px: [], stride: 0, size: 0 }, limits: [], extras: [], patches: Patches { list: [], ways: [] },
-        splines: [], finer: 0, grain: [0.0; 8], base: [0.0, 1.0], gaps: [],
+        splines: [], finer: 0, grain: [0.0; 8], base: [0.0, 1.0], gaps: [], blocks: Coefficients.empty(),
     }
 }
 
+/// What to read a frame for: its pixels, those that a file has so far, or the coefficients of a JPEG file.
+@derive(Copy, Eq)
+priv enum Aim { Picture, Part, Blocks }
+
 /// Reads a frame. `stored` holds those kept for their parts, and `means` those of the blocks if they came
-/// before. Of a `partial` file, only groups can be missing.
-priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, partial: bool, mut r: BitReader) -> Content fails { DecodeError } {
+/// before. Of a file that isn't all there, only groups can be missing.
+priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> Content fails { DecodeError } {
     let (w, h, side) = (frame.width, frame.height, frame.side)
     let across = count_for(w, side)
     let groups = across * count_for(h, side)
     let dc_across = count_for(w, side * 8)
     let dc_groups = dc_across * count_for(h, side * 8)
-    let Sections { readers: sections, there } = read_sections(section_count(frame), partial, mut r)?
+    let Sections { readers: sections, there } = read_sections(section_count(frame), aim == .Part, mut r)?
     let one = sections.len() == 1
     for i in 0..(if one { 1 } else { 1 + dc_groups }) {
         if !there[i] { fail .Malformed }
@@ -422,6 +433,7 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     }
     let steps = read_mean_steps(mut sections[0])?
     let scales: Option<Scales> = if frame.whole { .None } else { .Some(read_scales(steps, mut sections[0])?) }
+    if aim == .Blocks { scales = .Some(plain_scales(scales ?? fail .Malformed)?) }
     if scales is .Some(s) { out.base = s.base }
     let field = Field.new(0, 0)
     if !frame.whole {
@@ -462,11 +474,11 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     let sheet = Sheet { px: [], stride: field.bw * 8, size: field.bw * field.bh * 64 }
     let limits: Vec<f32> = []
     if scales is .Some(s) {
-        if frame.even_out {
+        if frame.even_out && aim != .Blocks {
             // Only one that isn't thinned out can be.
             if !frame.thin { smooth_means(s.means, mut field) }
         }
-        sheet.px = Vec.filled<f32>(3 * sheet.size, 0.0)
+        if aim != .Blocks { sheet.px = Vec.filled<f32>(3 * sheet.size, 0.0) }
         let (none, some) = (ready.contains(0), one || there[1 + dc_groups])
         if none {
             // Until its first pass is there, a group shows the means of its blocks, without edges between them.
@@ -475,6 +487,10 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
             for c in 0..3u64 { enlarge(kernel, 8, field.means, c * blocks, field.bw, field.bw, field.bh, field.bw * 8, field.bh * 8, mut sheet.px, c * sheet.size) }
         }
         let coder: Option<Coder> = if some { .Some(read_coder(frame, field, s.contexts, groups, shared, 1 + 3 * dc_groups, mut sections[if one { 0 } else { 1 + dc_groups }])?) } else { .None }
+        if aim == .Blocks {
+            let .Some(c) = coder else { fail .Malformed }
+            out.blocks = Coefficients.new(field, frame, c.steps[0])?
+        }
         let room = Room.new(field)
         for i in 0..groups {
             let .Some(coder) = coder else { break }
@@ -484,7 +500,7 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
                 let section = if one { 0 } else { 2 + dc_groups + groups * n + i }
                 readers.push(std.mem.replace<BitReader>(mut sections[section], BitReader.new([])))
             }
-            read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut room, mut readers, mut sheet.px)?
+            read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut room, mut readers, mut sheet.px, mut out.blocks)?
             for n in 0..ready[i] {
                 // Transparency follows.
                 let section = if one { 0 } else { 2 + dc_groups + groups * n + i }

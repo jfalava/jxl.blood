@@ -1,0 +1,663 @@
+/// Restores the JPEG file that a file was made from. The picture has its coefficients, and a box the rest of
+/// it. After libjxl's jpeg_data.cc, dec_jpeg_data.cc and dec_jpeg_data_writer.cc.
+namespace jxl
+
+/// What a JPEG file has besides coefficients.
+priv struct Original {
+    /// All markers in order. Data that isn't in any counts as 255.
+    priv markers: Vec<u8>,
+    /// What comes with markers for applications and comments, from the second byte of the marker on, and
+    /// between markers and after the last.
+    priv apps: Vec<Vec<u8>>,
+    priv comments: Vec<Vec<u8>>,
+    priv between: Vec<Vec<u8>>,
+    priv tail: Vec<u8>,
+    priv tables: Vec<StepTable>,
+    priv codes: Vec<LetterCode>,
+    priv components: Vec<Component>,
+    priv scans: Vec<Scan>,
+    /// How many units there are between restarts.
+    priv restart: u64,
+    /// The bits that fill the last bytes of scans, if they aren't all 1.
+    priv filling: Option<Vec<u8>>,
+}
+
+/// Quantization steps: whether they have 16 bits, their number in the file, and whether the marker ends.
+@derive(Copy)
+priv struct StepTable { priv wide: bool, priv number: u64, priv ends: bool }
+
+/// A Huffman code as its marker lists it, with one more symbol at the end that isn't in the file.
+priv struct LetterCode { priv slot: u64, priv ends: bool, priv counts: [u64; 17], priv symbols: Vec<u64> }
+
+@derive(Copy)
+priv struct Component { priv id: u64, priv table: u64 }
+
+priv struct Scan {
+    /// The component of each part, and its codes for the first and for the other coefficients.
+    priv parts: Vec<(u64, u64, u64)>,
+    /// The first and the last coefficient, and which bits of them: all from `low` on, or if `high` isn't 0,
+    /// just that one.
+    priv first: u64,
+    priv last: u64,
+    priv low: i32,
+    priv high: i32,
+    /// Blocks before which a run of ended blocks stops for no reason.
+    priv stops: Vec<u64>,
+    /// Blocks that needlessly spell out zeros at their end, and how many times 16.
+    priv zeros: Vec<(u64, u64)>,
+}
+
+/// What a marker for applications holds, if that is elsewhere in the file.
+@derive(Copy, Eq)
+priv enum App { Unknown, Profile, Exif, Xmp }
+
+/// What such markers start with, after their size.
+priv const PROFILE_NAME: [u8; 12] = b"ICC_PROFILE\0"
+priv const EXIF_NAME: [u8; 6] = b"Exif\0\0"
+priv const XMP_NAME: [u8; 29] = b"http://ns.adobe.com/xap/1.0/\0"
+
+/// Where each of a JPEG file's coefficients is in a block, whose first row holds the horizontal ones.
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// How many bytes a file can have besides its picture, which is far more than any needs.
+priv const MOST_HELD: u64 = 1 << 26
+
+/// How many blocks all scans can have in all. The limit is for files that would only take time.
+priv const MOST_CODED: u64 = 1 << 28
+
+/// The JPEG file that this one was made from, byte for byte, or `.None` if it wasn't made from one, or not in a
+/// way that allows this. Files of up to `max_pixels` pixels are decoded.
+pub fn decode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> fails { DecodeError } {
+    let .Some(packed) = find_box(file, b"jbrd", 1 << 26)? else { return .None }
+    let (header, r) = open(file, max_pixels, false)?
+    let original = read_original(file, packed, header)?
+    skip_preview(header, max_pixels, mut r)?
+    let frame = read_frame_header(header, max_pixels, mut r)?
+    let (w, h) = (header.width, header.height)
+    // Anything else can't come from a JPEG file.
+    if header.lossy || frame.whole || !frame.last || !(frame.role is .Picture) || frame.means_apart { fail .Malformed }
+    if frame.width != w || frame.height != h || w > 65_535 || h > 65_535 { fail .Malformed }
+    let blocks = read_frame(header, frame, [], [], .Blocks, mut r)?.blocks
+    .Some(write_jpeg(original, header, frame, blocks)?)
+}
+
+/// The contents of the first box of a container with this name, also if they are packed. Those can have up to
+/// `most` bytes.
+priv fn find_box(file: [u8], name: [u8], most: u64) -> Option<Vec<u8>> fails { DecodeError } {
+    if !is_boxed(file) { return .None }
+    let at: u64 = 0
+    while next_box(file, mut at, false)? is .Some(b) {
+        if has(file, b.name, name) { return .Some(file[b.start..b.end].to_vec()) }
+        if has(file, b.name, b"brob") && b.end >= b.start + 4 && has(file, b.start, name) {
+            return .Some(unpack_brotli(file[b.start + 4..b.end], most)?)
+        }
+    }
+    .None
+}
+
+/// Reads the box that says how to restore a file.
+priv fn read_original(file: [u8], packed: Vec<u8>, header: Header) -> Original fails { DecodeError } {
+    let r = BitReader.new(packed)
+    let out = Original {
+        markers: [], apps: [], comments: [], between: [], tail: [], tables: [], codes: [], components: [], scans: [],
+        restart: 0, filling: .None,
+    }
+    let _ = r.read(1) // whether it is gray, which follows again
+    while out.markers.len() == 0 || out.markers[out.markers.len() - 1] != 0xd9 {
+        if out.markers.len() == 16_384 { fail .Malformed }
+        out.markers.push(r.read(6).to_u8() + 0xc0)
+    }
+    let held: u64 = 0
+    let kinds: Vec<App> = []
+    for m in out.markers {
+        if m & 0xf0 != 0xe0 { continue }
+        kinds.push(match r.pick([(0, 0), (0, 1), (1, 2), (2, 4)]) { 0 => .Unknown, 1 => .Profile, 2 => .Exif, 3 => .Xmp, _ => fail .Malformed })
+        out.apps.push(read_room(mut held, mut r)?)
+    }
+    for m in out.markers {
+        if m == 0xfe { out.comments.push(read_room(mut held, mut r)?) }
+    }
+
+    let tables = r.read(2) + 1
+    if tables == 4 { fail .Malformed }
+    for _ in 0..tables {
+        let wide = r.read(1) == 1
+        let number = r.read(2)
+        out.tables.push(StepTable { wide, number, ends: r.read(1) == 1 })
+    }
+    let ids: Vec<u64> = match r.read(2) {
+        0 => [1],
+        1 => [1, 2, 3],
+        2 => [82, 71, 66], // "RGB"
+        _ => {
+            let count = r.read(2) + 1
+            if count != 1 && count != 3 { fail .Malformed }
+            let own: Vec<u64> = []
+            for _ in 0..count { own.push(r.read(8)) }
+            own
+        },
+    }
+    for id in ids {
+        let table = r.read(2)
+        if table >= tables { fail .Malformed }
+        out.components.push(Component { id, table })
+    }
+    for _ in 0..r.pick([(0, 4), (3, 2), (4, 10), (6, 26)]) { out.codes.push(read_letter_code(mut r)?) }
+    for m in out.markers {
+        if m == 0xda { out.scans.push(read_scan(ids.len(), mut r)?) }
+    }
+    if out.scans.len() == 0 { fail .Malformed }
+    if out.markers.contains(0xdd) { out.restart = r.read(16) }
+    for scan in mut out.scans { read_quirks(mut scan, mut r)? }
+    for m in out.markers {
+        if m == 0xff { out.between.push(make_room(r.read(16), mut held)?) }
+    }
+    out.tail = Vec.filled<u8>(r.pick([(0, 0), (8, 1), (16, 257), (22, 65_793)]), 0)
+    if r.read(1) == 1 {
+        let count = r.read(24)
+        if count > packed.len() * 8 { fail .Malformed }
+        let bits: Vec<u8> = []
+        for _ in 0..count { bits.push(r.read(1).to_u8()) }
+        out.filling = .Some(move bits)
+    }
+    r.align()?
+    r.check()?
+
+    // The rest is one stream.
+    let size = out.tail.len()
+    for i in 0..kinds.len() { size += if kinds[i] == .Unknown { out.apps[i].len() } else { 0 } }
+    for c in out.comments { size += c.len() }
+    for b in out.between { size += b.len() }
+    let rest = unpack_brotli(packed[r.position() / 8..], size)?
+    if rest.len() != size { fail .Malformed }
+    let at: u64 = 0
+    for i in 0..kinds.len() {
+        if kinds[i] != .Unknown { continue }
+        fill(rest, mut at, mut out.apps[i])
+        check_size(out.apps[i])?
+    }
+    for c in mut out.comments {
+        fill(rest, mut at, mut c)
+        check_size(c)?
+    }
+    for b in mut out.between { fill(rest, mut at, mut b) }
+    fill(rest, mut at, mut out.tail)
+    find_metadata(file, kinds, header, mut out.apps)?
+    out
+}
+
+/// Room for a marker with its size. `held` is how much there is in all.
+priv fn read_room(mut held: u64, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+    let size = r.read(16) + 1
+    if size < 3 { fail .Malformed }
+    make_room(size, mut held)?
+}
+
+priv fn make_room(size: u64, mut held: u64) -> Vec<u8> fails { DecodeError } {
+    held += size
+    if held > MOST_HELD { fail .TooLarge }
+    Vec.filled<u8>(size, 0)
+}
+
+priv fn fill(from: Vec<u8>, mut at: u64, mut to: Vec<u8>) {
+    for i in 0..to.len() { to[i] = from[at + i] }
+    at += to.len()
+}
+
+/// Fails unless a marker says how long it is.
+priv fn check_size(marker: Vec<u8>) fails { DecodeError } {
+    if big_endian(marker, 1, 2).to_u64() + 1 != marker.len() { fail .Malformed }
+}
+
+/// Fills in what the file has as its own metadata: the color profile, Exif data and XMP data.
+priv fn find_metadata(file: [u8], kinds: Vec<App>, header: Header, mut apps: Vec<Vec<u8>>) fails { DecodeError } {
+    let profiles: u64 = 0
+    for kind in kinds { profiles += if kind == .Profile { 1 } else { 0 } }
+    let icc = if header.stored_icc.len() > 0 { header.stored_icc } else { header.icc }
+    let (seen, at, exif, xmp) = (0u64, 0u64, false, false)
+    for i in 0..kinds.len() {
+        let size = apps[i].len()
+        let start: Vec<u8> = match kinds[i] { .Unknown => continue, .Profile => PROFILE_NAME.to_vec(), .Exif => EXIF_NAME.to_vec(), .Xmp => XMP_NAME.to_vec() }
+        let from = 3 + start.len()
+        let contents: Vec<u8> = []
+        match kinds[i] {
+            .Unknown => {},
+            .Profile => {
+                seen += 1
+                if profiles > 255 || size < from + 2 || size - from - 2 > icc.len() - at { fail .Malformed }
+                start.push(seen.to_u8())
+                start.push(profiles.to_u8())
+                from += 2
+                contents.append_copy(icc[at..at + size - from].to_vec())
+                at += size - from
+            },
+            .Exif => {
+                // After where in it the data starts, which JPEG files don't have.
+                if exif { fail .Malformed }
+                exif = true
+                let found = find_box(file, b"Exif", 1 << 17)? ?? fail .Malformed
+                if found.len() < 4 { fail .Malformed }
+                contents.append_copy(found[4..].to_vec())
+            },
+            .Xmp => {
+                if xmp { fail .Malformed }
+                xmp = true
+                contents = find_box(file, b"xml ", 1 << 17)? ?? fail .Malformed
+            },
+        }
+        if size != from + contents.len() { fail .Malformed }
+        let marker: Vec<u8> = [if kinds[i] == .Profile { 0xe2 } else { 0xe1 }]
+        push_big_endian((size - 1).to_u32(), 2, mut marker)
+        marker.append_copy(start)
+        marker.append_copy(contents)
+        apps[i] = move marker
+    }
+    if profiles > 0 && at != icc.len() { fail .Malformed }
+}
+
+priv fn read_letter_code(mut r: BitReader) -> LetterCode fails { DecodeError } {
+    let others = r.read(1)
+    let out = LetterCode { slot: others << 4 | r.read(2), ends: r.read(1) == 1, counts: [0u64; 17], symbols: [] }
+    let total: u64 = 0
+    for i in 0..17u64 {
+        out.counts[i] = r.pick([(0, 0), (0, 1), (3, 2), (8, 0)])
+        total += out.counts[i]
+    }
+    if total == 0 { return out } // a marker without codes
+    if total > 257 || out.counts[0] > 0 { fail .Malformed }
+    let seen = [false; 257]
+    for _ in 0..total {
+        let s = r.pick([(2, 0), (2, 4), (4, 8), (8, 1)])
+        if seen[s] || others == 0 && s >= 12 && s != 256 { fail .Malformed }
+        seen[s] = true
+        out.symbols.push(s)
+    }
+    if out.symbols[total - 1] != 256 { fail .Malformed }
+    out
+}
+
+priv fn read_scan(components: u64, mut r: BitReader) -> Scan fails { DecodeError } {
+    let count = r.read(2) + 1
+    if count == 4 { fail .Malformed }
+    let out = Scan { parts: [], first: r.read(6), last: r.read(6), low: r.read(4).to_i32(), high: r.read(4).to_i32(), stops: [], zeros: [] }
+    for _ in 0..count {
+        let c = r.read(2)
+        if c >= components { fail .Malformed }
+        let others = r.read(2)
+        out.parts.push((c, r.read(2), others))
+    }
+    let _ = r.pick([(0, 0), (0, 1), (0, 2), (3, 3)]) // after which pass it can be written
+    out
+}
+
+/// Reads where a scan isn't as short as it could be.
+priv fn read_quirks(mut scan: Scan, mut r: BitReader) fails { DecodeError } {
+    let counts: [(u64, u64); 4] = [(0, 0), (2, 1), (4, 4), (16, 20)]
+    let steps: [(u64, u64); 4] = [(0, 0), (3, 1), (5, 9), (28, 41)]
+    let next: u64 = 0
+    for _ in 0..r.pick(counts) {
+        next += r.pick(steps)
+        scan.stops.push(next)
+        next += 1
+        r.check()?
+    }
+    next = 0
+    for _ in 0..r.pick(counts) {
+        let times = r.pick([(0, 1), (2, 2), (4, 5), (8, 20)])
+        if times > 4 { fail .Malformed }
+        next += r.pick(steps)
+        scan.zeros.push((next, times))
+        next += 1
+        r.check()?
+    }
+}
+
+/// The code of each symbol and how long it is, or 0.
+priv struct Letters { priv codes: [u32; 256], priv lengths: [u8; 256] }
+
+/// Writes the bits of scans, highest first.
+priv struct ScanWriter {
+    priv out: Vec<u8>,
+    priv pending: u64,
+    priv used: u64,
+    /// How many blocks in a row have ended, not written yet, with which code to write that, and the bits
+    /// that go after it.
+    priv ended: u32,
+    priv slot: u64,
+    priv late: Vec<u8>,
+}
+
+@inline
+priv fn ScanWriter.write(mut w: ScanWriter, n: u64, value: u32) {
+    w.pending = w.pending << n | value.to_u64()
+    w.used += n
+    while w.used >= 8 {
+        w.used -= 8
+        let byte = (w.pending >> w.used & 255).to_u8()
+        w.out.push(byte)
+        if byte == 255 { w.out.push(0) }
+    }
+    w.pending &= (1u64 << w.used) - 1
+}
+
+@inline
+priv fn ScanWriter.symbol(mut w: ScanWriter, letters: Letters, s: u64) fails { DecodeError } {
+    if letters.lengths[s] == 0 { fail .Malformed }
+    w.write(letters.lengths[s].to_u64(), letters.codes[s])
+}
+
+/// Writes a symbol that says how many zeros come before a number and how many bits that has, then the bits.
+@inline
+priv fn ScanWriter.number(mut w: ScanWriter, letters: Letters, zeros: u64, v: i32) fails { DecodeError } {
+    let size: u64 = if v == 0 { 0 } else { floor_log2(v.abs().to_u32()).to_u64() + 1 }
+    // Only damaged files have numbers this large.
+    if size > 15 { fail .Malformed }
+    w.symbol(letters, zeros << 4 | size)?
+    w.write(size, (if v < 0 { v + (1i32 << size.to_i32()) - 1 } else { v }).to_u32())
+}
+
+/// Writes how many blocks have ended.
+priv fn ScanWriter.end_blocks(mut w: ScanWriter, others: [Letters; 4]) fails { DecodeError } {
+    if w.ended > 0 {
+        let bits = floor_log2(w.ended)
+        w.symbol(others[w.slot], bits.to_u64() << 4)?
+        w.write(bits.to_u64(), w.ended - (1u32 << bits))
+        w.ended = 0
+    }
+    for i in 0..w.late.len() { w.write(1, w.late[i].to_u32()) }
+    w.late.clear()
+}
+
+/// Fills the last byte.
+priv fn ScanWriter.align(mut w: ScanWriter, filling: Option<Vec<u8>>, mut at: u64) fails { DecodeError } {
+    while w.used > 0 {
+        let bit: u8 = 1
+        if filling is .Some(bits) {
+            if at == bits.len() { fail .Malformed }
+            bit = bits[at]
+            at += 1
+        }
+        w.write(1, bit.to_u32())
+    }
+}
+
+/// Puts a file together. `blocks` has 64 coefficients per block in the order of the file, for X, then Y, then B.
+priv fn write_jpeg(o: Original, header: Header, frame: Frame, blocks: Coefficients) -> Vec<u8> fails { DecodeError } {
+    let gray = o.components.len() == 1
+    // Which channel has each component, and its quantization steps.
+    let channels: [u64; 3] = if gray { [1, 1, 1] } else if frame.ycc { [1, 0, 2] } else { [0, 1, 2] }
+    let table_of = [3u64; 3]
+    for i in 0..o.components.len() { table_of[o.components[i].table] = channels[i] }
+    if table_of[0] == 3 { fail .Malformed }
+    // One that isn't used is like the one before.
+    for i in 1..3u64 { if table_of[i] == 3 { table_of[i] = table_of[i - 1] } }
+
+    let none = Letters { codes: [0u32; 256], lengths: [0u8; 256] }
+    let firsts: [Letters; 4] = [none.clone(), none.clone(), none.clone(), none.clone()]
+    let others: [Letters; 4] = [none.clone(), none.clone(), none.clone(), move none]
+    let w = ScanWriter { out: [0xff, 0xd8], pending: 0, used: 0, ended: 0, slot: 0, late: [] }
+    let (app, comment, gap, table, code, scan) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let (progressive, restart, filled, coded) = (false, 0u64, 0u64, 0u64)
+    for m in o.markers {
+        if m == 0xff {
+            w.out.append_copy(o.between[gap])
+            gap += 1
+            continue
+        }
+        w.out.push(0xff)
+        if m & 0xf0 == 0xe0 {
+            w.out.append_copy(o.apps[app])
+            app += 1
+            continue
+        }
+        if m == 0xfe {
+            w.out.append_copy(o.comments[comment])
+            comment += 1
+            continue
+        }
+        w.out.push(m)
+        match m {
+            0xc0 | 0xc1 | 0xc2 | 0xc9 | 0xca => {
+                if m <= 0xc2 { progressive = m == 0xc2 }
+                push_big_endian(8 + 3 * o.components.len().to_u32(), 2, mut w.out)
+                w.out.push(8)
+                push_big_endian(header.height.to_u32(), 2, mut w.out)
+                push_big_endian(header.width.to_u32(), 2, mut w.out)
+                w.out.push(o.components.len().to_u8())
+                for i in 0..o.components.len() {
+                    let (across, down) = per_unit(frame, channels[i])
+                    w.out.push(o.components[i].id.to_u8())
+                    w.out.push((across << 4 | down).to_u8())
+                    w.out.push(o.tables[o.components[i].table].number.to_u8())
+                }
+            },
+            0xc4 => {
+                let body: Vec<u8> = []
+                loop {
+                    if code == o.codes.len() { fail .Malformed }
+                    let c = o.codes[code]
+                    code += 1
+                    if c.symbols.len() == 0 {
+                        if body.len() > 0 { fail .Malformed }
+                        break
+                    }
+                    let letters = letters_of(c)?
+                    body.push(c.slot.to_u8())
+                    let longest: u64 = 0
+                    for i in 1..17u64 { if c.counts[i] > 0 { longest = i } }
+                    for i in 1..17u64 {
+                        let count = c.counts[i] - (if i == longest { 1 } else { 0 })
+                        if count > 255 { fail .Malformed }
+                        body.push(count.to_u8())
+                    }
+                    for i in 0..c.symbols.len() - 1 { body.push(c.symbols[i].to_u8()) }
+                    if c.slot >= 16 { others[c.slot - 16] = move letters } else { firsts[c.slot] = move letters }
+                    if c.ends { break }
+                }
+                push_big_endian(body.len().to_u32() + 2, 2, mut w.out)
+                w.out.append_copy(body)
+            },
+            0xd0 | 0xd1 | 0xd2 | 0xd3 | 0xd4 | 0xd5 | 0xd6 | 0xd7 => {},
+            0xd9 => { w.out.append_copy(o.tail) },
+            0xda => {
+                let s = o.scans[scan]
+                scan += 1
+                push_big_endian(6 + 2 * s.parts.len().to_u32(), 2, mut w.out)
+                w.out.push(s.parts.len().to_u8())
+                for (c, first, other) in s.parts {
+                    w.out.push(o.components[c].id.to_u8())
+                    w.out.push((first << 4 | other).to_u8())
+                }
+                w.out.push(s.first.to_u8())
+                w.out.push(s.last.to_u8())
+                w.out.push((s.high << 4 | s.low).to_u8())
+                write_scan(o, s, frame, blocks, channels, progressive, restart, firsts, others, mut coded, mut filled, mut w)?
+            },
+            0xdb => {
+                let body: Vec<u8> = []
+                loop {
+                    if table == o.tables.len() { fail .Malformed }
+                    let t = o.tables[table]
+                    body.push((if t.wide { 16u64 } else { 0 } | t.number).to_u8())
+                    for k in 0..64u64 {
+                        let step = blocks.steps[table_of[table] * 64 + k]
+                        if t.wide { body.push((step >> 8).to_u8()) }
+                        body.push((step & 255).to_u8())
+                    }
+                    table += 1
+                    if t.ends { break }
+                }
+                push_big_endian(body.len().to_u32() + 2, 2, mut w.out)
+                w.out.append_copy(body)
+            },
+            0xdd => {
+                restart = o.restart
+                push_big_endian(4, 2, mut w.out)
+                push_big_endian(o.restart.to_u32(), 2, mut w.out)
+            },
+            _ => fail .Malformed,
+        }
+    }
+    if o.filling is .Some(bits) && filled != bits.len() { fail .Malformed }
+    w.out
+}
+
+/// The codes count up from the shortest. The last symbol only keeps them from being all ones.
+priv fn letters_of(c: LetterCode) -> Letters fails { DecodeError } {
+    let out = Letters { codes: [0u32; 256], lengths: [0u8; 256] }
+    let (code, at) = (0u32, 0u64)
+    for length in 1..17u64 {
+        for _ in 0..c.counts[length] {
+            if code >> length.to_u32() != 0 { fail .Malformed }
+            let s = c.symbols[at]
+            if s < 256 {
+                out.codes[s] = code
+                out.lengths[s] = length.to_u8()
+            }
+            at += 1
+            code += 1
+        }
+        code <<= 1
+    }
+    out
+}
+
+/// Writes the coefficients of a scan. `coded` counts blocks, and `filled` the used bits of `filling`.
+priv fn write_scan(o: Original, s: Scan, frame: Frame, blocks: Coefficients, channels: [u64; 3], progressive: bool, restart: u64, firsts: [Letters; 4], others: [Letters; 4], mut coded: u64, mut filled: u64, mut w: ScanWriter) fails { DecodeError } {
+    let single = s.parts.len() == 1
+    // Only a scan of several components goes by whole units. Another has as many blocks as the component needs.
+    let (wide, high) = if single { per_unit(frame, channels[s.parts[0].0]) } else { (1u64, 1u64) }
+    let across = count_for(frame.width * wide, frame.unit.0)
+    let down = count_for(frame.height * high, frame.unit.1)
+    let (first, last, low) = if progressive { (s.first, s.last, s.low) } else { (0u64, 63u64, 0i32) }
+    let whole = !progressive || s.high == 0 && low == 0 && first == 0 && last == 63
+    let (n, stop, extra, turn, left) = (0u64, 0u64, 0u64, 0u32, restart)
+    let means = [0i32; 3]
+    for unit in 0..across * down {
+        if restart > 0 && left == 0 {
+            w.end_blocks(others)?
+            w.align(o.filling, mut filled)?
+            w.out.push(0xff)
+            w.out.push((0xd0 + turn).to_u8())
+            turn = (turn + 1) % 8
+            left = restart
+            means = [0; 3]
+        }
+        for (c, code, slot) in s.parts {
+            let (per_row, rows) = if single { (1u64, 1u64) } else { per_unit(frame, channels[c]) }
+            coded += per_row * rows
+            if coded > MOST_CODED { fail .TooLarge }
+            for i in 0..per_row * rows {
+                let x = unit % across * per_row + i % per_row
+                let y = unit / across * rows + i / per_row
+                let at = (channels[c] * blocks.count + y * blocks.stride + x) * 64
+                let q = blocks.values[at..at + 64]
+                if stop < s.stops.len() && s.stops[stop] == n {
+                    w.end_blocks(others)?
+                    stop += 1
+                }
+                let zeros: u64 = 0
+                if extra < s.zeros.len() && s.zeros[extra].0 == n {
+                    zeros = s.zeros[extra].1
+                    extra += 1
+                }
+                n += 1
+                if s.high > 0 && !whole {
+                    refine(q, first, last, low, slot, others, mut w)?
+                    continue
+                }
+                if first == 0 {
+                    let mean = q[0].to_i32() >> low
+                    w.number(firsts[code], 0, mean - means[c])?
+                    means[c] = mean
+                }
+                write_block(q, std.num.max(first, 1), last, low, zeros, whole || first == 0, slot, others, mut w)?
+            }
+        }
+        if restart > 0 { left -= 1 }
+    }
+    w.end_blocks(others)?
+    w.align(o.filling, mut filled)?
+}
+
+/// Writes the coefficients of a block from `first` to `last`, which isn't the mean, without their lowest bits.
+/// `zeros` times 16 zeros are spelled out at the end. If it is `alone`, its end isn't counted with others.
+@inline
+priv fn write_block(q: [i16], first: u64, last: u64, low: i32, zeros: u64, alone: bool, slot: u64, others: [Letters; 4], mut w: ScanWriter) fails { DecodeError } {
+    if first > last { return }
+    let run: u64 = 0
+    for k in first..last + 1 {
+        let full = q[k].to_i32()
+        let v = if full < 0 { -(-full >> low) } else { full >> low }
+        if v == 0 {
+            run += 1
+            continue
+        }
+        if w.ended > 0 { w.end_blocks(others)? }
+        while run > 15 {
+            w.symbol(others[slot], 0xf0)?
+            run -= 16
+        }
+        w.number(others[slot], run, v)?
+        run = 0
+    }
+    if zeros > 0 { w.end_blocks(others)? }
+    for _ in 0..zeros { w.symbol(others[slot], 0xf0)? }
+    if run > zeros * 16 { w.end_block(alone, slot, others)? }
+}
+
+/// Counts a block as ended.
+@inline
+priv fn ScanWriter.end_block(mut w: ScanWriter, alone: bool, slot: u64, others: [Letters; 4]) fails { DecodeError } {
+    if w.ended == 0 { w.slot = slot }
+    w.ended += 1
+    if alone || w.ended == 0x7fff { w.end_blocks(others)? }
+}
+
+/// Writes one more bit of the coefficients of a block from `first` to `last`.
+priv fn refine(q: [i16], first: u64, last: u64, low: i32, slot: u64, others: [Letters; 4], mut w: ScanWriter) fails { DecodeError } {
+    if first == 0 { w.write(1, (q[0].to_i32() >> low & 1).to_u32()) }
+    let from = std.num.max(first, 1)
+    if from > last { return }
+    // The last one that wasn't seen before.
+    let end: u64 = 0
+    for k in from..last + 1 { if q[k].to_i32().abs() >> low == 1 { end = k } }
+    let run: u64 = 0
+    // Bits of those seen before, which go after the next symbol.
+    let bits: Vec<u8> = []
+    for k in from..last + 1 {
+        let size = q[k].to_i32().abs() >> low
+        if size == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 && k <= end {
+            w.end_blocks(others)?
+            w.symbol(others[slot], 0xf0)?
+            run -= 16
+            for b in bits { w.write(1, b.to_u32()) }
+            bits.clear()
+        }
+        if size > 1 {
+            bits.push((size & 1).to_u8())
+            continue
+        }
+        w.end_blocks(others)?
+        w.symbol(others[slot], run << 4 | 1)?
+        w.write(1, if q[k] < 0 { 0 } else { 1 })
+        for b in bits { w.write(1, b.to_u32()) }
+        bits.clear()
+        run = 0
+    }
+    if run > 0 || bits.len() > 0 {
+        if w.ended == 0 { w.slot = slot }
+        w.late.append_copy(bits)
+        w.ended += 1
+        if first == 0 || w.ended == 0x7fff { w.end_blocks(others)? }
+    }
+}

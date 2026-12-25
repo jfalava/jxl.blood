@@ -170,7 +170,7 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
         let level: u64 = if frame.role is .Means(n) { n } else { 0 }
         if frame.means_apart && level == 4 { fail .Malformed }
         let means: Vec<f32> = if frame.means_apart { f.means[level].clone() } else { [] }
-        let content = read_frame(f.header, frame, f.stored, move means, f.partial, mut f.r)?
+        let content = read_frame(f.header, frame, f.stored, move means, if f.partial { .Part } else { .Picture }, mut f.r)?
         f.r.align()?
         draw_all(f.header, frame, f.stored, f.count, mut content)?
         let gaps = content.gaps.clone()

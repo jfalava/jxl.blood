@@ -413,9 +413,80 @@ pub fn Room.new(f: Field) -> Room {
     Room { coeffs: [none.clone(), none.clone(), none.clone()], space: move none, shares: mean_shares(long) }
 }
 
+/// The coefficients of a JPEG file, in the order that those have.
+priv struct Coefficients {
+    /// 64 per block, for X, then Y, then B.
+    priv values: Vec<i16>,
+    /// How many blocks each has, and how many are in a row.
+    priv count: u64,
+    priv stride: u64,
+    /// The quantization steps of each, and how much finer than those of Y they are, 2048 being the same.
+    priv steps: [i32; 192],
+    priv finer: [i32; 192],
+    /// What was added to the means.
+    priv raised: [i32; 3],
+}
+
+pub fn Coefficients.empty() -> Coefficients {
+    Coefficients { values: [], count: 0, stride: 0, steps: [0i32; 192], finer: [0i32; 192], raised: [0i32; 3] }
+}
+
+/// What a quantization step of 1 in a JPEG file is here: 1/2040, as a number with 10 bits of mantissa.
+priv const JPEG_UNIT: f32 = 0.0004901885986328125
+
+/// Room for the coefficients of a frame whose steps came from a JPEG file.
+pub fn Coefficients.new(f: Field, frame: Frame, steps: Vec<f32>) -> Coefficients fails { DecodeError } {
+    let out = Coefficients.empty()
+    out.count = f.bw * f.bh
+    out.stride = f.bw
+    for i in 0..192u64 {
+        let step = steps[i / 64 * 64 + sideways(i % 64)]
+        let whole = std.f32.round(step / JPEG_UNIT)
+        if whole < 1.0 || whole > 65_535.0 || whole * JPEG_UNIT != step { fail .Malformed }
+        out.steps[i] = whole.to_i32()
+    }
+    for i in 0..192u64 { out.finer[i] = 2048 * out.steps[64 + i % 64] / out.steps[i] }
+    if !frame.ycc {
+        for c in 0..3u64 { out.raised[c] = 1024 / out.steps[c * 64] }
+    }
+    out.values = Vec.filled<i16>(3 * 64 * out.count, 0)
+    out
+}
+
+/// Where the coefficient `k` of a block in a JPEG file is in blocks here, whose first row holds the vertical ones.
+@inline
+priv fn sideways(k: u64) -> u64 {
+    let at = ZIGZAG[k].to_u64()
+    at % 8 * 8 + at / 8
+}
+
+/// Keeps a channel of a block. `factor` is how much of Y is in it, in steps of 1/84.
+priv fn Coefficients.keep(mut b: Coefficients, c: u64, place: u64, mean: f32, factor: i32, q: Vec<f32>, luma: Vec<f32>) fails { DecodeError } {
+    let at = (c * b.count + place) * 64
+    b.values[at] = std.num.clamp(mean - b.raised[c].to_f32(), -2047.0, 2047.0).to_i32().to_i16()
+    for k in 1..64u64 {
+        let i = sideways(k)
+        let v = q[i].to_i32()
+        if factor != 0 { v += share_of(luma[i].to_i32(), b.finer[c * 64 + k], factor * 2048 / 84) }
+        if v < -4095 || v > 4095 { fail .Malformed }
+        b.values[at + k] = v.to_i16()
+    }
+}
+
+/// How much of a coefficient of Y another channel has. libjxl's numbers wrap around too.
+@overflow(wrap)
+priv fn share_of(luma: i32, finer: i32, factor: i32) -> i32 { (luma * ((finer * factor + 1024) >> 11) + 1024) >> 11 }
+
+/// Makes means whole numbers, as JPEG files have them. Those can't have any of Y in the other channels.
+priv fn plain_scales(s: Scales) -> Scales fails { DecodeError } {
+    if s.base != [0.0, 0.0] || s.in_means != [0.0, 0.0] || s.per_step != 1.0 / 84.0 { fail .Malformed }
+    Scales { scale: s.scale, means: [1.0, 1.0, 1.0], base: s.base, per_step: s.per_step, in_means: s.in_means, contexts: s.contexts.clone() }
+}
+
 /// Reads one group, whose first block is at `bx`, `by`, and draws it in `px`: X, then Y, then B, for
-/// all blocks of the picture. There is a reader per pass, or for a partial file per pass that is there.
-priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut room: Room, mut readers: Vec<BitReader>, mut px: Vec<f32>) fails { DecodeError } {
+/// all blocks of the picture, or keeps its coefficients if there is room in `kept`. There is a reader per
+/// pass, or for a partial file per pass that is there.
+priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut room: Room, mut readers: Vec<BitReader>, mut px: Vec<f32>, mut kept: Coefficients) fails { DecodeError } {
     let passes = readers.len()
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros: Vec<[u32; 3072]> = []
@@ -455,8 +526,19 @@ priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Cod
                 }
             }
 
-            let step = 1.0 / (s.scale * f.strengths[at].to_f32())
             let tile = (by + row) / TILE * f.tw + (bx + col) / TILE
+            if kept.values.len() > 0 {
+                if code != 0 { fail .Malformed }
+                for c in 0..3u64 {
+                    let (across, down) = frame.thinned[c]
+                    if col & ((1u64 << across) - 1) != 0 || row & ((1u64 << down) - 1) != 0 { continue }
+                    let place = ((by + row) >> down) * f.bw + ((bx + col) >> across)
+                    let factor = if c == 1 || frame.thin { 0 } else { f.chroma[c / 2 * f.tw * f.th + tile] }
+                    kept.keep(c, place, f.means[c * blocks + place], factor, room.coeffs[c], room.coeffs[1])?
+                }
+                continue
+            }
+            let step = 1.0 / (s.scale * f.strengths[at].to_f32())
             let from_y = [
                 splat(s.base[0] + f.chroma[tile].to_f32() * s.per_step),
                 splat(0.0),

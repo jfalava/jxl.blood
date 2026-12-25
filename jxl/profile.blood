@@ -512,12 +512,11 @@ priv fn read_millionths(mut r: BitReader) -> f64 {
     unpack_signed(r.pick([(19, 0), (19, 524_288), (20, 1_048_576), (21, 2_097_152)]).to_u32()).to_f64() / 1_000_000.0
 }
 
-/// The profile of a file's pixels, which are red, green and blue in the end, or nothing for sRGB. A
-/// stored one comes next in the file.
-priv fn profile_for(m: Meaning, mut r: BitReader) -> Vec<u8> fails { DecodeError } {
+/// The profile of a file's pixels, which are red, green and blue in the end, or nothing for sRGB. `icc` is
+/// the one it stores, if any.
+priv fn profile_for(m: Meaning, icc: Vec<u8>) -> Vec<u8> fails { DecodeError } {
     if m.stored {
-        let icc = read_profile(mut r)?
-        if !m.gray { return icc }
+        if !m.gray { return icc.clone() }
         // Equal amounts of any primaries make the same gray.
         let curve = if is_profile_for(icc, b"GRAY") { tag(icc, b"kTRC").to_vec() } else { [] }
         if curve.len() < 12 { fail .Unsupported }

@@ -16,6 +16,8 @@ priv struct Header {
     priv alpha: Option<u64>,
     priv meaning: Meaning,
     priv icc: Vec<u8>,
+    /// The profile as the file stores it, which can be one for gray pixels.
+    priv stored_icc: Vec<u8>,
     priv clock: Option<Clock>,
     /// The size of a smaller picture that comes first, to show while the rest loads.
     priv preview: Option<(u64, u64)>,
@@ -71,7 +73,7 @@ priv fn shown_size(h: Header) -> (u32, u32) {
 
 /// Reads up to where the first frame starts. `partial` files can end anywhere.
 priv fn open(file: [u8], max_pixels: u64, partial: bool) -> (Header, BitReader) fails { DecodeError } {
-    let boxed = has(file, 0, b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
+    let boxed = is_boxed(file)
     if !boxed && !has(file, 0, b"\xff\x0a") { fail .Malformed }
     let r = if boxed {
         let stream = unbox(file, partial)?
@@ -83,31 +85,45 @@ priv fn open(file: [u8], max_pixels: u64, partial: bool) -> (Header, BitReader) 
     (header, r)
 }
 
+/// Whether a file is a container.
+priv fn is_boxed(file: [u8]) -> bool { has(file, 0, b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a") }
+
+/// Where the name of a box in a container is, and its contents.
+@derive(Copy)
+priv struct Place { priv name: u64, priv start: u64, priv end: u64 }
+
+/// Finds the box at `at`, and moves on to the next one.
+priv fn next_box(file: [u8], mut at: u64, partial: bool) -> Option<Place> fails { DecodeError } {
+    if at + 8 > file.len() { return .None }
+    // The size counts itself and the name. 0 means the rest of the file, and 1 that it follows in 8 more
+    // bytes.
+    let size = big_endian(file, at, 4).to_u64()
+    let start = at + 8
+    if size == 1 {
+        if big_endian(file, start, 4) != 0 { fail .Malformed }
+        size = big_endian(file, start + 4, 4).to_u64()
+        start += 8
+    }
+    let end = if size == 0 { file.len() } else { at + size }
+    if partial { end = std.num.max(std.num.min(end, file.len()), start) }
+    if end < start || end > file.len() { fail .Malformed }
+    let name = at + 4
+    at = end
+    .Some(Place { name, start, end })
+}
+
 /// The codestream in a container file: one box of it, or several parts in order.
 priv fn unbox(file: [u8], partial: bool) -> Vec<u8> fails { DecodeError } {
     let out: Vec<u8> = []
     let at: u64 = 0
-    while at + 8 <= file.len() {
-        // The size counts itself and the name. 0 means the rest of the file, and 1 that it follows in 8
-        // more bytes.
-        let size = big_endian(file, at, 4).to_u64()
-        let start = at + 8
-        if size == 1 {
-            if big_endian(file, start, 4) != 0 { fail .Malformed }
-            size = big_endian(file, start + 4, 4).to_u64()
-            start += 8
+    loop {
+        let .Some(b) = next_box(file, mut at, partial)? else { return out }
+        if has(file, b.name, b"jxlc") { return file[b.start..b.end].to_vec() }
+        if has(file, b.name, b"jxlp") {
+            if b.end < b.start + 4 { fail .Malformed }
+            out.append_copy(file[b.start + 4..b.end].to_vec()) // after the number of the part
         }
-        let end = if size == 0 { file.len() } else { at + size }
-        if partial { end = std.num.max(std.num.min(end, file.len()), start) }
-        if end < start || end > file.len() { fail .Malformed }
-        if has(file, at + 4, b"jxlc") { return file[start..end].to_vec() }
-        if has(file, at + 4, b"jxlp") {
-            if end < start + 4 { fail .Malformed }
-            out.append_copy(file[start + 4..end].to_vec()) // after the number of the part
-        }
-        at = end
     }
-    out
 }
 
 /// Height and width of a picture.
@@ -130,7 +146,7 @@ priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { D
     let usual = Depth { bits: 8, exponent: 0 }
     let out = Header {
         width, height, orientation: 1, lossy: true, gray: false, depth: usual, extras: [], alpha: .None,
-        meaning: Meaning.srgb(), icc: [], clock: .None, preview: .None, mix: .None, biases: [BIAS; 3],
+        meaning: Meaning.srgb(), icc: [], stored_icc: [], clock: .None, preview: .None, mix: .None, biases: [BIAS; 3],
         restored: [RESTORED_ONE[0], RESTORED_ONE[1], RESTORED_ONE[2], 0.145], enlarging: [[], [], []],
     }
     if r.read(1) == 0 { // else default metadata
@@ -161,7 +177,8 @@ priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { D
     read_transform(mut out, mut r)?
     if width > max_pixels / height || width * height * out.extras.len() / 8 > max_pixels { fail .TooLarge }
     out.gray = out.meaning.gray
-    out.icc = profile_for(out.meaning, mut r)?
+    if out.meaning.stored { out.stored_icc = read_profile(mut r)? }
+    out.icc = profile_for(out.meaning, out.stored_icc)?
     r.check()?
     out
 }

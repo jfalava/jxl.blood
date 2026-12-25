@@ -1,6 +1,6 @@
 namespace bjxl
 
-priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jxl OUTPUT.png"
+priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jxl OUTPUT.png\n       bjxl INPUT.jxl OUTPUT.jpg, if INPUT.jxl was made from a JPEG file without loss"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let a = std.os.args()
@@ -12,6 +12,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let file = std.sys.Fs.read(a[0])?
         if is_jxl(file) {
             if a.len() > 2 { return complain(USAGE, 2) }
+            if a[1].ends_with(".jpg") || a[1].ends_with(".jpeg") {
+                let .Some(original) = jxl.decode_jpeg(file, image.MAX_RASTER_PIXELS)? else {
+                    return complain("bjxl: ${a[0]} wasn't made from a JPEG file, or not without loss", 1)
+                }
+                std.sys.Fs.write(a[1], original)?
+                return 0
+            }
             std.sys.Fs.write(a[1], jxl.convert.to_png(file)?)?
             return 0
         }

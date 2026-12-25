@@ -1,4 +1,4 @@
-/// `bjxl INPUT OUTPUT.jxl [QUALITY] [MAX_SIDE]`, or `bjxl INPUT.jxl OUTPUT.png`
+/// `bjxl INPUT OUTPUT.jxl [QUALITY] [MAX_SIDE]`, or `bjxl INPUT.jxl OUTPUT.png`, or `OUTPUT.jpg` for the JPEG file it was made from
 Package {
     name: "bjxl"
     version: "0.16.0"

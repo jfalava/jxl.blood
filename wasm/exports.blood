@@ -109,6 +109,22 @@ pub fn c_decode_part(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8])
     picture.icc.len().to_i32()
 }
 
+/// `jxl.decode_jpeg` for JavaScript. Returns how long the JPEG file is, which is only in `out` if it fits, or 0
+/// if the file wasn't made from one, or a number below 0 as `jxl_probe` does.
+@export("jxl_decode_jpeg")
+pub fn c_decode_jpeg(file: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
+    let found = try { jxl.decode_jpeg(file, max_pixels.to_u64())? } catch {
+        jxl.DecodeError.Malformed => return -1,
+        jxl.DecodeError.Unsupported => return -2,
+        jxl.DecodeError.TooLarge => return -3,
+    }
+    let .Some(original) = found else { return 0 }
+    if original.len() <= out.len() {
+        for i in 0..original.len() { out[i] = original[i] }
+    }
+    original.len().to_i32()
+}
+
 /// The same with `jxl.decode16`.
 @export("jxl_decode16")
 pub fn c_decode16(file: [u8], max_pixels: u32, mut rgba: [u16], mut icc: [u8]) -> i32 {

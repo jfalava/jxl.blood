@@ -1,0 +1,9 @@
+namespace jxl
+
+test "Brotli streams unpack, with words of the dictionary" {
+    let text = b"the time of the information, The Government and the World. "
+    let packed = b"\x1b\x3a\x00\xf8\x25\xa9\xca\xd0\xfa\x10\x60\x82\xd1\x46\x7f\x83\x0f\x44\x34\xb1\xa1\x81\x1e\x97\x64\x06\x12"
+    assert unpack_brotli(packed, text.len())? == text.to_vec()
+    assert (try unpack_brotli(packed, text.len() - 1)) == .Err(.Malformed)
+    assert (try unpack_brotli(packed[..packed.len() - 1], 100)) == .Err(.Malformed)
+}

@@ -6,8 +6,8 @@ It keeps transparency and color profiles, and turns photos upright. Reading othe
 resizing are Blood too, through its `image` package.
 
 There is also a decoder for pictures, with or without layers, and for animations. It reads all of
-libjxl's conformance suite, which has CMYK, HDR, splines and other rare features, and the JPEG files
-that `cjxl` repacks. The encoder only makes still pictures.
+libjxl's conformance suite, which has CMYK, HDR, splines and other rare features. JPEG files that
+`cjxl` repacked come back byte for byte.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
@@ -32,6 +32,7 @@ out/bjxl photo.jpg small.jxl 80 1920  # quality 80, longest side 1920
 out/bjxl logo.png logo.jxl 100        # lossless
 out/bjxl photo.jxl photo.png          # back to PNG, with 16 bits if the source had more than 8
 out/bjxl moving.gif moving.jxl        # animations stay animated, also on the way back to PNG
+out/bjxl repacked.jxl photo.jpg       # the JPEG file that cjxl made repacked.jxl from
 ```
 
 ```js
@@ -99,6 +100,9 @@ const file = encodeFrames(module, frames, width, height, { loops, quality: 90 })
 All frames together can have 64 megapixels in `decodeFrames`, unless you raise `maxPixels`. The module keeps them in
 memory until it is done. From Blood you can take one at a time.
 
+`decodeJpeg` restores the JPEG file that `cjxl` made a file from, as a `Uint8Array`. It returns `null` for
+other files.
+
 ## Use from Blood
 
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
@@ -146,8 +150,10 @@ fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
 }
 ```
 
+`jxl.decode_jpeg` restores the JPEG file that `cjxl` made a file from. It returns `.None` for other files.
+
 `jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.Animation`, `jxl.distance_for_quality`,
-`jxl.Error`, `jxl.decode`, `jxl.decode_part`, `jxl.Picture`, `jxl.decode16`,
+`jxl.Error`, `jxl.decode`, `jxl.decode_part`, `jxl.decode_jpeg`, `jxl.Picture`, `jxl.decode16`,
 `jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
 API. Blood 0.0.23 can't hide the other public names, which can change at any time.
 
@@ -221,12 +227,11 @@ exactly if that is smaller, and then it has no such preview.
   screens can show, and names the real curve for programs that know it.
 - It still fails with `Unsupported` on losslessly stored XYB colors, gray profiles without a curve, and kinds
   of channels that the format has no name for yet.
-- A JPEG that `cjxl` repacked decodes to pixels. Only `djxl` can give you the JPEG file back.
+- The encoder can't repack JPEG files without loss as `cjxl` does. It encodes their pixels.
 - The layers of a picture, or of one frame of an animation, can have about 537 million pixels in all.
   Each counts as at least the whole picture. A small file made to reach that can keep the decoder busy
   for a minute. Repeated parts and splines have limits of their own, far above what real files need.
 - Decoded samples have 8 or 16 bits, and get rounded if the file has more. Gray becomes RGB.
-- The decoder needs the whole file, so it can't show a progressive one early.
 
 ## Test
 
@@ -245,4 +250,4 @@ of `djxl`'s.
 
 [MIT](LICENSE). The encoder in `jxl/` is a port of
 [libjxl-tiny](https://github.com/libjxl/libjxl-tiny), whose BSD licence and patent grant also apply:
-see [jxl/NOTICE](jxl/NOTICE).
+see [jxl/NOTICE](jxl/NOTICE), which also has the MIT licence of Brotli's dictionary.

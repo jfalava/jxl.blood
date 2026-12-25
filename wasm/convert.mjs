@@ -166,6 +166,28 @@ export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {})
 }
 
 /**
+ * Restores the JPEG file that a JPEG XL file was made from, byte for byte. Returns `null` if it wasn't made
+ * from one, or only from its pixels, as `convert` does.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Uint8Array} file
+ * @param {{ maxPixels?: number }} [options] As for `decode`.
+ * @returns {Uint8Array | null}
+ */
+export function decodeJpeg(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
+  // Nearly always enough, as JPEG files are about a quarter larger.
+  let room = file.length * 2 + 4096;
+  while (true) {
+    const { wasm, alloc, input } = start(module, file);
+    const output = alloc(room);
+    const size = checked(wasm.jxl_decode_jpeg(input, file.length, maxPixels, output, room), DECODE_FAILURES);
+    if (size === 0) return null;
+    if (size <= room) return new Uint8Array(wasm.memory.buffer, output, size).slice();
+    room = size;
+  }
+}
+
+/**
  * Decodes all frames of an animation. A still picture has one, to show for 0 milliseconds.
  *
  * Play the frames `loops` times, or forever if that is 0. The rest is as for `decode`.

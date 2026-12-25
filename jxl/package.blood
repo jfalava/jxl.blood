@@ -1,4 +1,4 @@
-/// A JPEG XL encoder, lossy and lossless, and a decoder for still pictures: RGBA8 pixels to a codestream
+/// A JPEG XL encoder, lossy and lossless, and a decoder, for pictures and animations: RGBA pixels to a codestream
 /// and back. No I/O, no host calls.
 Package {
     name: "jxl"

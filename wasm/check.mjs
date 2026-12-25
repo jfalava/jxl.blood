@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames, decodePart, encode, encodeFrames } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -910,6 +910,48 @@ for (const [name, w, h, base64] of [
     });
   });
   check("an animated PNG file", !(loops === 7 && right) && "has other frames");
+}
+
+// JPEG files that `cjxl` repacked have to come back byte for byte. `cjpeg` made these from one 50x30 picture.
+{
+  const jpegs = {
+    "many progressive scans, 4:2:2": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wgARCAAeADIDASEAAhEBAxEB/8QAGQAAAwEBAQAAAAAAAAAAAAAAAgMEAAEF/8QAGAEBAQEBAQAAAAAAAAAAAAAAAwQCAAH/2gAMAwEAAhADEAAAAp3jThzALut5ukDNY5PkHH9aWxEJNVKST0AdCchXczrzmvi2cVnz5//aAAwDAQACAAMAAAAhD+ClwoldCmz/2gAMAwEAAgADAAAAELpxgFGdMC7i/8QAIhAAAgIABgIDAAAAAAAAAAAAAAECIQMQERITMSJBMlFh/9oACAEBAAE/A1l7MT4kc0j2hjs66IXE0QkOCV/RvbFYoJknx0jkYkSeqGtLMO2LxMS2bf0//8QAIxEAAQMDAwUBAAAAAAAAAAAAAgABAwQRExIiURQVMUFhI//aAAgBAgEBFACeK5KOL9RVRFYl0yxar39KCK9idVMWzV7VpOU5kJ6WbyioxiHagF55MR+F2wPqEGORvimBihcuFTA2bJysjcL/xAAUEQEAAAAAAAAAAAAAAAAAAABA/9oACAECARU/AAf/xAAfEQABBAIDAQEAAAAAAAAAAAAAAQIDERIhEzIzFGH/2gAIAQMBAT8Bf0G+6EvQoTcZH6WTeNmbzlVGULGjH6EdyNwU+dBq20k2tkS6yOX8P//EACAQAAICAQUAAwAAAAAAAAAAAAABESFREDFBYXGBkfD/2gAIAQEAAT8yodGBZF2XFakkRyJtzZFi1uVaKSenWJe4su5sNzZaGQMjTuzwJeSR81G/JIv0H6g//8QAIREAAgEDAwUAAAAAAAAAAAAAAAERITFhEEFRgZGhwfD/2gAIAQMBAT8QeZj98eG0tPOyoPKtdPwPE9zIJciUOhWwba1fJlZBY9jScaHUEfUn/8QAIRAAAgICAQQDAAAAAAAAAAAAAAERITFBURBhgfBxscH/2gAIAQEAAT8hWJENchKmwsJr8sWLjQlLXTDqLBraC1aIUklO3JEFhOe4ph2h62JLNDemGJ8ohjl+C6PoWZ8BzU2j5HYMPTwYnFiQ5TGhpdUU+iIHXRP/xAAiEAACAgEDBAMAAAAAAAAAAAABEQAhMUFRcZGh0fCBscH/2gAIAQEAAT8QUPXC/YWzJAV7mM1JtYw6mIhCS/RTQGmYwoBI+7wi9IdkvFm+kdWokMMbTQpYtp9sQycgWMWjOQvwYz8wBSDZxSFwuNOrzOgCID4iFxJwI2BhNOCgEtATHeGXgGmRB9ek3HiC4wGZIKjYQSAhZ+R8xcqOUrNwsulOaCibrMoAsZ3tiAhfTT7zKUbCN6ZhsfTvP//Z",
+    "restarts": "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",
+    "progressive gray": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABQODxIPDRQSEBIXFRQYHjIhHhwcHj0sLiQySUBMS0dARkVQWnNiUFVtVkVGZIhlbXd7gYKBTmCNl4x9lnN+gXz/wgALCAAeADIBAREA/8QAGQAAAwEBAQAAAAAAAAAAAAAAAQIEBQAD/9oACAEBAAAAAZaeRaFQUTiogxtUk+kuV7aMsn//xAAgEAACAQMEAwAAAAAAAAAAAAAAAQIDESESEyJBEDEy/9oACAEBAAEFAljx3V+YZOriihPlJWJZXop5jpiKJKkkt1sWRU0yb2jdYo3Ju8WrFLMlwKuXoP/EACAQAAECBgMBAAAAAAAAAAAAAAABEBESICExQQIiYYH/2gAIAQEABj8Cf7RcQ9bq2GmvFDTy8cGmUjRk/8QAHxAAAgICAgMBAAAAAAAAAAAAAAERITFBUWEQgaHw/9oACAEBAAE/ISw4OBdUOIVy8NQMaHyISVQpLs+mRJ334CXmRmR5CG1gXm/foY+Vrs6BzoMMiju40XtUeyRY9UfqD//aAAgBAQAAABAwNfv/AP/EACMQAQACAgEDBAMAAAAAAAAAAAEAESExQVFh0YGRobHB8PH/2gAIAQEAAT8QNM+kSjksCzzhptg+mCjpVbhsGhlIg9jO40uU8d4wGnnpLKZTKVU0+T3hrFg79iNnkwvMfmUICkpSmTjULCS8A+Y2h3VtQhy11HiUgC3c0XHFYxP5j5lErF2ncZN9pab9SlXxHpcnyQ0K+uqm9aT5Y5/t9z//2Q==",
+    "RGB": "/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwAUDg8SDw0UEhASFxUUGB4yIR4cHB49LC4kMklATEtHQEZFUFpzYlBVbVZFRmSIZW13e4GCgU5gjZeMfZZzfoF8/8AAEQgAHgAyA1IRAEcRAEIRAP/EABoAAAMBAAMAAAAAAAAAAAAAAAAFBgMBAgT/xAA7EAAABAQFAQQFCgcAAAAAAAAAAQIRAwQFFBIhMTNhMgYTI3EiQVGh0RUWJCVCU2KRkvBUcoGCo8Hh/9oADANSAEcAQgAAPwBvTOghMI8DX16N6vMS9rwNKhtmHsD0IqIZ6qURZfvUFrwIupbhh7KZx0wftG7mWmj5AteBxTtwh5e1/iUqFDTkaY5Gb/yq9wLXgWlO2yE5IeNj7vLC3UC14HWpbZh7I+JCOInIkqY3/eoLXgTKuo/Mey5LgFrwKWmdBCdtIB7yHfTM8/yDq14GlQ2zGVPmIsSoSyIqnUqKgmYsycs8gWvAi6luGLWNCRAhKiQk4JhOhu7P7tAWvA4p24QT1dapqVShR4lEsjMtM2PIFrwLSnbZBBMfRsNj6ON8f4m01/qC14HWpbZii7MoTNU+ItRYklFMjPTJizBa8CZV1H5hxZyP3JfqP4gteBS0zoIIrGFFfvVLT5GRP5Bza8DSobZjSL2flZOEueREjd/LEcZCVKJjUnMnJnZyBa8CLqW4Y8CO0k5MqJKocBKj9RJNy94LXgcU7cIbw4hzSsJs7OZJBa8C0p22Q3h0KWmsXpxjbXAZfDgFrwOtS2zHmnJtfZqKUjTyTFgRC75SoxOZKNyPMmJmSQLXgTKuo/MYfOaY+7g/pP4gteBS0zoIUZSFwzRcDfhf/Yc25DSobZjGdnLqSjsjA8JRavkwLchF1LcMSRy9q85ix4NUMzvlqC3IcU7cIM6BEup1bFgdBn7c3IFuQtKdtkKAvqtm8Tvf7cLfm+oLch1qW2Yn69Dup1DHgeERe3JzBbkJlXUfmFvyOf8AEf4/+gtyH//Z",
+    "4:2:0": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAAeADIDASIAAhEBAxEB/8QAGQAAAwEBAQAAAAAAAAAAAAAAAwQFAAIG/8QAMBAAAQIEBQIEBAcAAAAAAAAAAQIDAAQRIQUSEzFBImEUI4HRMnGRoVFSkqLB4fH/xAAYAQEAAwEAAAAAAAAAAAAAAAAFAwQGAP/EACERAAEEAgICAwAAAAAAAAAAAAIAAQMEERIhQRNRFEJx/9oADAMBAAIRAxEAPwCNLDSAr6RWIyqSg7kiBMSzRHmI+VzeOWXXFzbCXFXLieO8Uzr7vlk4Rbw5bpMpFXw3z2gGOjPItoG4dBP0MUptpDSStsZXk7Hen8bRNmiX2UpNyFCvHBiKOvkmJY+Is2WNunQMNGqlWS2Wm8VGxnaKxsDQxPpopT4W2b4u/wCG/rFjCUB+RWoioDhrxwI6ev8AZaqyWK+/SSLwrxGigZWUqfKH6j7xoi8Q+lmPKHp0NiTQsdZUn5WrBZrBpeWaVNpW7qsAuISoihIuK22h+Xk9YCi8tO1Y4xB/XlHqIy1bI37QzoTlhnS4zG8bML/q8o5jMy+sJUhoE8AH3gssTMLoaVpUgQjMMaBMzmzZd00pXjeHsBVrzarZemv3EKHVAQ2FkbIICbkDcKzLYSw+D1OGn5SPaAYg8vBFeEkwlbSxqKU5cgm3FLWiwwPAJFOvU9KU/wBiPjzevMJvl8sD7mD4od5MFyKWikeQcHyKlnG3q/A19D7xoAcMufO/Z/caEPiwKnpXX//Z",
+  };
+  const segment = (marker, ...data) => {
+    const body = Buffer.concat(data.map((d) => Buffer.from(d, "latin1")));
+    return Buffer.concat([Buffer.from([255, marker, (body.length + 2) >> 8, (body.length + 2) & 255]), body]);
+  };
+  const extend = (file, ...segments) => Buffer.concat([file.subarray(0, 2), ...segments, file.subarray(2)]);
+  const sources = Object.entries(jpegs).map(([name, base64]) => [name, Buffer.from(base64, "base64")]);
+  const [[, scans], [, restarts], , , [, plain]] = sources;
+  const exif = segment(0xe1, "Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0");
+  const xmp = segment(0xe1, "http://ns.adobe.com/xap/1.0/\0", "<x:xmpmeta xmlns:x='adobe:ns:meta/'>the time of the world</x:xmpmeta>");
+  sources.push(["Exif and XMP data", extend(scans, exif, xmp)]);
+  const icc = profile([2.2]);
+  const parts = [icc.subarray(0, 200), icc.subarray(200)].map((part, i) => segment(0xe2, `ICC_PROFILE\0${String.fromCharCode(i + 1)}\x02`, part));
+  sources.push(["a profile in two parts", extend(plain, ...parts)]);
+  sources.push(["comments and unknown data", extend(plain, segment(0xfe, "The information of the government"), segment(0xed, "Photoshop 3.0\0 8BIM"))]);
+  sources.push(["data after the end", Buffer.concat([plain, Buffer.from("more data after the end of the file")])]);
+  // Bits that fill up the last byte before a marker are usually 1.
+  const filled = Buffer.from(restarts);
+  const at = filled.findIndex((v, i) => v === 255 && filled[i + 1] >= 0xd0 && filled[i + 1] <= 0xd7 && filled[i - 1] & 1 && filled[i - 2] !== 255);
+  filled[at - 1] &= 0xfe;
+  sources.push(["other filling", filled]);
+  for (const [name, source] of sources) {
+    for (const options of [["-e", "7"], ["-e", "3", "-p", "--compress_boxes=0"]]) {
+      const file = cjxl(source, "--lossless_jpeg=1", ...options);
+      const back = decodeJpeg(module, file);
+      check(`a JPEG file from cjxl ${options.join(" ")}, ${name}`, !(back && source.equals(back)) && "came back different");
+      writeFileSync(join(dir, "b.jxl"), file);
+      const run = spawnSync(process.argv[3], [join(dir, "b.jxl"), join(dir, "b.jpg")], { encoding: "utf8" });
+      check(`the same with bjxl, ${name}`, run.status !== 0 ? run.stderr : !source.equals(readFileSync(join(dir, "b.jpg"))) && "came back different");
+    }
+  }
+  check("no JPEG file", decodeJpeg(module, convert(module, plain)) !== null && "restored one from pixels");
 }
 
 // Files the module's decoder has to refuse, and why.

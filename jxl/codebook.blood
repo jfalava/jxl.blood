@@ -111,22 +111,23 @@ priv fn read_context_map(n: u64, mut r: BitReader) -> Vec<u8> fails { DecodeErro
     }
     values.finish()?
     r.check()?
-    if by_age {
-        // Codes are numbered by how recently they were used.
-        let recent: Vec<u8> = []
-        for i in 0..256u64 { recent.push(i.to_u8()) }
-        for m in mut map {
-            let at = m.to_u64()
-            let code = recent[at]
-            while at > 0 {
-                recent[at] = recent[at - 1]
-                at -= 1
-            }
-            recent[0] = code
-            m = code
-        }
-    }
+    if by_age { undo_ages(mut map) }
     map
+}
+
+/// Turns how recently each number was used before into the numbers.
+priv fn undo_ages(mut ages: Vec<u8>) {
+    let recent: Vec<u8> = []
+    for i in 0..256u64 { recent.push(i.to_u8()) }
+    for n in mut ages {
+        let at = n.to_u64()
+        n = recent[at]
+        while at > 0 {
+            recent[at] = recent[at - 1]
+            at -= 1
+        }
+        recent[0] = n
+    }
 }
 
 /// A number in few bits if it is small, after how many there are, in `bits` bits. Undoes
