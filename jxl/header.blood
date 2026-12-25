@@ -10,11 +10,50 @@ priv struct Header {
     priv orientation: u32,
     priv lossy: bool,
     priv gray: bool,
-    priv alpha: bool,
-    priv bits: u32,
-    priv alpha_bits: u32,
+    priv depth: Depth,
+    /// Channels besides color, and which of them says how opaque pixels are.
+    priv extras: Vec<Extra>,
+    priv alpha: Option<u64>,
+    priv meaning: Meaning,
     priv icc: Vec<u8>,
     priv clock: Option<Clock>,
+    /// The size of a smaller picture that comes first, to show while the rest loads.
+    priv preview: Option<(u64, u64)>,
+    /// How bright white is, in nits.
+    priv brightness: f32,
+    /// How X, Y and B become linear sRGB, if not as usual.
+    priv mix: Option<[f32; 9]>,
+    priv biases: [f32; 3],
+    /// What a coefficient of 1 stands for in X, Y and B, and how much larger ones are off.
+    priv restored: [f32; 4],
+    /// Own weights for [[enlarge]], for 2, 4 and 8 times.
+    priv enlarging: [Vec<f32>; 3],
+}
+
+/// Bits per value. With an `exponent`, the values are fractions that have that many bits for it.
+@derive(Copy)
+priv struct Depth { priv bits: u32, priv exponent: u32 }
+
+/// What a channel besides color holds.
+@derive(Copy)
+priv enum Kind {
+    Alpha,
+    /// Ink of a color, given as red, green, blue and how opaque it is.
+    Spot([f32; 4]),
+    /// The black ink of CMYK.
+    Black,
+    /// Something that isn't seen, such as depth.
+    Other,
+}
+
+@derive(Copy)
+priv struct Extra {
+    priv kind: Kind,
+    priv depth: Depth,
+    /// How many times it was halved both ways.
+    priv halvings: u32,
+    /// Whether colors were already multiplied with it.
+    priv multiplied: bool,
 }
 
 /// How to play an animation.
@@ -89,44 +128,118 @@ priv fn read_side(small: bool, mut r: BitReader) -> u64 {
 priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { DecodeError } {
     let _ = r.read(16) // signature
     let (height, width) = read_size_header(mut r)
-    let out = Header { width, height, orientation: 1, lossy: true, gray: false, alpha: false, bits: 8, alpha_bits: 8, icc: [], clock: .None }
-    let colors = srgb_meaning()
+    let usual = Depth { bits: 8, exponent: 0 }
+    let out = Header {
+        width, height, orientation: 1, lossy: true, gray: false, depth: usual, extras: [], alpha: .None,
+        meaning: srgb_meaning(), icc: [], clock: .None,        preview: .None, brightness: 255.0, mix: .None, biases: [BIAS; 3],
+        restored: [RESTORED_ONE[0], RESTORED_ONE[1], RESTORED_ONE[2], 0.145], enlarging: [[], [], []],
+    }
     if r.read(1) == 0 { // else default metadata
         let more = r.read(1) == 1
         if more {
             out.orientation = r.read(3).to_u32() + 1
             if r.read(1) == 1 { let _ = read_size_header(mut r) } // the size to show it at
-            r.expect(1, 0)? // no preview
+            if r.read(1) == 1 { out.preview = .Some(read_preview_size(mut r)) }
             if r.read(1) == 1 { out.clock = .Some(read_clock(mut r)) }
         }
-        out.bits = read_depth(mut r)?
+        out.depth = read_depth(mut r)?
         let _ = r.read(1) // whether 16 bits are enough to decode with
-        let extras = r.pick([(0, 0), (0, 1), (4, 2), (12, 1)])
-        if extras > 1 { fail .Unsupported }
-        out.alpha = extras == 1
-        if out.alpha && r.read(1) == 0 { // else 8-bit alpha, not premultiplied
-            r.expect(2, 0)? // alpha
-            out.alpha_bits = read_depth(mut r)?
-            r.expect(2, 0)? // as large as the picture
-            r.expect(2, 0)? // no name
-            r.expect(1, 0)? // not premultiplied
+        for _ in 0..r.pick([(0, 0), (0, 1), (4, 2), (12, 1)]) {
+            let extra = read_extra(mut r)?
+            if extra.kind is .Alpha && out.alpha is .None { out.alpha = .Some(out.extras.len()) }
+            out.extras.push(extra)
         }
         out.lossy = r.read(1) == 1
-        colors = read_colors(mut r)?
-        // How bright white is, which lossless files don't depend on.
+        out.meaning = read_colors(out.lossy, mut r)?
         if more && r.read(1) == 0 {
-            if out.lossy { fail .Unsupported }
-            let _ = r.read(32) // two numbers
-            let _ = r.read(17) // a flag, and another number
+            out.brightness = read_half(mut r)?
+            if out.brightness <= 0.0 { fail .Malformed }
+            let _ = r.read(32) // how dark black is, and hints for dimmer screens
+            let _ = r.read(1)
         }
-        r.expect(2, 0)? // no extensions
+        skip_extensions(mut r)?
     }
-    r.expect(1, 1)? // default color transform
-    if width > max_pixels / height { fail .TooLarge }
-    out.gray = colors.gray
-    out.icc = profile_for(colors, mut r)?
+    read_transform(mut out, mut r)?
+    if width > max_pixels / height || width * height * out.extras.len() / 8 > max_pixels { fail .TooLarge }
+    out.gray = out.meaning.gray
+    out.icc = profile_for(out.meaning, mut r)?
     r.check()?
     out
+}
+
+/// Width and height of a preview.
+priv fn read_preview_size(mut r: BitReader) -> (u64, u64) {
+    let small = r.read(1) == 1
+    let blocks: [(u64, u64); 4] = [(0, 16), (0, 32), (5, 1), (9, 33)]
+    let pixels: [(u64, u64); 4] = [(6, 1), (8, 65), (10, 321), (12, 1345)]
+    let height = if small { r.pick(blocks) * 8 } else { r.pick(pixels) }
+    let ratios: [(u64, u64); 8] = [(0, 1), (1, 1), (12, 10), (4, 3), (3, 2), (16, 9), (5, 4), (2, 1)]
+    let (across, down) = ratios[r.read(3)]
+    let width = if across > 0 { height * across / down } else if small { r.pick(blocks) * 8 } else { r.pick(pixels) }
+    (width, height)
+}
+
+priv fn read_extra(mut r: BitReader) -> Extra fails { DecodeError } {
+    let out = Extra { kind: .Alpha, depth: Depth { bits: 8, exponent: 0 }, halvings: 0, multiplied: false }
+    if r.read(1) == 1 { return out }
+    let kind = r.pick([(0, 0), (0, 1), (4, 2), (6, 18)])
+    out.depth = read_depth(mut r)?
+    out.halvings = r.pick([(0, 0), (0, 3), (0, 4), (3, 1)]).to_u32()
+    if out.halvings > 3 { fail .Malformed }
+    skip_name(mut r)
+    match kind {
+        0 => { out.multiplied = r.read(1) == 1 },
+        2 => {
+            let ink = [0.0f32; 4]
+            for i in 0..4u64 { ink[i] = read_half(mut r)? }
+            out.kind = .Spot(ink)
+        },
+        4 => { out.kind = .Black },
+        5 => {
+            let _ = r.pick([(0, 1), (2, 0), (4, 3), (8, 19)]) // which color filter it is
+            out.kind = .Other
+        },
+        1 | 3 | 6 | 16 => { out.kind = .Other },
+        _ => fail .Unsupported,
+    }
+    r.check()?
+    out
+}
+
+/// Reads what else decoders have to know if it isn't as usual.
+priv fn read_transform(mut h: Header, mut r: BitReader) fails { DecodeError } {
+    if r.read(1) == 1 { return }
+    if h.lossy && r.read(1) == 0 {
+        let mix = [0.0f32; 9]
+        for i in 0..9u64 { mix[i] = read_half(mut r)? }
+        h.mix = .Some(mix)
+        for i in 0..3u64 { h.biases[i] = -read_half(mut r)? }
+        for i in 0..4u64 { h.restored[i] = read_half(mut r)? }
+    }
+    let own = r.read(3)
+    let counts: [u64; 3] = [15, 55, 210]
+    for k in 0..3u64 {
+        if own >> k & 1 == 0 { continue }
+        for _ in 0..counts[k] { h.enlarging[k].push(read_half(mut r)?) }
+    }
+}
+
+priv fn skip_name(mut r: BitReader) {
+    for _ in 0..r.pick([(0, 0), (4, 0), (5, 16), (10, 48)]) { let _ = r.read(8) }
+}
+
+/// Moves past what later versions of the format may add.
+priv fn skip_extensions(mut r: BitReader) fails { DecodeError } {
+    let present = r.read_long()
+    let size: u64 = 0
+    for i in 0..64u32 {
+        if present >> i & 1 == 0 { continue }
+        let more = r.read_long()
+        if more > r.bytes.len() * 8 { fail .Malformed }
+        size += more
+    }
+    if size > 0 { r.seek(r.position() + size) }
+    r.check()?
 }
 
 priv fn read_clock(mut r: BitReader) -> Clock {
@@ -137,12 +250,18 @@ priv fn read_clock(mut r: BitReader) -> Clock {
     Clock { milliseconds: 1000.0 * below.to_f64() / above.to_f64(), loops, coded: r.read(1) == 1 }
 }
 
-/// Bits per value, which have to be whole numbers.
-priv fn read_depth(mut r: BitReader) -> u32 fails { DecodeError } {
-    r.expect(1, 0)? // no fractions
-    let bits = r.pick([(0, 8), (0, 10), (0, 12), (6, 1)]).to_u32()
-    if bits > 16 { fail .Unsupported }
-    bits
+priv fn read_depth(mut r: BitReader) -> Depth fails { DecodeError } {
+    if r.read(1) == 0 {
+        let bits = r.pick([(0, 8), (0, 10), (0, 12), (6, 1)]).to_u32()
+        r.check()?
+        if bits > 31 { fail .Malformed }
+        return Depth { bits, exponent: 0 }
+    }
+    let bits = r.pick([(0, 32), (0, 16), (0, 24), (6, 1)]).to_u32()
+    let exponent = r.read(4).to_u32() + 1
+    r.check()?
+    if exponent < 2 || exponent > 8 || bits < exponent + 3 || bits > exponent + 24 { fail .Malformed }
+    Depth { bits, exponent }
 }
 
 /// Turns and mirrors stored pixels the way an EXIF `orientation` says to show them. The sides change

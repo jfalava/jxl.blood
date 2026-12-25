@@ -286,3 +286,8 @@ priv const BANDS: [f32; 312] = [
 ]
 /// How many of those there are, the first included.
 priv const BAND_COUNTS: [u64; 13] = [6, 0, 0, 4, 7, 8, 7, 8, 8, 4, 4, 8, 8]
+/// The lowest frequencies' fineness of 128x128, 64x128, 256x256 and 128x256.
+priv const LARGE_FINENESS: [f32; 12] = [
+    47932.3331, 16760.383, 8986.04756, 30717.7961, 11194.721, 5839.92324,
+    95864.6661, 33520.7659, 17972.0951, 61435.5922, 22389.4421, 11679.8465,
+]

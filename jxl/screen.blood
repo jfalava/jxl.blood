@@ -1,0 +1,266 @@
+/// Turns light into the numbers of a picture's color space, for the decoder. After libjxl's
+/// stage_from_linear.cc, transfer_functions.h and tone_mapping.h.
+namespace jxl
+
+/// How much of each cone response goes into red, green and blue light, and which number each amount of
+/// those gets. 1 is white, for light as for numbers.
+pub struct Unspace {
+    priv mix: [f32; 9],
+    /// What was added to the responses before taking their cube root, and the root of that.
+    priv biases: [f32; 3],
+    priv roots: [f32; 3],
+    /// Numbers for light from 2^-40 to 8, `LIGHT_STEPS` for each doubling, for red, then green, then blue.
+    priv numbers: Vec<f32>,
+    /// How fast they rise beyond that, as an exponent.
+    priv rise: [f32; 3],
+    /// For HLG: how much red, green and blue add to the brightness of a pixel, and the power of that by which
+    /// to scale it, which undoes what screens do.
+    priv scene: Option<([f32; 3], f32)>,
+}
+priv const LIGHT_STEPS: u64 = 128
+priv const LIGHTS: u64 = 5505
+/// The bits of 2^-40.
+priv const LEAST_LIGHT: u32 = 0x2b80_0000
+
+/// The number for an amount of red, green or blue light, without rounding or limits.
+@inline
+pub fn Unspace.value(s: Unspace, c: u64, light: f32) -> f32 {
+    let bits = light.to_bits()
+    let from = (bits & 0x7fff_ffff).to_i64() - LEAST_LIGHT.to_i64()
+    let size: f32 = if from < 0 {
+        light.abs() * 1.0995116e12 * s.numbers[c * LIGHTS]
+    } else if from >> 16 >= LIGHTS.to_i64() - 1 {
+        s.numbers[c * LIGHTS + LIGHTS - 1] * std.f32.pow(std.num.min(light.abs(), 1.0e30) * 0.125, s.rise[c])
+    } else {
+        let i = c * LIGHTS + (from >> 16).to_u64()
+        s.numbers[i] + (s.numbers[i + 1] - s.numbers[i]) * ((from & 0xffff).to_f32() / 65536.0)
+    }
+    if bits >> 31 == 1 { -size } else { size }
+}
+
+/// The same as a byte. Nearly all light is in the part of the table that this looks at first.
+@inline(always)
+pub fn Unspace.byte(s: Unspace, c: u64, light: f32) -> u8 {
+    let bits = light.to_bits()
+    if bits >= LEAST_LIGHT && bits < LEAST_LIGHT + ((LIGHTS.to_u32() - 1) << 16) {
+        let i = c * LIGHTS + ((bits - LEAST_LIGHT) >> 16).to_u64()
+        let v = s.numbers[i] + (s.numbers[i + 1] - s.numbers[i]) * ((bits & 0xffff).to_f32() / 65536.0)
+        return to_byte(v)
+    }
+    to_byte(s.value(c, light))
+}
+
+/// What a pixel's amounts of light have to be before [[Unspace.value]].
+@inline
+pub fn Unspace.for_screen(s: Unspace, light: [f32; 3]) -> [f32; 3] {
+    if s.scene is .Some((shares, power)) {
+        let bright = shares[0] * light[0] + shares[1] * light[1] + shares[2] * light[2]
+        let by = if bright > 0.0 { std.num.min(std.f32.pow(bright, power), 1.0e9) } else { 0.0 }
+        return [light[0] * by, light[1] * by, light[2] * by]
+    }
+    light
+}
+
+/// What a decoded lossy picture's colors become. Empties `icc` if it can't be used, which leaves sRGB.
+priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
+    if !header.lossy { return .None }
+    let m = header.meaning
+    let from_sum = [0.0f64; 9]
+    let numbers: Vec<f32> = []
+    let rise = [1.0f32; 3]
+    let scene: Option<([f32; 3], f32)> = .None
+    let found: Option<(Space, Colors)> = if m.stored && space_of(icc) is .Some(_) { .Some(colors_of(icc, false)) } else { .None }
+    let own = false
+    if found is .Some((space, .Profile)) {
+        if invert_profile(icc, space, mut numbers, mut rise) {
+            for i in 0..9u64 { from_sum[i] = space.mix[i].to_f64() }
+            own = true
+        }
+    }
+    if !own {
+        let (white, primaries, curve) = if found is .Some((_, name)) {
+            // Profiles hold rounded numbers, which is off by up to 1 in dark colors.
+            match name {
+                .DisplayP3 => (D65, P3_PRIMARIES, Curve.Srgb),
+                .AdobeRgb => (D65, ADOBE_PRIMARIES, Curve.Power(563.0 / 256.0)),
+                _ => (D65, SRGB_PRIMARIES, Curve.Srgb),
+            }
+        } else if m.stored { (D65, SRGB_PRIMARIES, Curve.Srgb) } else { (m.white, m.primaries, m.curve) }
+        if m.stored && found is .None { icc = [] }
+        numbers = named_numbers(curve, header.brightness.to_f64())
+        rise = [steepness(numbers); 3]
+        let xyz = adapted(white, primaries)?
+        // Exact, because an error in bright red is a lot of light for the dark blue next to it.
+        let srgb = invert(adapted(D65, SRGB_PRIMARIES)?)?
+        for i in 0..27u64 {
+            // Cone responses of each primary, by way of linear sRGB.
+            let (row, c, k) = (i / 9, i / 3 % 3, i % 3)
+            for j in 0..3u64 { from_sum[row * 3 + c] += SRGB_MIX[row * 3 + k].to_f64() * srgb[j * 3 + k] * xyz[c * 3 + j] }
+        }
+        if same_colors(white, primaries, D65, SRGB_PRIMARIES) {
+            for i in 0..9u64 { from_sum[i] = SRGB_MIX[i].to_f64() }
+        }
+        if curve is .Hlg {
+            let power = std.f64.pow(1.111, -std.f64.ln(header.brightness.to_f64() / 1000.0) / 0.6931471805599453) / 1.2 - 1.0
+            let shares = brightness_of(white, primaries)?
+            if power.abs() > 0.01 { scene = .Some(([shares[0].to_f32(), shares[1].to_f32(), shares[2].to_f32()], power.to_f32())) }
+        }
+    }
+    let mix = invert(from_sum)?
+    if header.mix is .Some(named) {
+        // To linear sRGB as the file says, and from there to the profile.
+        let (srgb, after) = ([0.0f64; 9], [0.0f64; 9])
+        for i in 0..9u64 {
+            srgb[i] = SRGB_MIX[i].to_f64()
+            after[i] = named[i].to_f64()
+        }
+        mix = product(product(mix, srgb), after)
+    }
+    let out = Unspace { mix: [0.0f32; 9], biases: header.biases, roots: [0.0f32; 3], numbers: move numbers, rise, scene }
+    for i in 0..3u64 { out.roots[i] = std.f32.cbrt(header.biases[i]) }
+    for i in 0..9u64 {
+        // Gray is as bright as the color would be.
+        let v = if header.gray { mix[i % 3] * 0.2126 + mix[3 + i % 3] * 0.7152 + mix[6 + i % 3] * 0.0722 } else { mix[i] }
+        out.mix[i] = (v * 255.0 / header.brightness.to_f64()).to_f32()
+    }
+    .Some(out)
+}
+
+/// Only for the numbers of sRGB.
+priv fn srgb_screen() -> Unspace {
+    let numbers = named_numbers(.Srgb, 255.0)
+    let rise = steepness(numbers)
+    Unspace { mix: [0.0f32; 9], biases: [0.0f32; 3], roots: [0.0f32; 3], numbers: move numbers, rise: [rise; 3], scene: .None }
+}
+
+/// Two changes of colors in one, the second one first.
+priv fn product(b: [f64; 9], a: [f64; 9]) -> [f64; 9] {
+    let out = [0.0f64; 9]
+    for i in 0..27u64 { out[i / 9 * 3 + i % 3] += b[i / 9 * 3 + i / 3 % 3] * a[i / 3 % 3 * 3 + i % 3] }
+    out
+}
+
+/// The amount of light that entry `i` of [[Unspace]]'s numbers is for.
+priv fn light_of(i: u64) -> f64 { std.f32.from_bits(LEAST_LIGHT + (i << 16).to_u32()).to_f64() }
+
+/// How fast numbers rise at the end of a table.
+priv fn steepness(numbers: [f32]) -> f32 {
+    let (last, before) = (numbers[LIGHTS - 1], numbers[LIGHTS - 2])
+    if before > 0.0 && last > before { std.f32.ln(last / before) / std.f32.ln((light_of(LIGHTS - 1) / light_of(LIGHTS - 2)).to_f32()) } else { 0.0 }
+}
+
+/// The numbers of a curve that the format names, for all three channels. White is `brightness` nits, which
+/// only matters to PQ.
+priv fn named_numbers(curve: Curve, brightness: f64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(3 * LIGHTS)
+    for i in 0..LIGHTS { out.push(number_for(curve, light_of(i), brightness).to_f32()) }
+    let one = out.clone()
+    out.append_copy(one)
+    out.append_copy(one)
+    out
+}
+
+priv fn number_for(curve: Curve, light: f64, brightness: f64) -> f64 {
+    match curve {
+        .Srgb => if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 },
+        .Bt709 => if light <= 0.018 { light * 4.5 } else { 1.099 * std.f64.pow(light, 0.45) - 0.099 },
+        .Power(p) => std.f64.pow(light, 1.0 / p),
+        .Pq => pq_number(light * brightness),
+        .Hlg => if light <= 1.0 / 12.0 { std.f64.sqrt(3.0 * light) } else { HLG_A * std.f64.ln(12.0 * light - (1.0 - 4.0 * HLG_A)) + HLG_C },
+    }
+}
+
+priv const HLG_A: f64 = 0.17883277
+priv const HLG_C: f64 = 0.5599107295
+priv const PQ_M1: f64 = 0.1593017578125
+priv const PQ_M2: f64 = 78.84375
+priv const PQ_C1: f64 = 0.8359375
+priv const PQ_C2: f64 = 18.8515625
+priv const PQ_C3: f64 = 18.6875
+
+/// The number that PQ has for light in nits, from 0 to 1 for up to 10,000.
+priv fn pq_number(nits: f64) -> f64 {
+    let v = std.f64.pow(nits / 10_000.0, PQ_M1)
+    std.f64.pow((PQ_C1 + PQ_C2 * v) / (1.0 + PQ_C3 * v), PQ_M2)
+}
+
+priv fn pq_nits(number: f64) -> f64 {
+    let v = std.f64.pow(number, 1.0 / PQ_M2)
+    10_000.0 * std.f64.pow(std.num.max(v - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * v), 1.0 / PQ_M1)
+}
+
+/// The curve that a profile has for PQ or HLG numbers. Profiles stop at the white of usual screens, so
+/// what is brighter gets dimmed as BT.2408 says, and programs that know better look at its `cicp` tag.
+priv fn dimmed_curve(curve: Curve) -> Vec<u8> {
+    let out = b"curv\0\0\0\0\0\0\x04\0".to_vec()
+    let white = pq_number(255.0)
+    let bend = 1.5 * white - 0.5
+    for i in 0..1024u64 {
+        let v = i.to_f64() / 1023.0
+        let light = if curve is .Hlg {
+            if v <= 0.5 { v * v / 3.0 } else { (std.f64.exp((v - HLG_C) / HLG_A) + 1.0 - 4.0 * HLG_A) / 12.0 }
+        } else {
+            let t = (v - bend) / (1.0 - bend)
+            pq_nits(if t <= 0.0 { v } else {
+                (2.0 * t * t * t - 3.0 * t * t + 1.0) * bend + (t * t * t - 2.0 * t * t + t) * (1.0 - bend) + (3.0 * t * t - 2.0 * t * t * t) * white
+            }) / 255.0
+        }
+        push_big_endian((std.num.clamp(light, 0.0, 1.0) * 65535.0 + 0.5).to_u32(), 2, mut out)
+    }
+    out
+}
+
+/// Fills in the numbers for a profile whose colors are `space`. Returns false if one amount of light could
+/// have several numbers, or a higher number has less light.
+priv fn invert_profile(icc: [u8], space: Space, mut numbers: Vec<f32>, mut rise: [f32; 3]) -> bool {
+    for c in 0..3u64 {
+        let curve = tag(icc, [b"rTRC", b"gTRC", b"bTRC"][c])
+        for i in 1..256u64 {
+            if space.linear[c * 256 + i] < space.linear[c * 256 + i - 1] { return false }
+        }
+        if !(space.linear[c * 256 + 255] > 0.0) { return false }
+        if c > 0 && curve == tag(icc, b"rTRC") {
+            for i in 0..LIGHTS { numbers.push(numbers[i]) }
+            rise[c] = rise[0]
+            continue
+        }
+        let entries = if has(curve, 0, b"curv") { big_endian(curve, 8, 4).to_u64() } else { 0 }
+        // Light only goes up, and so does the place in a table.
+        let at: u64 = 0
+        let (white, before) = (space.linear[c * 256 + 255].to_f64(), space.linear[c * 256 + 254].to_f64())
+        let past = if before > 0.0 && white > before { std.f64.ln(255.0 / 254.0) / std.f64.ln(white / before) } else { 1.0 }
+        for i in 0..LIGHTS {
+            let light = light_of(i)
+            let v = if light >= white {
+                std.f64.pow(light / white, past)
+            } else if entries > 1 {
+                while at + 2 < entries && table_light(curve, at + 1) <= light { at += 1 }
+                let (low, high) = (table_light(curve, at), table_light(curve, at + 1))
+                let part = if high > low { std.num.clamp((light - low) / (high - low), 0.0, 1.0) } else { 0.0 }
+                (at.to_f64() + part) / (entries - 1).to_f64()
+            } else { uncurved(curve, light) }
+            numbers.push(if v.abs() < 1.0e6 { v.to_f32() } else { 0.0 })
+        }
+        rise[c] = steepness(numbers[c * LIGHTS..(c + 1) * LIGHTS])
+    }
+    true
+}
+
+priv fn table_light(curve: [u8], i: u64) -> f64 { big_endian(curve, 12 + i * 2, 2).to_f64() / 65535.0 }
+
+/// Undoes [[curve]] for one that is a formula.
+priv fn uncurved(c: [u8], light: f64) -> f64 {
+    if has(c, 0, b"curv") {
+        if big_endian(c, 8, 4) == 0 { return light }
+        return std.f64.pow(light, 256.0 / big_endian(c, 12, 2).to_f64())
+    }
+    let kind = big_endian(c, 8, 2)
+    let sizes: [u64; 5] = [1, 3, 4, 5, 7]
+    let p = [0.0f64; 7]
+    for i in 0..sizes[kind] { p[i] = fixed(c, 12 + i * 4).to_f64() }
+    if kind == 0 { return std.f64.pow(light, 1.0 / p[0]) }
+    let above = if kind == 2 { p[3] } else if kind == 4 { p[5] } else { 0.0 }
+    let number = (std.f64.pow(std.num.max(light - above, 0.0), 1.0 / p[0]) - p[2]) / p[1]
+    // Below some number, the curve is a line.
+    if kind > 2 && number < p[4] { (light - (if kind == 4 { p[6] } else { 0.0 })) / p[3] } else { std.num.max(number, 0.0) }
+}

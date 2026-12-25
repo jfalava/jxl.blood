@@ -139,3 +139,22 @@ pub fn BitReader.pick(mut r: BitReader, ranges: [(u64, u64); 4]) -> u64 {
     let (bits, start) = ranges[r.read(2)]
     r.read(bits) + start
 }
+
+/// Reads a number of up to 64 bits, in fewer if it is small.
+pub fn BitReader.read_long(mut r: BitReader) -> u64 {
+    match r.read(2) {
+        0 => 0,
+        1 => r.read(4) + 1,
+        2 => r.read(8) + 17,
+        _ => {
+            let out = r.read(12)
+            let shift: u32 = 12
+            while r.read(1) == 1 {
+                if shift == 60 { return out | r.read(4) << 60 }
+                out |= r.read(8) << shift
+                shift += 8
+            }
+            out
+        },
+    }
+}

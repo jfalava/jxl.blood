@@ -99,15 +99,8 @@ priv fn weights() -> Weights {
         for y in 0..8u64 {
             for x in 0..8u64 {
                 let i = y * 8 + x
-                let corner = std.num.max(x, y)
-                let pixel: u64 = if corner > 1 { 0 } else if x == y { 2 } else { 1 }
-                let pair: u64 = if corner < 2 {
-                    if x == y { 1 } else { 0 }
-                } else {
-                    (if corner < 4 { 2 } else { 4 }) + (if std.num.min(x, y) >= (if corner < 4 { 2 } else { 4 }) { 1 } else { 0 })
-                }
-                steps[weights_at(.Pixels, c) + i] = 1.0 / PIXEL_FINENESS[c * 3 + pixel]
-                steps[weights_at(.Pairs, c) + i] = 1.0 / PAIR_FINENESS[c * 6 + pair]
+                steps[weights_at(.Pixels, c) + i] = 1.0 / PIXEL_FINENESS[c * 3 + pixel_kind(x, y)]
+                steps[weights_at(.Pairs, c) + i] = 1.0 / PAIR_FINENESS[c * 6 + pair_kind(x, y)]
                 steps[weights_at(.Stacked, c) + i] = 1.0 / half_fineness(c, (y / 2).to_f32() / 3.0, x.to_f32() / 7.0)
             }
         }
@@ -122,6 +115,17 @@ priv fn weights() -> Weights {
         }
     }
     Weights { steps, inverse }
+}
+
+/// Which of the finenesses of [[pixel_steps]] is for a coefficient.
+priv fn pixel_kind(x: u64, y: u64) -> u64 { if std.num.max(x, y) > 1 { 0 } else if x == y { 2 } else { 1 } }
+
+/// The same for [[haar]].
+priv fn pair_kind(x: u64, y: u64) -> u64 {
+    let (low, high) = (std.num.min(x, y), std.num.max(x, y))
+    if high < 2 { return if x == y { 1 } else { 0 } }
+    let size: u64 = if high < 4 { 2 } else { 4 }
+    size + (if low >= size { 1 } else { 0 })
 }
 
 /// For a frequency whose parts run from 0 to 1.
@@ -354,10 +358,10 @@ priv fn pass_share(q: [f32], size: u64, n: u64, mut out: [f32]) {
 }
 
 /// The order in which to code coefficients, by `Block.class`, and what [[block_means]] needs.
-priv struct Orders { priv of_class: Vec<Vec<u64>>, priv waves: [f32; 128] }
+priv struct Orders { priv of_class: Vec<Vec<u64>>, priv waves: [f32; 2048] }
 
 priv fn new_orders() -> Orders {
-    let out = Orders { of_class: [], waves: mean_waves() }
+    let out = Orders { of_class: [], waves: mean_waves(4) }
     for class in 0..7u64 { out.of_class.push(natural_order(class)) }
     out
 }

@@ -20,9 +20,9 @@ priv fn sample(w: u64, h: u64, kind: u64) -> Vec<u8> {
 /// The profiles that a file names, one that it has to store, and none.
 priv fn profile_of(kind: u64) -> Vec<u8> {
     let out: Option<Vec<u8>> = match kind {
-        1 => make_profile(D65, P3_PRIMARIES, curve_tag(.Srgb)),
-        2 | 4 => make_profile(D65, P3_PRIMARIES, curve_tag(.Power(1.5625))),
-        5 => make_profile(D65, [0.64, 0.33, 0.21, 0.71, 0.15, 0.06], curve_tag(.Power(2.19921875))),
+        1 => make_profile(D65, P3_PRIMARIES, curve_tag(.Srgb), .None),
+        2 | 4 => make_profile(D65, P3_PRIMARIES, curve_tag(.Power(1.5625)), .None),
+        5 => make_profile(D65, [0.64, 0.33, 0.21, 0.71, 0.15, 0.06], curve_tag(.Power(2.19921875)), .None),
         _ => .Some([]),
     }
     out ?? []
@@ -75,12 +75,43 @@ test "says why it can't decode a file" {
     assert refusal(file, 599) == .Some(.TooLarge)
     assert refusal(b"", 600) == .Some(.Malformed)
     assert refusal(b"\x89PNG\r\n\x1a\n", 600) == .Some(.Malformed)
-    let previewed = BitWriter.new()
-    previewed.write(16, 0x0aff)
-    previewed.write(9, 0b001_00000_1) // 8x8
-    previewed.write(7, 0b1_0_000_1_0) // the last bit written means a preview
-    assert refusal(previewed.finish(), 600) == .Some(.Unsupported)
     for n in 2..file.len() { assert refusal(file[..n], 600) == .Some(.Malformed) }
+}
+
+test "inks look as their profile says" {
+    // L*, a* and b* for no ink and for all of each of four, without curves. Black goes to L* 0, cyan
+    // to a* -64.
+    let lut = b"mft1\0\0\0\0\x04\x03\x02\0".to_vec()
+    for _ in 0..36u64 { lut.push(0) }
+    let line: Vec<u8> = []
+    for i in 0..256u64 { line.push(i.to_u8()) }
+    for _ in 0..4u64 { lut.append_copy(line) }
+    for i in 0..16u64 {
+        lut.push(if i % 2 == 1 { 0 } else { 255 })
+        lut.push(if i / 8 == 1 { 64 } else { 128 })
+        lut.push(128)
+    }
+    for _ in 0..3u64 { lut.append_copy(line) }
+    let icc: Vec<u8> = []
+    push_big_endian((144 + lut.len()).to_u32(), 4, mut icc)
+    icc.append_copy(b"\0\0\0\0\x02\0\0\0prtrCMYKLab ")
+    for _ in 24..36u64 { icc.push(0) }
+    icc.append_copy(b"acsp")
+    for _ in 40..128u64 { icc.push(0) }
+    push_big_endian(1, 4, mut icc)
+    icc.append_copy(b"A2B0")
+    push_big_endian(144, 4, mut icc)
+    push_big_endian(lut.len().to_u32(), 4, mut icc)
+    icc.append_copy(lut)
+    let .Some(inks) = inks_of(icc) else { assert false }
+    // An L* of 50 is 119 in sRGB, and one of 100 with an a* of -64 is far too green for it.
+    for (cyan, black, expected) in [(0.0f32, 0.0f32, [255i32, 255, 255]), (0.0, 1.0, [0, 0, 0]), (0.0, 0.5, [119, 119, 119])] {
+        let v = inks.on_screen([cyan, 0.0, 0.0, black])
+        for c in 0..3u64 { assert ((v[c] * 255.0).to_i32() - expected[c]).abs() <= 1 }
+    }
+    let green = inks.on_screen([1.0, 0.0, 0.0, 0.0])
+    assert green[0] < 0.75 && green[1] > 1.0
+    assert inks_of(icc[..icc.len() - 1]) is .None
 }
 
 priv const CONTAINER: [u8; 12] = b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"

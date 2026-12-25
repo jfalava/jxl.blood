@@ -149,8 +149,24 @@ function decodeOurselves(file, source) {
   return { ...decode(again, source), again, png };
 }
 
+/** Pixels of a file with samples that are fractions, which `djxl` only writes as fractions. */
+function djxlFractions(file, { w, h }) {
+  writeFileSync(join(dir, "a.jxl"), file);
+  const run = spawnSync("djxl", [join(dir, "a.jxl"), join(dir, "a.pfm")], { encoding: "utf8" });
+  if (run.error) throw run.error;
+  if (run.status !== 0) return { problem: `djxl refused it: ${run.stderr}` };
+  const pfm = readFileSync(join(dir, "a.pfm"));
+  const header = pfm.toString("latin1", 0, 64).match(/^PF\s(\d+) (\d+)\s(\S+)\n/);
+  if (!header || Number(header[1]) !== w || Number(header[2]) !== h) return { problem: "djxl made another kind of picture" };
+  const samples = new DataView(pfm.buffer, pfm.byteOffset + header[0].length);
+  // Rows go up.
+  const at = (i) => ((h - 1 - Math.floor(i / (w * 3))) * w * 3 + (i % (w * 3))) * 4;
+  const fraction = (i) => samples.getFloat32(at(i), Number(header[3]) < 0);
+  return { decoded: Uint8Array.from({ length: w * h * 3 }, (_, i) => Math.round(Math.max(0, Math.min(1, fraction(i))) * 255)) };
+}
+
 /** Checks this repository's decoder on a file. It may be 1 off, because `djxl` dithers lossy pixels. */
-function checkDecoder(name, file, source, decoded, exact) {
+function checkDecoder(name, file, source, decoded, most = 1) {
   if (!decoded) return;
   const { decoded: ours, problem } = decodeOurselves(file, source);
   let off = 0;
@@ -160,7 +176,7 @@ function checkDecoder(name, file, source, decoded, exact) {
   const same = ours && [width, height].join() === [source.w, source.h].join() && rgba.length === width * height * 4 &&
     rgba.every((v, i) => (i % 4 < source.channels ? ours[Math.floor(i / 4) * source.channels + (i % 4)] : 255) === v);
   check(`${name}, decoded in wasm`, !same && "not what the command-line tool made");
-  check(`${name}, decoded`, problem ?? (off > (exact ? 0 : 1) && `${off} off djxl's pixels`));
+  check(`${name}, decoded`, problem ?? (off > most && `${off} off djxl's pixels`));
 }
 
 /** PSNR of channels `c0..c1` in the rectangle from `x0`, `y0` to `x1`, `y1`. Infinity when equal. */
@@ -193,7 +209,7 @@ for (const [w, h] of SIZES) {
       const score = decoded ? psnr(source, decoded) : 0;
       const alphaKept = !clear || (decoded && psnr(source, decoded, { c0: 3, c1: 4 }) === Infinity);
       check(name, problem ?? (score < floor ? `${score.toFixed(1)} dB, expected ${floor}` : !alphaKept && "alpha changed"));
-      checkDecoder(name, file, source, decoded, quality === 100);
+      checkDecoder(name, file, source, decoded, quality === 100 ? 0 : 1);
     }
   }
 }
@@ -311,7 +327,7 @@ for (const [colors, channels, h, limit] of [[2, 3, 300, 30_000], [300, 4, 300, 8
   const { decoded, problem } = decode(file, source);
   const exact = decoded && psnr(source, decoded, { c1: channels }) === Infinity;
   check(`${colors} colors`, problem ?? (!exact ? "pixels changed" : file.length > limit && `${file.length} bytes, expected ${limit}`));
-  checkDecoder(`${colors} colors`, file, source, decoded, true);
+  checkDecoder(`${colors} colors`, file, source, decoded, 0);
   // Asked for less, it still makes the exact file, because that is smaller.
   check(`${colors} colors at quality 80`, Buffer.compare(file, convert(module, png(w, h, channels, pixels), { quality: 80 })) && "a different file");
 }
@@ -400,9 +416,9 @@ for (const [name, curve, expected] of [
   }
 }
 
-/** What libjxl's `cjxl` makes of a PNG or JPEG file. */
+/** What libjxl's `cjxl` makes of a PNG, JPEG, PPM or PFM file. */
 function cjxl(file, ...options) {
-  const input = join(dir, file[0] === 0xff ? "p.jpg" : "p.png");
+  const input = join(dir, { [0xff]: "p.jpg", [0x89]: "p.png" }[file[0]] ?? (file[1] === 0x36 ? "p.ppm" : "p.pfm"));
   writeFileSync(input, file);
   const run = spawnSync("cjxl", [input, join(dir, "c.jxl"), ...options], { encoding: "utf8" });
   if (run.error) throw run.error;
@@ -435,7 +451,8 @@ function cjxl(file, ...options) {
   const lossy = [
     ["-d", "1", "-e", "1"], ["-d", "1", "-e", "5"], ["-d", "4", "-e", "5"], ["-d", "0.3", "-e", "7"], ["-d", "2", "-e", "7"],
     ["-d", "8", "-e", "7"], ["-d", "3", "-e", "9"], ["-d", "1", "-p"], ["-d", "2", "--resampling=2"], ["-d", "1", "--epf=3"], ["-d", "1", "--gaborish=0"],
-    ["-d", "3", "-m", "1", "--epf=2"], ["-d", "2", "--progressive_dc=1"],
+    ["-d", "3", "-m", "1", "--epf=2"], ["-d", "2", "--progressive_dc=1"], ["-d", "2", "--progressive_dc=2"],
+    ["-d", "2", "--resampling=4"], ["-d", "2", "--resampling=8"], ["-d", "1", "--photon_noise_iso=3200"], ["-d", "1", "--intensity_target=1000"],
   ];
   for (const [kind, source] of Object.entries(sources)) {
     for (const options of lossless) {
@@ -445,7 +462,7 @@ function cjxl(file, ...options) {
       const { decoded, problem } = djxl(file, source);
       const exact = !options.includes("--modular_lossy_palette");
       check(name, problem ?? (exact && !decoded.equals(source.pixels) && "djxl changed pixels"));
-      checkDecoder(name, file, source, decoded, true);
+      checkDecoder(name, file, source, decoded, 0);
     }
     for (const options of lossy) {
       const name = `cjxl ${options.join(" ")}, ${kind}`;
@@ -463,6 +480,38 @@ function cjxl(file, ...options) {
   const { decoded, problem } = djxl(file, gray);
   check("cjxl, gray", problem);
   checkDecoder("cjxl, gray", file, { w, h, channels: 3 }, decoded && Uint8Array.from({ length: w * h * 3 }, (_, i) => decoded[Math.floor(i / 3)]));
+}
+
+// Colors that usual screens can't show, and samples that are fractions.
+{
+  const source = picture(300, 280, { texture: 9 });
+  const ppm = Buffer.concat([Buffer.from("P6\n300 280\n255\n"), source.pixels]);
+  for (const space of ["RGB_D65_202_Rel_PeQ", "RGB_D65_202_Rel_HLG", "RGB_D65_DCI_Rel_SRG", "RGB_D65_202_Rel_709"]) {
+    for (const distance of ["0", "0.5"]) {
+      const name = `cjxl -d ${distance}, ${space}`;
+      const file = cjxl(ppm, "-d", distance, "-x", `color_space=${space}`);
+      const { decoded, problem } = djxl(file, source);
+      check(name, problem);
+      // PQ has many numbers for light that is close to none, where the last bits of fractions matter.
+      checkDecoder(name, file, source, decoded, distance === "0" ? 0 : space.endsWith("PeQ") ? 2 : 1);
+      const code = Buffer.from(decodeInWasm(module, file).icc).indexOf("cicp\0\0\0\0");
+      check(`${name}, profile`, code < 0 !== !/PeQ|HLG/.test(space) && "names the wrong kind of colors");
+    }
+  }
+
+  const fractions = Buffer.alloc(300 * 280 * 12);
+  for (let y = 0; y < 280; y++) {
+    // Rows go up. Some values are below black or past white, which has to stay between them.
+    for (let i = 0; i < 900; i++) fractions.writeFloatLE((source.pixels[(279 - y) * 900 + i] - 20) / 210, (y * 900 + i) * 4);
+  }
+  const pfm = Buffer.concat([Buffer.from("PF\n300 280\n-1.0\n"), fractions]);
+  for (const options of [["-d", "0"], ["-d", "0", "-e", "9"], ["-d", "0", "-p"], ["-d", "1"]]) {
+    const name = `cjxl ${options.join(" ")}, fractions`;
+    const file = cjxl(pfm, ...options);
+    const { decoded, problem } = djxlFractions(file, source);
+    check(name, problem);
+    checkDecoder(name, file, source, decoded);
+  }
 }
 
 // A colorful JPEG file with a quarter of the color samples, which `cjxl` repacks instead of storing its pixels.
@@ -539,6 +588,62 @@ for (const [name, w, h, base64] of [
   checkDecoder(name, file, source, decoded);
 }
 
+// What the format has but `cjxl` never writes, from a copy of libjxl's encoder that was changed to: a block of
+// 256x256, own quantization steps in all seven ways for blocks of many shapes, and lines through points.
+for (const [name, w, h, base64] of [
+  [
+    "a block of 256x256",
+    256,
+    256,
+      "/wp/BgAViAYACAqRWvYCYMKFixJsACDnCCbUwJyaLvLU+vqHkP4fgi4QkCNvEILvBhNrACCURN2qEiIKCgpMAM1DDox0jJ8xxo/B+TQpvLvIGEPG4FCMF+8O294E6hoA" +
+      "8DxwAq8jJ86/iiSKprmgVXxIRCe+sexyW06cyjzYt4qt4l9Ibij7T6JIPCyuAP1AZE+83ekY/k9ELxLewbOgyV0u4k2EKX5Ev2Qz0v8nQkk8YPf//S9y/f/Pf7NTUVVE" +
+      "5E2E199ZCMGP3BFA5Er+Ycm+iiIyQORACD4nMIbnEyDygLzwGes4i44rwfH/hjFSSKMqdc/08PrYbzB4sq+aYlAt5XCwNcArvPUZVsMGXMCwNsh64PpfAZJ7wZADJVyE" +
+      "Y3ObPPmMsmuA2vly9BiGBf26w/XSTxQK9+hQ0s4YtnJKwhHJnM3csvDq8Umd71c1BigA2bfzvBGs1OfSFNSqHSrtomijt8GLZ+6gmFaZwaNnb9s+GYFQ8MvnABAi96va" +
+      "EHOW/uWsoy0P6dohKhh7YkoNE18zAWVvFWNbsXzjVCRhIlC1ssUjBdZhy6Kz1I6iJ+9B+hw6JfHPBxhd3NSAiJCZsC9+cOr/3fvDpRnqcxSL2mqnnQteYZR449SNUjPB" +
+      "nUgN99Whjwl1AY32INwbKA3bEd4B1OK15mPm45efaqUTkeOmrxEaaWKbcKxg9qN6z8M7ySh2nwHZ6USJ1x/OSA7kssPIlW0YomIUIq96BQIw2bJg3rfhincIITmlZiRy" +
+      "vQZLUQcNJP23AO5gHknk/MHmPxc0vkdBY4MR5TENwn733VQsyOjXrHuHm7IhinctsfG9SFHGYF8jGTnPYN+EOL/u5f3zWzbk5YW/kgQ=",
+  ],
+  [
+    "own quantization steps",
+    256,
+    256,
+      "/wp/BkAWiAYA3QHhZ/USSkw33+iE4YGEhJICBSMKxIu6oxcAboxmjA3pMOQYrzGmY8zGGDMGy2wK8PIBqFeiiNaqUkEPOJuXG/FdIWIO/mTm3pmfMUeo29+y768D4TsX" +
+      "MmC4f8YR5HUIITCvMlEwtGFYF9A7JZW7nbJ1neBgi605X19XVI8QBUXy5zDKh/N9eHgnP+H4bgn79whWQf+YEPx3Spdbdl7M3mbNtn7vNnLl+9YwfQNb7L35x44mW5Ua" +
+      "aJpMXvjsISP9aGCewYgjjc5mkmrRCtyA0mLpE5fvxiO/xHh1Jgw9C6Npdk28Us5Vt5xenM5Tu13vrcHanYSk8Dgas/S4bUyc0tM4wN+13DWEPYBpgrQAAPjbpmi15g+p" +
+      "ARzKxB1lJgOAa2YL4AuLZObKTGsma2YLZATga6Zr5gLAG+gh7ihrKcAdvCSEJYAaWCBwIVlLUURRNFEkYR1hEyEs4SXhFUEFgQGB9sAiwRJBAAHuAN4A0sxMZ6aHmScz" +
+      "Z2bHzEegn8xsmWmhj8xkmWlhgZhpzWSN4lwzu5m5zLjMtGayZrbMtAC41lZmtsy0Zi7MtGayzLRmsmau1lJmvMy8mbnMuAC4ZrYAuMy0RnGumd3MXGZcZlozWTNbZloA" +
+      "XGsrM1tmWjMXZlozWWZaM1kzV2spM15m3sxcZlwAXDNbAFxmWqM418xuZi4zLjOtmayZLTMtAK61lZktM62ZCzOtmSwzrZmsmau1lBkvM29mLjMuAK6ZLQAuM61RnGtm" +
+      "NzOXGZeZ1kzWzJaZFgDX2srMlpnWzIWZ1kyWmdZM1szVWsqMl5k3M5cZFwDXzBYAl5nWKM41s5uZy4zLTGsma2bLTAuAa21lZstMa+bCTGsmy0xrJmvmai1lxsvMm5nL" +
+      "jAuAa2YLgMtMy8ycmR4AH+KOMpMBwDWzBfCFRTJzZaY1kzWzBTIC8DXTNXMB4C13lDgUBBG4EHwQkJGZi5ksMy30EsISuA5oDkAO4I6Zq5mLmSx8ESwRwAyADCAMUI2Z" +
+      "LDOtmStxR5nJAOCa2QL4wiKZuTLTmsma2QIZAfia6Zq5APAK9JOZLTMt9JGZLDMtLBAzrZmsUZxrZjczlxmXmdZM1syWmRYA19rKzJaZ1syFmdZMlpnWTNbM1VrKjJeZ" +
+      "NzOXGRcA18wWAJeZ1ijONbObmcuMy0xrJmtmy0wLgGttZWbLTGvmwkxrJstMayZr5motZcbLzJuZy4wLgGtmC4DLTGsU55rZzcxlxmWmNZM1s2WmBcC1tjKzZaY1c2Gm" +
+      "NZNlpjWTNXO1ljLjZebNzGXGBcA1swXAZaY1inPN7GbmMuMy05rJmtky0wLgWluZ2TLTmrkw05rJMtOayZq5WkuZ8TLzZuYy4wLgmtkC4DLTGsW5ZnYzc5lxmWnNZM1s" +
+      "mWkBcK2tzGyZac1cmGnNZJlpzWTNXK2lzHiZeTNzmXEBcM1sAXCZaY3iXDO7mbnMuMy0ZrJmtsy0ALjWVma2zLRmLsy0ZrLMtGayZq7WUma8zLyZucy4ALhmtgC4zLRK" +
+      "EgA=",
+  ],
+  [
+    "splines",
+    128,
+    110,
+      "/wpoA/4M0FOBaADMDeYR1SgQY1Rlzy+gB6z3/brwAsv9e3onUwGoReAvnbad0oY9x7qf3BP6b7bwAm6TRmrZSygx3XyjE4YHEhJmMTJiAygyHnAxxngxGLx4MVgRq+Da" +
+      "MdoxtjG2MbYx1jG2MbYxSjGKMTKbHpcAgM+PY7f7zeRTyijKOOuqJd6dxw2JQ1okvrExnWnvtInwMEuMXJJAGxHJdB8jB+qiGrHanygymwt9Ow1ogPmuBHa+m4wy4Yio" +
+      "duyY94CeDJ3eqSf7cnzGYL0y/2E/w+mG0NtVA2Qm2Zl4lL17mw/hup3O/4w75ciCnJAY2uxEPb0F82nvyuuojMBPsoRUsYMUHg37l2A94EcIs2VgASChNwvOE0emCp1z" +
+      "GqAqkh6X9dU4PHFDI81UZ0317Azvb1SzznhJwRjUAd/IqMkJCTWHVVVp0tEaulrn0NiKE/GiWmNnq6sko1dsghUZGsCm3USkRr00bppcpu7O8sYyifA5l16P1tXeVc/i" +
+      "i9oUIKb85biphscufvjXNPnnOgm6jvScN7M3jryhfK3pstOvrN6+3gpA2T5xNDOOb2EuNdRINZWMscBWKlJ00plrgN+WpLcvQXVauS3w0BwkoG9HarHBtGRAyXTIJ0/B" +
+      "g5Y1eu7K9yLl0mCdsO3q0h4T/ogqoDkfFl2orZAVsqq7gxp/xI62htG4keXH2tYPBCw1lqCYGqIM2aIAAEIYCocdWLG+c5xaXqKpITBhCMFslBbhJMFt5HFye7qS362E" +
+      "O5t3Vv6oBlX58yXNHBB938x+WdlJ9F4+QXwfACSMSQ8FUbR4/0o5H4BRqhMoIsd68cD5VtsQmBRwJbplnxZojCwQAL7CowSXfEpi90FSUNALADVjUEZzAMAuVVF3bOSR" +
+      "OxXlAmD/b7E1OOuAGPKzzTmQy2dR6r8BGdt6abVaaxjglENB8geZreMD2prgsGNugfEdqukUPCtSqIWq/Pk2XICnJow+3nbMqQOuzDfTw2eO/vjQ1FL+gGkqn/NXK9G9" +
+      "7a9HkZkOhvgWz566EVLucGoUvMQW/LaAsaVMr/RzrmutR4YeQL6uwNZQKP+OWflXGuB7RAY06JxT3YaJPP//xHacURcN3NLZgygKWDrrWUwETItfTlb3vXw/gGykhy66" +
+      "6PX85stAQg8WJ+sTOG+26o+wyOgQL4DdTthjVygDxgc=",
+  ],
+]) {
+  const source = { w, h, channels: 3 };
+  const file = Buffer.from(base64, "base64");
+  const { decoded, problem } = djxl(file, source);
+  check(name, problem);
+  checkDecoder(name, file, source, decoded);
+}
+
 // A lossless animation. Its first frame has no time of its own, so the second goes on top at once. The
 // third says to be stored in place 0, which means nowhere for a frame with a time. The hashes are of what
 // libjxl's C API decodes, because `djxl` only writes the first frame.
@@ -590,7 +695,6 @@ for (const [name, w, h, base64] of [
     ["an empty file", Buffer.alloc(0), {}, /damaged/],
     ["half a file", good.subarray(0, good.length / 2), {}, /damaged/],
     ["too many pixels", good, { maxPixels: 64 * 48 - 1 }, /maxPixels/],
-    ["added noise", cjxl(picture(64, 48).file, "--photon_noise_iso=3200"), {}, /can't read/],
   ];
   for (const [name, file, options, reason] of cases) {
     let message = "decoded";

@@ -10,8 +10,6 @@ priv const OTHERS: u32 = 16
 priv const LEAF: u32 = 65_535
 /// The most nodes a tree can have.
 priv const MAX_NODES: u64 = 1 << 20
-/// Values stay within this. It leaves room for 16-bit pictures, and sums of them fit.
-priv const MAX_VALUE: i32 = 1 << 18
 
 /// A rectangle of one channel, row by row. It is `1 << across` times smaller than the picture, and
 /// `1 << down`, or has nothing to do with its size if those are -1.
@@ -57,8 +55,7 @@ priv fn read_tree(size: u64, mut r: BitReader) -> Tree fails { DecodeError } {
             let doublings = values.next(book, 4, mut r)?
             let factor = values.next(book, 5, mut r)?
             r.check()?
-            if predictor > 13 || offset > MAX_VALUE || offset < -MAX_VALUE { fail .Malformed }
-            if doublings > 18 || factor.to_u64() + 1 > MAX_VALUE.to_u64() >> doublings.to_u64() { fail .Malformed }
+            if predictor > 13 || doublings > 30 || factor.to_u64() + 1 >= 1u64 << (31 - doublings) { fail .Malformed }
             nodes.push(Node { property: LEAF, split: offset, next: leaves, predictor, step: ((factor + 1) << doublings).to_i32() })
             leaves += 1
         } else {
@@ -123,6 +120,8 @@ priv fn read_set(mut set: Set, limit: u64, stream: u64, shared: Option<Tree>, mu
     end
 }
 
+/// Reads one channel. Samples can take all 32 bits, and properties and results only keep that many.
+@overflow(wrap)
 priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Values, mut r: BitReader) -> Vec<i32> fails { DecodeError } {
     let (w, h) = (set.channels[c].w, set.channels[c].h)
     let nodes = prune(tree.nodes, c.to_i32(), stream.to_i32())
@@ -164,8 +163,8 @@ priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Valu
                 n = nodes[by_error[(std.num.clamp(recent, -512, 511) + 512).to_u64()]]
             } else if n.property != LEAF {
                 known[3] = x.to_i32()
-                known[4] = top.abs()
-                known[5] = left.abs()
+                known[4] = magnitude(top)
+                known[5] = magnitude(left)
                 known[6] = top
                 known[7] = left
                 known[8] = left - known[9]
@@ -182,8 +181,7 @@ priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Valu
                 }
             }
             let guess = if n.predictor == WEIGHTED { (state.guess + 3) >> 3 } else { predict(n.predictor, px, w, x, y, left, top, corner) }
-            let v = unpack_signed(values.next(tree.book, n.next, mut r)?).wrapping_mul(n.step).wrapping_add(guess + n.split)
-            if v > MAX_VALUE || v < -MAX_VALUE { fail .Malformed }
+            let v = (unpack_signed(values.next(tree.book, n.next, mut r)?).to_i64() * n.step.to_i64() + guess + n.split.to_i64()).to_i32()
             px.push(v)
             if weighted { state.learn(x, y, v) }
         }
@@ -223,6 +221,7 @@ priv fn alike_in_shape(a: Channel, b: Channel) -> bool { a.w == b.w && a.h == b.
 
 /// A property that depends on an earlier channel: the value at the same place, how far it is from its
 /// gradient, and before each its size.
+@overflow(wrap)
 priv fn other_property(set: Set, others: Vec<u64>, i: u32, x: u64, y: u64) -> i32 {
     if (i / 4).to_u64() >= others.len() { return 0 }
     let c = set.channels[others[(i / 4).to_u64()]]
@@ -233,35 +232,41 @@ priv fn other_property(set: Set, others: Vec<u64>, i: u32, x: u64, y: u64) -> i3
         let top = if y > 0 { c.px[at - c.w] } else { left }
         v -= gradient(top, left, if x > 0 && y > 0 { c.px[at - c.w - 1] } else { left })
     }
-    if i % 2 == 0 { v.abs() } else { v }
+    if i % 2 == 0 { magnitude(v) } else { v }
 }
+
+/// How far a value is from 0. That of the lowest one doesn't fit, and stays as it is.
+@inline
+@overflow(wrap)
+priv fn magnitude(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
 
 /// What the predictors other than the weighted one say.
 @inline
-priv fn predict(kind: u32, px: [i32], w: u64, x: u64, y: u64, left: i32, top: i32, corner: i32) -> i32 {
+priv fn predict(kind: u32, px: [i32], w: u64, x: u64, y: u64, left: i32, top: i32, corner: i32) -> i64 {
     let at = y * w + x
+    let (l, t, c) = (left.to_i64(), top.to_i64(), corner.to_i64())
     match kind {
         ZERO => return 0,
-        1 => return left,
-        2 => return top,
-        3 => return (left + top) / 2,
-        4 => return if (top - corner).abs() < (left - corner).abs() { left } else { top },
-        GRADIENT => return gradient(top, left, corner),
-        8 => return corner,
-        10 => return (left + corner) / 2,
-        11 => return (corner + top) / 2,
+        1 => return l,
+        2 => return t,
+        3 => return (l + t) / 2,
+        4 => return if (t - c).abs() < (l - c).abs() { l } else { t },
+        GRADIENT => return gradient(top, left, corner).to_i64(),
+        8 => return c,
+        10 => return (l + c) / 2,
+        11 => return (c + t) / 2,
         _ => (),
     }
-    let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
-    let further_left = if x > 1 { px[at - 2] } else { left }
+    let right = if x + 1 < w && y > 0 { px[at - w + 1].to_i64() } else { t }
+    let further_left = if x > 1 { px[at - 2].to_i64() } else { l }
     match kind {
         7 => right,
         9 => further_left,
-        12 => (top + right) / 2,
+        12 => (t + right) / 2,
         _ => {
-            let further_right = if x + 2 < w && y > 0 { px[at - w + 2] } else { right }
-            let further_up = if y > 1 { px[at - 2 * w] } else { top }
-            (6 * top - 2 * further_up + 7 * left + further_left + further_right + 3 * right + 8) / 16
+            let further_right = if x + 2 < w && y > 0 { px[at - w + 2].to_i64() } else { right }
+            let further_up = if y > 1 { px[at - 2 * w].to_i64() } else { t }
+            (6 * t - 2 * further_up + 7 * l + further_left + further_right + 3 * right + 8) / 16
         },
     }
 }

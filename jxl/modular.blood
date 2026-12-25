@@ -183,25 +183,27 @@ priv fn reciprocals() -> [u32; 64] {
 
 /// About `limit * 2^24 / (error + 1)`, as the decoder rounds it.
 @inline
+@overflow(wrap)
 priv fn trust(error: u32, limit: u32, reciprocal: [u32; 64]) -> u32 {
-    let log = floor_log2(error + 1)
+    let log = 63 - (error.to_u64() + 1).leading_zeros().to_u32()
     let shift = if log > 5 { log - 5 } else { 0 }
     4 + ((limit * reciprocal[error >> shift]) >> shift)
 }
 
 @inline
-priv fn further(a: i32, b: i32) -> i32 { if b.abs() > a.abs() { b } else { a } }
+priv fn further(a: i64, b: i64) -> i64 { if b.abs() > a.abs() { b } else { a } }
 
 /// Constants of the weighted prediction: how much each of four predictors corrects itself by the errors
 /// nearby and by how much the pixels above and to the left changed, and how far to trust it at most.
 @derive(Copy)
-priv struct Tuning { priv corrections: [i32; 7], priv limits: [u32; 4] }
+priv struct Tuning { priv corrections: [i64; 7], priv limits: [u32; 4] }
 
 /// What the format takes when a file names none, as the encoder's don't.
 priv const USUAL_TUNING: Tuning = Tuning { corrections: [16, 10, 7, 7, 7, 0, 0], limits: [13, 12, 12, 12] }
 
 /// The weighted prediction of one plane, in scan order: four predictors, averaged by how well each
-/// did nearby. All sums are in eighths, and must match every other decoder's to the bit.
+/// did nearby. All sums are in eighths, and must match every other decoder's to the bit. Errors only keep
+/// their low 32 bits, which can happen with samples of 32 bits.
 pub struct Weighted {
     /// Values per row, plus two.
     priv row: u64,
@@ -211,8 +213,8 @@ pub struct Weighted {
     priv reciprocal: [u32; 64],
     priv tuning: Tuning,
     /// What was predicted for the current pixel, by each predictor and on average.
-    priv guesses: [i32; 4],
-    priv guess: i32,
+    priv guesses: [i64; 4],
+    priv guess: i64,
 }
 
 pub fn Weighted.new(width: u64, tuning: Tuning) -> Weighted {
@@ -223,17 +225,15 @@ pub fn Weighted.new(width: u64, tuning: Tuning) -> Weighted {
         errors: Vec.filled<i32>(2 * row, 0),
         reciprocal: reciprocals(),
         tuning,
-        guesses: [0i32; 4],
+        guesses: [0i64; 4],
         guess: 0,
     }
 }
 
-/// Predictions and errors stay within this, so that sums of them fit. No picture gets near it.
-priv const FAR: i32 = 1 << 23
-
 /// Predicts the pixel at `x`, `y` from its neighbors. Returns the largest error around it, whose
 /// size tells how much to trust the prediction, which is `guess` in eighths.
 @inline(always)
+@overflow(wrap)
 pub fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, right: i32, corner: i32, further_up: i32) -> i32 {
     let here = if y % 2 == 1 { 0 } else { p.row }
     let above = p.row - here
@@ -241,19 +241,19 @@ pub fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, ri
     let i_ne = if x + 3 < p.row { i_n + 1 } else { i_n }
     let i_nw = if x > 0 { i_n - 1 } else { i_n }
 
-    let e_w = if x > 0 { p.errors[here + x - 1] } else { 0 }
-    let e_n = p.errors[i_n]
-    let e_nw = p.errors[i_nw]
-    let e_ne = p.errors[i_ne]
-    let n8 = top * 8
-    let w8 = left * 8
-    let ne8 = right * 8
+    let e_w: i64 = if x > 0 { p.errors[here + x - 1].to_i64() } else { 0 }
+    let e_n = p.errors[i_n].to_i64()
+    let e_nw = p.errors[i_nw].to_i64()
+    let e_ne = p.errors[i_ne].to_i64()
+    let n8 = top.to_i64() * 8
+    let w8 = left.to_i64() * 8
+    let ne8 = right.to_i64() * 8
     let by = p.tuning.corrections
-    let guesses: [i32; 4] = [
+    let guesses: [i64; 4] = [
         w8 + ne8 - n8,
         n8 - (((e_n + e_w + e_ne) * by[0]) >> 5),
         w8 - (((e_n + e_w + e_nw) * by[1]) >> 5),
-        n8 - ((e_nw * by[2] + e_n * by[3] + e_ne * by[4] + (further_up - top) * 8 * by[5] + (corner - left) * 8 * by[6]) >> 5),
+        n8 - ((e_nw * by[2] + e_n * by[3] + e_ne * by[4] + (further_up.to_i64() * 8 - n8) * by[5] + (corner.to_i64() * 8 - w8) * by[6]) >> 5),
     ]
     let weights = [0u32; 4]
     let total: u32 = 0
@@ -269,26 +269,28 @@ pub fn Weighted.predict(mut p: Weighted, x: u64, y: u64, left: i32, top: i32, ri
         total += weights[k]
     }
     let sum = (total >> 1).to_i64() - 1
-    for k in 0..4u64 { sum += guesses[k].to_i64() * weights[k].to_i64() }
-    let guess = ((sum * p.reciprocal[(total - 1).to_u64()].to_i64()) >> 24).to_i32()
+    for k in 0..4u64 { sum += guesses[k] * weights[k].to_i64() }
+    let guess = (sum * p.reciprocal[(total - 1).to_u64()].to_i64()) >> 24
     // Unless the errors around agree in sign, stay between the neighbors.
     if ((e_n ^ e_w) | (e_n ^ e_nw)) <= 0 {
         guess = std.num.clamp(guess, std.num.min(w8, std.num.min(ne8, n8)), std.num.max(w8, std.num.max(ne8, n8)))
     }
     p.guesses = guesses
     p.guess = guess
-    further(further(further(e_w, e_n), e_nw), e_ne)
+    further(further(further(e_w, e_n), e_nw), e_ne).to_i32()
 }
 
 /// Compares the predictions for the pixel at `x`, `y` with what it was.
 @inline(always)
+@overflow(wrap)
 pub fn Weighted.learn(mut p: Weighted, x: u64, y: u64, v: i32) {
     let here = if y % 2 == 1 { 0 } else { p.row }
     let above = p.row - here
-    p.errors[here + x] = std.num.clamp(p.guess - v * 8, -FAR, FAR)
+    let v8 = v.to_i64() * 8
+    p.errors[here + x] = (p.guess - v8).to_i32()
     for k in 0..4u64 {
         let m = k * 2 * p.row
-        let miss = (((p.guesses[k] - v * 8).abs() + 3) >> 3).to_u32()
+        let miss = (((p.guesses[k] - v8).abs() + 3) >> 3).to_u32()
         p.misses[m + here + x] = miss
         p.misses[m + above + x + 1] += miss
     }
@@ -315,7 +317,7 @@ priv fn code_weighted(p: Plane, steps: Vec<i32>, contexts: [u32], mut tokens: Ve
             let recent = weighted.predict(x, y, left, top, right, left, top)
             let v = px[at]
             let context = context_of[(std.num.clamp(recent, -512, 511) + 512).to_u64()]
-            tokens.push(word(context, pack_signed(v - ((weighted.guess + 3) >> 3))))
+            tokens.push(word(context, pack_signed(v - ((weighted.guess + 3) >> 3).to_i32())))
             weighted.learn(x, y, v)
         }
     }

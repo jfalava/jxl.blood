@@ -20,7 +20,7 @@ priv struct Halving { priv width: bool, priv beside: bool, priv from: u64, priv 
 priv fn read_tuning(mut r: BitReader) -> Tuning {
     let out = USUAL_TUNING
     if r.read(1) == 1 { return out }
-    for i in 0..7u64 { out.corrections[i] = r.read(5).to_i32() }
+    for i in 0..7u64 { out.corrections[i] = r.read(5).to_i64() }
     for i in 0..4u64 { out.limits[i] = r.read(4).to_u32() }
     out
 }
@@ -159,7 +159,7 @@ priv fn undo_changes(move set: Set) -> Vec<Channel> fails { DecodeError } {
                 let index = take_channel(mut set, from)?
                 set.palettes = if from + 1 >= set.palettes { set.palettes - 1 } else { set.palettes + count - 2 }
                 for c in 0..count {
-                    let px = look_up(palette, index, c, deltas, predictor, set.bits, set.tuning)?
+                    let px = look_up(palette, index, c, deltas, predictor, set.bits, set.tuning)
                     put_channel(Channel { w: index.w, h: index.h, across: index.across, down: index.down, px: move px }, from + c, mut set)?
                 }
             },
@@ -207,7 +207,7 @@ priv fn unmix(kind: u64, mut a: [i32], mut b: [i32], mut c: [i32]) {
 }
 
 /// Channel `c` of the colors that `index` refers to.
-priv fn look_up(palette: Channel, index: Channel, c: u64, deltas: u64, predictor: u32, bits: u32, tuning: Tuning) -> Vec<i32> fails { DecodeError } {
+priv fn look_up(palette: Channel, index: Channel, c: u64, deltas: u64, predictor: u32, bits: u32, tuning: Tuning) -> Vec<i32> {
     let (w, h) = (index.w, index.h)
     let px = Vec.with_capacity<i32>(w * h)
     let plain = deltas == 0 && predictor == ZERO
@@ -228,9 +228,8 @@ priv fn look_up(palette: Channel, index: Channel, c: u64, deltas: u64, predictor
                     let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
                     let _ = state.predict(x, y, left, top, right, corner, if y > 1 { px[at - 2 * w] } else { top })
                 }
-                if i.to_i64() < deltas.to_i64() { v = v.wrapping_add(if weighted { (state.guess + 3) >> 3 } else { predict(predictor, px, w, x, y, left, top, corner) }) }
+                if i.to_i64() < deltas.to_i64() { v = (v.to_i64() + (if weighted { (state.guess + 3) >> 3 } else { predict(predictor, px, w, x, y, left, top, corner) })).to_i32() }
             }
-            if v > MAX_VALUE || v < -MAX_VALUE { fail .Malformed }
             px.push(v)
             if weighted { state.learn(x, y, v) }
         }
@@ -258,21 +257,21 @@ priv fn built_in_color(i: i32, size: i32, c: u64, bits: u32) -> i32 {
     if c > 2 { return 0 }
     if i < 0 {
         let n = (-(i + 1)).to_u64() % 143
-        let v = BUILT_IN_DELTAS[(n + 1) / 2 * 3 + c].to_i32()
-        return (if n % 2 == 0 { -v } else { v }) * (1i32 << (std.num.max(bits, 8) - 8).to_i32())
+        let v = BUILT_IN_DELTAS[(n + 1) / 2 * 3 + c].to_i64()
+        return ((if n % 2 == 0 { -v } else { v }) << (std.num.max(bits, 8) - 8).to_i64()).to_i32()
     }
-    let white = (1i32 << bits.to_i32()) - 1
-    let n = i - size
-    if n < 64 { return (n >> (2 * c.to_i32())) % 4 * white / 4 + (1i32 << (std.num.max(bits, 3) - 3).to_i32()) }
-    let step: [i32; 3] = [1, 5, 25]
-    (n - 64) / step[c] % 5 * white / 4
+    let white = (1i64 << bits.to_i64()) - 1
+    let n = (i - size).to_i64()
+    if n < 64 { return ((n >> (2 * c.to_i64())) % 4 * white / 4 + (1i64 << (std.num.max(bits, 3) - 3).to_i64())).to_i32() }
+    let step: [i64; 3] = [1, 5, 25]
+    ((n - 64) / step[c] % 5 * white / 4).to_i32()
 }
 
 /// What the difference between two values likely is, from the value before them, their mean, and the
 /// mean after them. It is 0 unless those rise or fall steadily.
 @inline
 @overflow(wrap)
-priv fn likely_difference(before: i32, mean: i32, after: i32) -> i32 {
+priv fn likely_difference(before: i64, mean: i64, after: i64) -> i64 {
     if before >= mean && mean >= after {
         let d = (4 * before - 3 * after - mean + 6) / 12
         if d - (d & 1) > 2 * (before - mean) { d = 2 * (before - mean) + 1 }
@@ -293,15 +292,16 @@ priv fn likely_difference(before: i32, mean: i32, after: i32) -> i32 {
 priv fn widen(half: [i32], rest: [i32], w: u64, rest_w: u64, h: u64) -> Vec<i32> {
     let out = Vec.with_capacity<i32>((w + rest_w) * h)
     for y in 0..h {
-        let before = half[y * w]
+        let before = half[y * w].to_i64()
         for x in 0..rest_w {
-            let mean = half[y * w + x]
-            let after = if x + 1 < w { half[y * w + x + 1] } else { mean }
-            let d = rest[y * rest_w + x] + likely_difference(before, mean, after)
+            let mean = half[y * w + x].to_i64()
+            let after = if x + 1 < w { half[y * w + x + 1].to_i64() } else { mean }
+            let d = rest[y * rest_w + x].to_i64() + likely_difference(before, mean, after)
             let first = mean + d / 2
-            before = first - d
-            out.push(first)
-            out.push(before)
+            let second = (first - d).to_i32()
+            before = second.to_i64()
+            out.push(first.to_i32())
+            out.push(second)
         }
         if w > rest_w { out.push(half[y * w + rest_w]) }
     }
@@ -314,13 +314,13 @@ priv fn heighten(half: [i32], rest: [i32], w: u64, h: u64, rest_h: u64) -> Vec<i
     let out = Vec.filled<i32>(w * (h + rest_h), 0)
     for y in 0..rest_h {
         for x in 0..w {
-            let mean = half[y * w + x]
-            let before = if y > 0 { out[(2 * y - 1) * w + x] } else { mean }
-            let after = if y + 1 < h { half[(y + 1) * w + x] } else { mean }
-            let d = rest[y * w + x] + likely_difference(before, mean, after)
+            let mean = half[y * w + x].to_i64()
+            let before = if y > 0 { out[(2 * y - 1) * w + x].to_i64() } else { mean }
+            let after = if y + 1 < h { half[(y + 1) * w + x].to_i64() } else { mean }
+            let d = rest[y * w + x].to_i64() + likely_difference(before, mean, after)
             let first = mean + d / 2
-            out[2 * y * w + x] = first
-            out[(2 * y + 1) * w + x] = first - d
+            out[2 * y * w + x] = first.to_i32()
+            out[(2 * y + 1) * w + x] = (first - d).to_i32()
         }
     }
     if h > rest_h {

@@ -299,7 +299,7 @@ priv fn store16(left: [simd<f32, 8>; 8], right: [simd<f32, 8>; 8], mut out: [f32
 }
 
 /// The averages of the 8x8 blocks a transform covers, in reading order. Undoes [[put_means]].
-priv fn block_means(b: Block, waves: [f32; 128], coeffs: [f32]) -> [f32; 16] {
+priv fn block_means(b: Block, waves: [f32; 2048], coeffs: [f32]) -> [f32; 16] {
     let out = [0.0f32; 16]
     if b.across * b.down == 1 {
         out[0] = coeffs[0]
@@ -311,8 +311,8 @@ priv fn block_means(b: Block, waves: [f32; 128], coeffs: [f32]) -> [f32; 16] {
             let sum: f32 = 0.0
             for v in 0..b.down {
                 let row: f32 = 0.0
-                for u in 0..b.across { row += coeffs[if b.down >= b.across { u * side + v } else { v * side + u }] * waves[(b.across + u) * 8 + x] }
-                sum += row * waves[(b.down + v) * 8 + y]
+                for u in 0..b.across { row += coeffs[if b.down >= b.across { u * side + v } else { v * side + u }] * waves[(b.across + u) * 32 + x] }
+                sum += row * waves[(b.down + v) * 32 + y]
             }
             out[y * b.across + x] = sum
         }
@@ -389,7 +389,7 @@ priv fn backward(shape: Shape, coeffs: [f32], mut px: [f32], at: u64, stride: u6
             store8(undo_dct8(transpose(right)), mut px, at + 8, stride)
         }
         .Square16 | .Tall32 | .Wide32 | .Square32 => {
-            let space = Vec.filled<f32>(MOST, 0.0)
+            let space = Vec.filled<f32>(1024, 0.0)
             undo_large(Block.of(shape.code().to_u64()), coeffs, mut space, mut px, at, stride)
         }
         .Pixels => undo_pixel_steps(coeffs, mut px, at, stride),

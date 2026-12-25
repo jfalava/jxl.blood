@@ -5,9 +5,9 @@ file and returns a JPEG XL file, as a command-line tool or a WebAssembly module 
 It keeps transparency and color profiles, and turns photos upright. Reading other formats and
 resizing are Blood too, through its `image` package.
 
-There is also a decoder for pictures, with or without layers, and for animations. It reads the
-encoder's own files and nearly all that libjxl's `cjxl` makes, lossy or lossless, including the JPEG
-files it repacks. The encoder only makes still pictures.
+There is also a decoder for pictures, with or without layers, and for animations. It reads all of
+libjxl's conformance suite, which has CMYK, HDR, splines and other rare features, and the JPEG files
+that `cjxl` repacks. The encoder only makes still pictures.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
@@ -162,17 +162,19 @@ exactly if that is smaller, and then it has no such preview.
   They ranged from 47% smaller to 10% larger.
 - Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
   smaller.
-- The decoder fails with `Unsupported` on previews, CMYK, the HDR curves PQ and HLG, premultiplied
-  transparency, any extra channel but transparency, floating point, and more than 16 bits.
-- It also refuses lossy files with added noise, splines, blocks above 64x64, a picture stored at a
-  quarter or an eighth of its size, a brightness other than the usual 255 nits, or custom filters or
-  quantization tables. `cjxl` only makes such files if you ask, for example with
-  `--photon_noise_iso`, `--resampling=4`, `--intensity_target` or `--progressive_dc=2`.
-- Of the 27 pictures in libjxl's conformance suite, it reads 18. They are there to cover rare features.
+- The decoder reads all 27 pictures of libjxl's conformance suite. In 26 of them, every sample is
+  `djxl`'s high-precision one rounded to 8 bits, or one off where float math decides. The CMYK one is
+  within 3 of what Little CMS makes of it, because `djxl` doesn't convert its colors.
+- CMYK pictures become sRGB, by the ink table in their profile. Without a usable table, colors only look
+  roughly right.
+- HDR pictures keep their PQ or HLG numbers, at 8 bits. Their profile dims what is brighter than usual
+  screens can show, and names the real curve for programs that know it.
+- It still fails with `Unsupported` on losslessly stored XYB colors, gray profiles without a curve, and kinds
+  of channels that the format has no name for yet.
 - A JPEG that `cjxl` repacked decodes to pixels. Only `djxl` can give you the JPEG file back.
 - The layers of a picture, or of one frame of an animation, can have about 537 million pixels in all.
   Each counts as at least the whole picture. A small file made to reach that can keep the decoder busy
-  for a minute.
+  for a minute. Repeated parts and splines have limits of their own, far above what real files need.
 - Decoded pixels have 8 bits per channel. Files with more get rounded, and gray becomes RGB.
 - The decoder needs the whole file, so it can't show a progressive one early.
 

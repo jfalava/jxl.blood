@@ -449,6 +449,7 @@ priv fn ac_global(groups: u64, passes: Vec<Codes>) -> BitWriter {
 
 /// Prediction from the neighbors: `left + top - corner`, kept between `left` and `top`.
 @inline
+@overflow(wrap)
 priv fn gradient(top: i32, left: i32, corner: i32) -> i32 {
     let low = std.num.min(top, left)
     let high = std.num.max(top, left)

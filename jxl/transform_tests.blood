@@ -11,9 +11,9 @@ test "every transform can be undone" {
         let coeffs = Vec.filled<f32>(1024, 0.0)
         forward(shape, px, 0, mut coeffs)
         // The decoder gets the lowest frequencies from the means of the blocks.
-        let means = block_means(b, mean_waves(), coeffs)
+        let means = block_means(b, mean_waves(4), coeffs)
         for i in 0..shape.blocks() { coeffs[i / b.long() * b.long() * 8 + i % b.long()] = 9.0 }
-        put_means(b, mean_shares(), means, 0, b.across, mut coeffs)
+        put_means(b, mean_shares(4), means, 0, b.across, mut coeffs)
         let back = Vec.filled<f32>(40 * 32, 9.0)
         backward(shape, coeffs, mut back, 0, 40)
         for y in 0..32u64 {

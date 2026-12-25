@@ -1,0 +1,295 @@
+/// What an encoder can leave to the decoder to draw: grain, and curved lines. After libjxl's dec_noise.cc,
+/// stage_noise.cc and splines.cc.
+namespace jxl
+
+/// A line through some points. Its color and width change along it, and are stored as frequencies.
+priv struct Spline {
+    /// The first point, then how the step to the next one changes.
+    priv start: (i64, i64),
+    priv bends: Vec<(i64, i64)>,
+    /// 32 frequencies each of X, Y, B and the width.
+    priv waves: Vec<i32>,
+}
+
+/// How far points and steps can go.
+priv const SPLINE_LIMIT: i64 = 1 << 23
+/// How finely X, Y, B and widths are stored.
+priv const SPLINE_STEPS: [f64; 4] = [0.0042, 0.075, 0.07, 0.3333]
+/// The most samples that lines of one frame can touch. Without a limit, a small file could take forever.
+priv const MOST_TOUCHED: u64 = 1 << 30
+
+/// Reads the lines of a frame of `size` pixels, and how much finer than usual they are.
+priv fn read_splines(size: u64, mut r: BitReader) -> (Vec<Spline>, i32) fails { DecodeError } {
+    let book = read_codebook(6, true, mut r)?
+    let values = Values.start(book, 0, mut r)
+    let most = std.num.min(1u64 << 20, size / 2)
+    let count = values.next(book, 2, mut r)?.to_u64() + 1
+    if count > most { fail .Malformed }
+    let out: Vec<Spline> = []
+    let (x, y) = (0i64, 0i64)
+    for i in 0..count {
+        let (dx, dy) = (values.next(book, 1, mut r)?, values.next(book, 1, mut r)?)
+        r.check()?
+        x = if i == 0 { dx.to_i64() } else { x + unpack_signed(dx).to_i64() }
+        y = if i == 0 { dy.to_i64() } else { y + unpack_signed(dy).to_i64() }
+        if x.abs() >= SPLINE_LIMIT || y.abs() >= SPLINE_LIMIT { fail .Malformed }
+        out.push(Spline { start: (x, y), bends: [], waves: [] })
+    }
+    let finer = unpack_signed(values.next(book, 0, mut r)?)
+    let points = count
+    for s in mut out {
+        let bends = values.next(book, 3, mut r)?.to_u64()
+        points += bends
+        if points > most { fail .Malformed }
+        for _ in 0..bends {
+            let (dx, dy) = (values.next(book, 4, mut r)?, values.next(book, 4, mut r)?)
+            r.check()?
+            s.bends.push((unpack_signed(dx).to_i64(), unpack_signed(dy).to_i64()))
+        }
+        for _ in 0..128u64 { s.waves.push(unpack_signed(values.next(book, 5, mut r)?)) }
+        r.check()?
+    }
+    values.finish()?
+    r.check()?
+    (out, finer)
+}
+
+/// Draws lines over a frame. `base` is how much of Y to add to X and to B.
+priv fn draw_splines(splines: Vec<Spline>, finer: i32, base: [f32; 2], w: u64, h: u64, mut sheet: Sheet) fails { DecodeError } {
+    let unit = if finer >= 0 { 1.0 / (1.0 + 0.125 * finer.to_f64()) } else { 1.0 - 0.125 * finer.to_f64() }
+    let touched: u64 = 0
+    for s in splines {
+        let waves: Vec<f64> = []
+        for i in 0..128u64 { waves.push(s.waves[i].to_f64() * SPLINE_STEPS[i / 32] * unit * (if i % 32 == 0 { 1.0 } else { 1.4142135623730951 })) }
+        for i in 0..32u64 {
+            waves[i] += base[0].to_f64() * waves[32 + i]
+            waves[64 + i] += base[1].to_f64() * waves[32 + i]
+        }
+        let dots = dots_along(curve_through(s, w * h)?)
+        let length = (dots.len() - 2).to_f64() + dots[dots.len() - 1].2
+        if dots.len() < 2 || length <= 0.0 { continue }
+        for k in 0..dots.len() {
+            let (x, y, part) = dots[k]
+            let along = std.num.min(k.to_f64() / length, 1.0) * 31.0 + 0.5
+            // Each frequency's cosine follows from the two before it.
+            let turn = std.f64.cos(along * 3.141592653589793 / 32.0)
+            let (before, wave) = (turn, 1.0f64)
+            let sums = [0.0f64; 4]
+            for i in 0..32u64 {
+                for c in 0..4u64 { sums[c] += waves[c * 32 + i] * wave }
+                let next = 2.0 * turn * wave - before
+                before = wave
+                wave = next
+            }
+            touched += 32 + draw_dot([x.to_f32(), y.to_f32()], part.to_f32(), [sums[0].to_f32(), sums[1].to_f32(), sums[2].to_f32()], sums[3].to_f32(), w, h, mut sheet)
+            if touched > MOST_TOUCHED { fail .Unsupported }
+        }
+    }
+}
+
+/// Points along a smooth curve through those of a line, 16 for each step.
+priv fn curve_through(s: Spline, size: u64) -> Vec<(f64, f64)> fails { DecodeError } {
+    let (x, y) = s.start
+    let (dx, dy) = (0i64, 0i64)
+    let through: Vec<(f64, f64)> = [(x.to_f64(), y.to_f64())]
+    let far = 0i64
+    for (ddx, ddy) in s.bends {
+        dx += ddx
+        dy += ddy
+        if dx.abs() >= SPLINE_LIMIT || dy.abs() >= SPLINE_LIMIT || dx == 0 && dy == 0 { fail .Malformed }
+        x += dx
+        y += dy
+        if x.abs() >= SPLINE_LIMIT || y.abs() >= SPLINE_LIMIT { fail .Malformed }
+        far += dx.abs() + dy.abs()
+        // Real ones aren't much longer than the picture's edges.
+        if far.to_u64() > 8 * size + (1 << 22) { fail .Unsupported }
+        through.push((x.to_f64(), y.to_f64()))
+    }
+    let n = through.len()
+    if n == 1 { return through }
+    // One more point past each end.
+    let p: Vec<(f64, f64)> = [(2.0 * through[0].0 - through[1].0, 2.0 * through[0].1 - through[1].1)]
+    p.append_copy(through)
+    p.push((2.0 * through[n - 1].0 - through[n - 2].0, 2.0 * through[n - 1].1 - through[n - 2].1))
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n - 1 {
+        out.push(p[i + 1])
+        let d = [0.0f64; 3]
+        let t = [0.0f64; 4]
+        for k in 0..3u64 {
+            d[k] = std.f64.sqrt(distance_between(p[i + k], p[i + k + 1]))
+            t[k + 1] = t[k] + d[k]
+        }
+        for step in 1..16u64 {
+            let at = d[0] + step.to_f64() / 16.0 * d[1]
+            let a = [(0.0f64, 0.0f64); 3]
+            for k in 0..3u64 { a[k] = mixed_point(p[i + k], p[i + k + 1], (at - t[k]) / d[k]) }
+            let b = [(0.0f64, 0.0f64); 2]
+            for k in 0..2u64 { b[k] = mixed_point(a[k], a[k + 1], (at - t[k]) / (d[k] + d[k + 1])) }
+            out.push(mixed_point(b[0], b[1], (at - t[1]) / d[1]))
+        }
+    }
+    out.push(p[n])
+    out
+}
+
+priv fn distance_between(a: (f64, f64), b: (f64, f64)) -> f64 { std.f64.sqrt((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)) }
+
+priv fn mixed_point(a: (f64, f64), b: (f64, f64), share: f64) -> (f64, f64) { (a.0 + share * (b.0 - a.0), a.1 + share * (b.1 - a.1)) }
+
+/// Places one pixel apart along a curve, and how much of a pixel each stands for, which is less for the last.
+priv fn dots_along(points: Vec<(f64, f64)>) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = [(points[0].0, points[0].1, 1.0)]
+    let here = points[0]
+    let next: u64 = 0
+    let gone: f64 = 0.0
+    while next < points.len() {
+        let step = distance_between(here, points[next])
+        if gone + step >= 1.0 {
+            here = mixed_point(here, points[next], (1.0 - gone) / step)
+            out.push((here.0, here.1, 1.0))
+            gone = 0.0
+        } else {
+            gone += step
+            here = points[next]
+            next += 1
+        }
+    }
+    out.push((here.0, here.1, gone))
+    out
+}
+
+/// Adds a soft dot, and returns how many samples that touched.
+priv fn draw_dot(center: [f32; 2], part: f32, color: [f32; 3], sigma: f32, w: u64, h: u64, mut sheet: Sheet) -> u64 {
+    let inverse = 1.0 / sigma
+    if !(sigma.abs() > 0.0 && sigma.abs() < 1.0e9 && inverse.abs() < 1.0e30) { return 0 }
+    let brightest: f32 = 0.01
+    for c in color { brightest = std.num.max(brightest, (c * part).abs()) }
+    if !(brightest < 1.0e30) { return 0 }
+    // Past this, less than a thousandth is left.
+    let reach = std.f32.sqrt(2.0 * sigma * sigma * (std.f32.ln(brightest) + 6.9077554))
+    let (x0, x1) = span(center[0], reach, w)
+    let (y0, y1) = span(center[1], reach, h)
+    let strength = 0.25 * sigma * part
+    for y in y0..y1 {
+        let dy = y.to_f32() - center[1]
+        for x in x0..x1 {
+            let dx = x.to_f32() - center[0]
+            let distance = std.f32.sqrt(dx * dx + dy * dy)
+            let share = error_function((distance * 0.5 + 0.35355339) * inverse) - error_function((distance * 0.5 - 0.35355339) * inverse)
+            let light = strength * share * share
+            for c in 0..3u64 { sheet.px[c * sheet.size + y * sheet.stride + x] += color[c] * light }
+        }
+    }
+    (x1 - x0) * (y1 - y0)
+}
+
+/// The places within `reach` of `center` that are in the first `limit`.
+priv fn span(center: f32, reach: f32, limit: u64) -> (u64, u64) {
+    let most = limit.to_f32()
+    let first = std.num.clamp(std.f32.floor(center - reach + 0.5), 0.0, most).to_u64()
+    (first, std.num.max(first, std.num.clamp(std.f32.floor(center + reach + 0.5) + 1.0, 0.0, most).to_u64()))
+}
+
+/// The one of a normal distribution, to three digits, as libjxl has it.
+@inline
+priv fn error_function(x: f32) -> f32 {
+    let v = x.abs()
+    let d = (((v * 7.77394369e-02 + 2.05260015e-04) * v + 2.32120216e-01) * v + 2.77820801e-01) * v + 1.0
+    let squared = d * d
+    let out = 1.0 - 1.0 / (squared * squared)
+    if x < 0.0 { -out } else { out }
+}
+
+/// Random numbers, eight at a time, that have to be the same in every decoder.
+priv struct Dice { priv a: [u64; 8], priv b: [u64; 8] }
+
+@overflow(wrap)
+priv fn scattered(v: u64) -> u64 {
+    let a = (v ^ (v >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+priv fn dice_for(seeds: (u64, u64)) -> Dice {
+    let out = Dice { a: [0u64; 8], b: [0u64; 8] }
+    out.a[0] = scattered(seeds.0.wrapping_add(0x9e37_79b9_7f4a_7c15))
+    out.b[0] = scattered(seeds.1.wrapping_add(0x9e37_79b9_7f4a_7c15))
+    for i in 1..8u64 {
+        out.a[i] = scattered(out.a[i - 1])
+        out.b[i] = scattered(out.b[i - 1])
+    }
+    out
+}
+
+/// Fills a row with numbers from 0 to 1, 16 at a time.
+@overflow(wrap)
+priv fn roll(n: u64, mut d: Dice, mut out: [f32], at: u64) {
+    for from in 0..(n + 15) / 16 {
+        for i in 0..8u64 {
+            let (s1, s0) = (d.a[i], d.b[i])
+            let bits = s1 + s0
+            d.a[i] = s0
+            let mix = s1 ^ (s1 << 23)
+            d.b[i] = mix ^ s0 ^ (mix >> 18) ^ (s0 >> 5)
+            for half in 0..2u64 {
+                let x = from * 16 + i * 2 + half
+                if x < n { out[at + x] = ((bits >> (half * 32).to_u32() & 0xffff_ffff) >> 9).to_f32() / 8388608.0 }
+            }
+        }
+    }
+}
+
+/// Adds grain to a frame, as strong as `strengths` say for each brightness. `count` is how many pictures were
+/// shown up to this one, and how many frames came since the last, for the frames to differ.
+priv fn add_grain(strengths: [f32; 8], count: (u64, u64), side: u64, base: [f32; 2], w: u64, h: u64, mut sheet: Sheet) {
+    let some = false
+    for s in strengths { some = some || s > 0.001 }
+    if !some { return }
+    // Red, green, and what both have in common.
+    let random = Vec.filled<f32>(3 * w * h, 0.0)
+    for y0 in 0..count_for(h, side) {
+        for x0 in 0..count_for(w, side) {
+            let dice = dice_for((count.0 << 32 | count.1, x0 * side << 32 | y0 * side))
+            for c in 0..3u64 {
+                for y in y0 * side..std.num.min((y0 + 1) * side, h) { roll(std.num.min(side, w - x0 * side), mut dice, mut random, c * w * h + y * w + x0 * side) }
+            }
+        }
+    }
+    // Only what each one has more than those around it.
+    let fresh = Vec.filled<f32>(3 * w, 0.0)
+    let room = w + 24
+    let rows = Vec.filled<f32>(15 * room, 0.0)
+    for y in 0..h {
+        for c in 0..3u64 {
+            for dy in (if y == 0 { 0u64 } else { 4 })..5u64 {
+                copy_row(random, c * w * h + mirrored((y + dy).to_i64() - 2, h) * w, w, mut rows, (c * 5 + (y + dy) % 5) * room + 8)
+            }
+            for i in 0..count_for(w, 8) {
+                let sum = splat(0.0)
+                for k in 0..25u64 { sum = sum + std.simd.f32x8.load_slice(rows, (c * 5 + k / 5) * room + 6 + i * 8 + k % 5) }
+                let own = std.simd.f32x8.load_slice(rows, (c * 5 + (y + 2) % 5) * room + 8 + i * 8)
+                let v = (sum * splat(0.16) - own * splat(4.0)).to_array()
+                for x in 0..std.num.min(8u64, w - i * 8) { fresh[c * w + i * 8 + x] = v[x] * 0.22 }
+            }
+        }
+        for x in 0..w {
+            let at = y * sheet.stride + x
+            let (red, green) = (sheet.px[sheet.size + at] + sheet.px[at], sheet.px[sheet.size + at] - sheet.px[at])
+            let more_red = grain_at(strengths, red * 0.5) * (fresh[x] * 0.0078125 + fresh[2 * w + x] * 0.9921875)
+            let more_green = grain_at(strengths, green * 0.5) * (fresh[w + x] * 0.0078125 + fresh[2 * w + x] * 0.9921875)
+            let both = more_red + more_green
+            sheet.px[at] += more_red - more_green + base[0] * both
+            sheet.px[sheet.size + at] += both
+            sheet.px[2 * sheet.size + at] += base[1] * both
+        }
+    }
+}
+
+/// How strong grain is at some brightness.
+@inline
+priv fn grain_at(strengths: [f32; 8], light: f32) -> f32 {
+    let at = std.num.clamp(light * 6.0, 0.0, 7.0)
+    let i = std.num.min(at.to_u64(), 6)
+    std.num.clamp(strengths[i] + (strengths[i + 1] - strengths[i]) * (at - i.to_f32()), 0.0, 1.0)
+}

@@ -312,24 +312,33 @@ priv struct Meaning {
 
 /// How light grows with the numbers.
 @derive(Copy)
-priv enum Curve { Srgb, Bt709, Power(f64) }
+priv enum Curve { Srgb, Bt709, Power(f64), Pq, Hlg }
 
 priv const D65: [f64; 2] = [0.3127, 0.329]
 priv const SRGB_PRIMARIES: [f64; 6] = [0.639998686, 0.330010138, 0.300003784, 0.600003357, 0.150002046, 0.059997204]
 priv const P3_PRIMARIES: [f64; 6] = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06]
+priv const ADOBE_PRIMARIES: [f64; 6] = [0.64, 0.33, 0.21, 0.71, 0.15, 0.06]
+priv const BT2100_PRIMARIES: [f64; 6] = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046]
 
 priv fn srgb_meaning() -> Meaning { Meaning { gray: false, stored: false, white: D65, primaries: SRGB_PRIMARIES, curve: .Srgb } }
 
 /// Undoes [[write_colors]], and reads what else a file can say.
-priv fn read_colors(mut r: BitReader) -> Meaning fails { DecodeError } {
+priv fn read_colors(lossy: bool, mut r: BitReader) -> Meaning fails { DecodeError } {
     let out = srgb_meaning()
     if r.read(1) == 1 { return out }
     let name: [(u64, u64); 4] = [(0, 0), (0, 1), (4, 2), (6, 18)]
     out.stored = r.read(1) == 1
     let space = r.pick(name)
-    if space > 1 { fail .Unsupported }
+    // 2 is for X, Y and B themselves, and 3 for what has no name, such as inks.
+    if space > 3 || space == 2 && !lossy { fail .Unsupported }
     out.gray = space == 1
     if out.stored { return out }
+    if space == 3 { return out }
+    if space == 2 {
+        // They become sRGB, like other lossy colors.
+        let _ = r.pick(name)
+        return out
+    }
     match r.pick(name) {
         1 => (),
         2 => { for i in 0..2u64 { out.white[i] = read_millionths(mut r) } },
@@ -341,7 +350,7 @@ priv fn read_colors(mut r: BitReader) -> Meaning fails { DecodeError } {
         match r.pick(name) {
             1 => (),
             2 => { for i in 0..6u64 { out.primaries[i] = read_millionths(mut r) } },
-            9 => { out.primaries = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046] },
+            9 => { out.primaries = BT2100_PRIMARIES },
             11 => { out.primaries = P3_PRIMARIES },
             _ => fail .Unsupported,
         }
@@ -351,12 +360,13 @@ priv fn read_colors(mut r: BitReader) -> Meaning fails { DecodeError } {
         if !(power >= 1.0 && power < 8192.0) { fail .Malformed }
         out.curve = .Power(power)
     } else {
-        // The curves for more than usual brightness would need tables.
         out.curve = match r.pick(name) {
             1 => .Bt709,
             8 => .Power(1.0),
             13 => .Srgb,
+            16 => .Pq,
             17 => .Power(2.6),
+            18 => .Hlg,
             _ => fail .Unsupported,
         }
     }
@@ -377,13 +387,25 @@ priv fn profile_for(m: Meaning, mut r: BitReader) -> Vec<u8> fails { DecodeError
         // Equal amounts of any primaries make the same gray.
         let curve = if is_profile_for(icc, b"GRAY") { tag(icc, b"kTRC").to_vec() } else { [] }
         if curve.len() < 12 { fail .Unsupported }
-        return make_profile(D65, SRGB_PRIMARIES, curve) ?? fail .Unsupported
+        return make_profile(D65, SRGB_PRIMARIES, curve, .None) ?? fail .Unsupported
     }
-    let usual = m.curve is .Srgb
-    for i in 0..2u64 { usual = usual && m.white[i] == D65[i] }
-    for i in 0..6u64 { usual = usual && m.primaries[i] == SRGB_PRIMARIES[i] }
-    if usual { return [] }
-    make_profile(m.white, m.primaries, curve_tag(m.curve)) ?? fail .Malformed
+    if m.curve is .Srgb && same_colors(m.white, m.primaries, D65, SRGB_PRIMARIES) { return [] }
+    make_profile(m.white, m.primaries, curve_tag(m.curve), code_of(m)) ?? fail .Malformed
+}
+
+priv fn same_colors(white: [f64; 2], primaries: [f64; 6], other_white: [f64; 2], others: [f64; 6]) -> bool {
+    for i in 0..2u64 { if white[i] != other_white[i] { return false } }
+    for i in 0..6u64 { if primaries[i] != others[i] { return false } }
+    true
+}
+
+/// The primaries and the curve as video files number them, for curves that profiles can't hold.
+priv fn code_of(m: Meaning) -> Option<[u8; 2]> {
+    let curve: u8 = if m.curve is .Pq { 16 } else if m.curve is .Hlg { 18 } else { return .None }
+    for (n, primaries) in [(1u8, SRGB_PRIMARIES), (9, BT2100_PRIMARIES), (12, P3_PRIMARIES)] {
+        if same_colors(m.white, m.primaries, D65, primaries) { return .Some([n, curve]) }
+    }
+    .None
 }
 
 priv fn curve_tag(curve: Curve) -> Vec<u8> {
@@ -393,6 +415,7 @@ priv fn curve_tag(curve: Curve) -> Vec<u8> {
         .Power(p) => [p],
         .Srgb => [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045],
         .Bt709 => [1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081],
+        .Pq | .Hlg => return dimmed_curve(curve),
     }
     out.append_copy(if numbers.len() == 1 { b"para\0\0\0\0\0\0\0\0" } else { b"para\0\0\0\0\0\x03\0\0" })
     for n in numbers { push_fixed(n, mut out) }
@@ -415,6 +438,16 @@ priv fn times(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
     out
 }
 
+/// How much red, green and blue add to the brightness of white.
+priv fn brightness_of(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 3]> {
+    let columns = [0.0f64; 9]
+    for c in 0..3u64 {
+        let xyz = xyz_of(primaries[c * 2], primaries[c * 2 + 1])
+        for i in 0..3u64 { columns[i * 3 + c] = xyz[i] }
+    }
+    .Some(times(invert(columns)?, xyz_of(white[0], white[1])))
+}
+
 /// The primaries as XYZ with a D50 white, one after the other. `.None` if they don't span any colors.
 priv fn adapted(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 9]> {
     let columns = [0.0f64; 9]
@@ -423,7 +456,7 @@ priv fn adapted(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 9]> {
         for i in 0..3u64 { columns[i * 3 + c] = xyz[i] }
     }
     let from = xyz_of(white[0], white[1])
-    let amounts = times(invert(columns)?, from)
+    let amounts = brightness_of(white, primaries)?
     let (seen, wanted) = (times(XYZ_TO_CONES, from), times(XYZ_TO_CONES, D50))
     let back = invert(XYZ_TO_CONES)?
     let out = [0.0f64; 9]
@@ -439,19 +472,21 @@ priv fn adapted(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 9]> {
     .Some(out)
 }
 
-/// The least a profile needs: a name, the white, the primaries, and one curve for all of them.
-priv fn make_profile(white: [f64; 2], primaries: [f64; 6], curve: Vec<u8>) -> Option<Vec<u8>> {
+/// The least a profile needs: a name, the white, the primaries, and one curve for all of them. With a
+/// `code`, also that.
+priv fn make_profile(white: [f64; 2], primaries: [f64; 6], curve: Vec<u8>, code: Option<[u8; 2]>) -> Option<Vec<u8>> {
     let xyz = adapted(white, primaries)?
-    let names = b"desccprtwtptrXYZgXYZbXYZrTRCgTRCbTRC"
+    let names = b"desccprtwtptrXYZgXYZbXYZrTRCgTRCbTRCcicp"
+    let count: u64 = if code is .Some(_) { 10 } else { 9 }
     let tags: Vec<u8> = []
     let table: Vec<u8> = []
-    let start = 128 + 4 + 9 * 12
-    push_big_endian(9, 4, mut table)
+    let start = 128 + 4 + count * 12
+    push_big_endian(count.to_u32(), 4, mut table)
     let at: u64 = 0
     let end: u64 = 0
-    for i in 0..9u64 {
+    for i in 0..count {
         // Tags with the same contents share them.
-        if i != 1 && i < 7 {
+        if i != 1 && i < 7 || i == 9 {
             while tags.len() % 4 != 0 { tags.push(0) }
             at = start + tags.len()
             if i == 0 {
@@ -459,8 +494,12 @@ priv fn make_profile(white: [f64; 2], primaries: [f64; 6], curve: Vec<u8>) -> Op
             } else if i < 6 {
                 tags.append_copy(b"XYZ \0\0\0\0")
                 for k in 0..3u64 { push_fixed(if i == 2 { D50[k] } else { xyz[(i - 3) * 3 + k] }, mut tags) }
-            } else {
+            } else if i == 6 {
                 tags.append_copy(curve)
+            } else if code is .Some(c) {
+                // For red, green and blue in their full range.
+                tags.append_copy(b"cicp\0\0\0\0")
+                for v in [c[0], c[1], 0, 1] { tags.push(v) }
             }
             end = start + tags.len()
         }
@@ -650,42 +689,6 @@ priv fn read_varint(bytes: [u8], mut at: u64) -> u64 {
     n
 }
 
-/// Undoes a [[Space]]: how much of each cone response goes into red, green and blue, and for each
-/// of those the light halfway between every two bytes.
-pub struct Unspace {
-    priv mix: [f32; 9],
-    priv halfway: [f32; 768],
-    /// The byte for light from 0 to 1 in steps of 1/4096, or one a little below it.
-    priv near: Vec<u8>,
-    /// The light of each byte, and how fast values rise with light past white, as an exponent.
-    priv light: [f32; 768],
-    priv rise: [f32; 3],
-}
-
-/// `.None` when the space gives several colors the same light, or darker light to a higher byte.
-priv fn undo_space(s: Space) -> Option<Unspace> {
-    let m = [0.0f64; 9]
-    for i in 0..9u64 { m[i] = s.mix[i].to_f64() }
-    let inverse = invert(m)?
-    let out = Unspace { mix: [0.0f32; 9], halfway: [0.0f32; 768], near: Vec.filled<u8>(3 * 4096, 0), light: s.linear, rise: [1.0; 3] }
-    for i in 0..9u64 { out.mix[i] = inverse[i].to_f32() }
-    for c in 0..3u64 {
-        for i in 0..255u64 {
-            let (low, high) = (s.linear[c * 256 + i], s.linear[c * 256 + i + 1])
-            if high < low { return .None }
-            out.halfway[c * 256 + i] = (low + high) * 0.5
-        }
-        let (white, before) = (s.linear[c * 256 + 255], s.linear[c * 256 + 254])
-        if before > 0.0 && white > before { out.rise[c] = std.f32.ln(255.0 / 254.0) / std.f32.ln(white / before) }
-        let byte: u64 = 0
-        for i in 0..4096u64 {
-            while byte < 255 && i.to_f32() / 4096.0 >= out.halfway[c * 256 + byte] { byte += 1 }
-            out.near[c * 4096 + i] = byte.to_u8()
-        }
-    }
-    .Some(out)
-}
-
 priv fn invert(m: [f64; 9]) -> Option<[f64; 9]> {
     let out = [0.0f64; 9]
     for i in 0..9u64 {
@@ -698,24 +701,4 @@ priv fn invert(m: [f64; 9]) -> Option<[f64; 9]> {
     if !(size.abs() > 0.000001) { return .None }
     for v in mut out { v /= size }
     .Some(out)
-}
-
-/// The byte for an amount of red, green or blue light.
-@inline(always)
-pub fn Unspace.byte(s: Unspace, c: u64, light: f32) -> u8 {
-    let byte = s.near[c * 4096 + std.num.clamp((light * 4096.0).to_i32(), 0, 4095).to_u64()].to_u64()
-    while byte < 255 && light >= s.halfway[c * 256 + byte] { byte += 1 }
-    byte.to_u8()
-}
-
-/// The same without rounding, as a part of 255, also for light below black or past white.
-pub fn Unspace.value(s: Unspace, c: u64, light: f32) -> f32 {
-    if light < 0.0 { return -s.value(c, -light) }
-    let white = s.light[c * 256 + 255]
-    if light >= white { return if white > 0.0 { std.f32.pow(light / white, s.rise[c]) } else { 1.0 } }
-    let byte = s.byte(c, light).to_u64()
-    while byte > 0 && s.light[c * 256 + byte] > light { byte -= 1 }
-    let (low, high) = (s.light[c * 256 + byte], s.light[c * 256 + byte + 1])
-    let part = if high > low { std.num.max((light - low) / (high - low), 0.0) } else { 0.0 }
-    (byte.to_f32() + part) / 255.0
 }

@@ -14,7 +14,7 @@ const ENCODE_FAILURES = {
 /** Statuses the decoder's functions return instead of a length. */
 const DECODE_FAILURES = {
   "-1": "the file is damaged, or isn't a JPEG XL file",
-  "-2": "the file has something this decoder can't read, such as noise or splines",
+  "-2": "the file has something this decoder can't read, or would take too long to draw",
   "-3": "the picture or its frames have more than maxPixels pixels",
 };
 

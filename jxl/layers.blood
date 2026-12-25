@@ -1,35 +1,47 @@
-/// Puts frames on top of each other. After libjxl's blending.cc, alpha.cc and stage_blending.cc.
+/// Puts frames, and parts of them, on top of each other. After libjxl's blending.cc, alpha.cc,
+/// stage_blending.cc and dec_patch_dictionary.cc.
 namespace jxl
 
-/// How the values of a layer go with those below it.
+/// How new values go with those below them.
 @derive(Copy, Eq)
 priv enum Mode {
+    /// Leaves what is below.
+    Keep,
     Replace,
     Add,
-    /// As much as the layer is opaque, with what is below showing through.
-    Over,
-    /// Adds as much as the layer is opaque.
-    AddOver,
     Multiply,
+    /// As much as the new ones are opaque, with what is below showing through.
+    Over,
+    /// The same, as if what is below was on top.
+    Under,
+    /// Adds as much as the new ones are opaque.
+    AddOver,
+    /// Adds the new ones as much as what is below is opaque, and drops the rest of that.
+    AddUnder,
 }
 
-/// What to do with the colors of a layer, or with its transparency.
+/// What to do with the colors of a layer, or with one of its other channels.
 @derive(Copy)
 priv struct Blending {
     priv mode: Mode,
     /// Which of the four stored pictures is below.
     priv below: u64,
-    /// Whether to limit what the values below get multiplied with to between 0 and 1.
+    /// Which of the channels besides color tells how opaque it is.
+    priv alpha: u64,
+    /// Whether to limit what gets multiplied with to between 0 and 1.
     priv limit: bool,
 }
 
-/// A picture as red, green, blue and alpha, from 0 to 1 but for what its frames overshoot. Colors are in
-/// steps like those of bytes, not amounts of light. Without pixels, all are 0.
+priv const REPLACE: Blending = Blending { mode: .Replace, below: 0, alpha: 0, limit: false }
+
+/// A picture as red, green, blue and its other channels, one after another. Values go from 0 to 1 but for
+/// what frames overshoot. Colors are in steps like those of bytes, not amounts of light. Without samples,
+/// all are 0.
 priv struct Canvas { priv px: Vec<f32>, priv w: u64, priv h: u64 }
 
 pub fn Canvas.empty() -> Canvas { Canvas { px: [], w: 0, h: 0 } }
 
-priv fn read_blending(alpha: bool, partial: bool, mut r: BitReader) -> Blending fails { DecodeError } {
+priv fn read_blending(extras: u64, partial: bool, mut r: BitReader) -> Blending fails { DecodeError } {
     let mode = match r.pick([(0, 0), (0, 1), (0, 2), (2, 3)]) {
         0 => Mode.Replace,
         1 => Mode.Add,
@@ -38,35 +50,110 @@ priv fn read_blending(alpha: bool, partial: bool, mut r: BitReader) -> Blending 
         4 => Mode.Multiply,
         _ => fail .Malformed,
     }
-    let see_through = alpha && (mode == .Over || mode == .AddOver)
-    // Which channel tells how opaque it is.
-    if see_through && r.pick([(0, 0), (0, 1), (0, 2), (3, 3)]) != 0 { fail .Malformed }
-    let limit = (see_through || mode == .Multiply) && r.read(1) == 1
-    let below = if mode != .Replace || partial { r.read(2) } else { 0 }
-    Blending { mode, below, limit }
+    let out = Blending { mode, below: 0, alpha: 0, limit: false }
+    let see_through = extras > 0 && (mode == .Over || mode == .AddOver)
+    if see_through {
+        out.alpha = r.pick([(0, 0), (0, 1), (0, 2), (3, 3)])
+        if out.alpha >= extras { fail .Malformed }
+    }
+    if see_through || mode == .Multiply { out.limit = r.read(1) == 1 }
+    if mode != .Replace || partial { out.below = r.read(2) }
+    out
 }
 
-/// Puts a frame on the stored picture that it goes on. Takes that one if nothing needs it after.
+/// A row of all channels: what is below, what goes on top, and the result, each as long as the others.
+priv struct Rows { priv px: Vec<f32>, priv channels: u64, priv length: u64 }
+
+priv fn rows_for(header: Header, length: u64) -> Rows {
+    let channels = 3 + header.extras.len()
+    Rows { px: Vec.filled<f32>(3 * channels * length, 0.0), channels, length }
+}
+
+/// Blends the first `n` places of a row. `ways` is for the colors, then for each other channel.
+priv fn blend(header: Header, ways: [Blending], n: u64, mut rows: Rows) {
+    let (length, side) = (rows.length, rows.channels * rows.length)
+    // The other channels first, as colors can change the one for transparency once more.
+    for i in 0..rows.channels {
+        let c = (i + 3) % rows.channels
+        let way = ways[if c < 3 { 0 } else { c - 2 }]
+        let swapped = way.mode == .Under || way.mode == .AddUnder
+        let back = (if swapped { side } else { 0 }) + c * length
+        let front = (if swapped { 0 } else { side }) + c * length
+        let to = 2 * side + c * length
+        let seen = c >= 3 || header.alpha is .Some(_)
+        let (alpha_back, alpha_front) = (back + (3 + way.alpha) * length - c * length, front + (3 + way.alpha) * length - c * length)
+        let is_alpha = c == 3 + way.alpha
+        let multiplied = way.alpha < header.extras.len() && header.extras[way.alpha].multiplied
+        for x in 0..n {
+            let (old, new) = (rows.px[back + x], rows.px[front + x])
+            rows.px[to + x] = match way.mode {
+                .Keep => old,
+                .Replace => new,
+                .Add => old + new,
+                .Multiply => old * limited(new, way.limit),
+                .AddOver | .AddUnder => if !seen { old + new } else if is_alpha { old } else { old + new * limited(rows.px[alpha_front + x], way.limit) },
+                .Over | .Under => {
+                    if !seen { new } else {
+                        let share = limited(rows.px[alpha_front + x], way.limit)
+                        let below = rows.px[alpha_back + x]
+                        let sum = 1.0 - (1.0 - share) * (1.0 - below)
+                        if is_alpha {
+                            sum
+                        } else if multiplied {
+                            new + old * (1.0 - share)
+                        } else if sum > 0.0 { (new * share + old * below * (1.0 - share)) / sum } else { 0.0 }
+                    }
+                },
+            }
+            if c == 0 && seen && (way.mode == .Over || way.mode == .Under) {
+                rows.px[2 * side + (3 + way.alpha) * length + x] = 1.0 - (1.0 - limited(rows.px[alpha_front + x], way.limit)) * (1.0 - rows.px[alpha_back + x])
+            }
+        }
+    }
+}
+
+@inline
+priv fn limited(v: f32, limit: bool) -> f32 { if limit { std.num.clamp(v, 0.0, 1.0) } else { v } }
+
+/// Puts a frame on the stored pictures that it goes on.
 priv fn put_layer(header: Header, frame: Frame, layer: Canvas, mut stored: Vec<Canvas>) -> Canvas {
     let (w, h) = (header.width, header.height)
-    let from = frame.color.below
+    let channels = 3 + header.extras.len()
+    // Takes the picture if nothing needs it after.
+    let from = frame.blendings[0].below
+    let only = for way in frame.blendings {
+        if way.below != from { break false }
+    } else { true }
     let out = if stored[from].px.len() == 0 {
-        Canvas { px: Vec.filled<f32>(4 * w * h, 0.0), w, h }
-    } else if frame.last && frame.alpha.below == from || frame.kept && frame.place == from {
+        Canvas { px: Vec.filled<f32>(channels * w * h, 0.0), w, h }
+    } else if only && (frame.last || frame.kept && frame.place == from) {
         std.mem.replace<Canvas>(mut stored[from], Canvas.empty())
     } else { Canvas { px: stored[from].px.clone(), w, h } }
-    if header.alpha && frame.alpha.below != from {
-        let other = stored[frame.alpha.below]
-        for i in 0..w * h { out.px[i * 4 + 3] = if other.px.len() == 0 { 0.0 } else { other.px[i * 4 + 3] } }
+    for i in 1..frame.blendings.len() {
+        let below = frame.blendings[i].below
+        if below == from { continue }
+        let other = stored[below]
+        for at in (2 + i) * w * h..(3 + i) * w * h { out.px[at] = if other.px.len() == 0 { 0.0 } else { other.px[at] } }
     }
 
     let (first, end) = overlap(frame.x, layer.w, w)
     let (top, bottom) = overlap(frame.y, layer.h, h)
     // It can be past the left edge, where columns are below 0.
     if first == end { return out }
+    let n = end - first
+    let rows = rows_for(header, n)
     for y in top..bottom {
-        let to = ((frame.y + y.to_i64()).to_u64() * w + (frame.x + first.to_i64()).to_u64()) * 4
-        for x in first..end { put_pixel(header.alpha, frame, layer.px, (y * layer.w + x) * 4, mut out.px, to + (x - first) * 4) }
+        let to = (frame.y + y.to_i64()).to_u64() * w + (frame.x + first.to_i64()).to_u64()
+        for c in 0..channels {
+            for x in 0..n {
+                rows.px[c * n + x] = out.px[c * w * h + to + x]
+                rows.px[(channels + c) * n + x] = layer.px[c * layer.w * layer.h + y * layer.w + first + x]
+            }
+        }
+        blend(header, frame.blendings, n, mut rows)
+        for c in 0..channels {
+            for x in 0..n { out.px[c * w * h + to + x] = rows.px[(2 * channels + c) * n + x] }
+        }
     }
     out
 }
@@ -77,40 +164,135 @@ priv fn overlap(at: i64, size: u64, limit: u64) -> (u64, u64) {
     (first.to_u64(), std.num.clamp(limit.to_i64() - at, first, size.to_i64()).to_u64())
 }
 
-@inline
-priv fn put_pixel(alpha: bool, frame: Frame, layer: [f32], from: u64, mut out: [f32], to: u64) {
-    let (opaque, below) = (layer[from + 3], out[to + 3])
-    let mode = frame.color.mode
-    let share = if !alpha { 1.0 } else if frame.color.limit { std.num.clamp(opaque, 0.0, 1.0) } else { opaque }
-    let sum = 1.0 - (1.0 - share) * (1.0 - below)
-    for c in 0..3u64 {
-        let (v, old) = (layer[from + c], out[to + c])
-        out[to + c] = match mode {
-            .Replace => v,
-            .Add => old + v,
-            .Over => if !alpha { v } else if sum > 0.0 { (v * share + old * below * (1.0 - share)) / sum } else { 0.0 },
-            .AddOver => old + v * share,
-            .Multiply => old * (if frame.color.limit { std.num.clamp(v, 0.0, 1.0) } else { v }),
+/// A rectangle to take from a stored frame, and where to put it.
+@derive(Copy)
+priv struct Patch {
+    priv from: u64,
+    priv x0: u64,
+    priv y0: u64,
+    priv w: u64,
+    priv h: u64,
+    priv x: u64,
+    priv y: u64,
+    /// The first of its blendings: for the colors, then for each other channel.
+    priv ways: u64,
+}
+
+priv struct Patches { priv list: Vec<Patch>, priv ways: Vec<Blending> }
+
+priv fn read_patches(header: Header, w: u64, h: u64, stored: Vec<Content>, mut r: BitReader) -> Patches fails { DecodeError } {
+    let book = read_codebook(10, true, mut r)?
+    let values = Values.start(book, 0, mut r)
+    let out = Patches { list: [], ways: [] }
+    let extras = header.extras.len()
+    // They may reach into the last block, past the edge.
+    let (wide, high) = (count_for(w, 8) * 8, count_for(h, 8) * 8)
+    let pixels: u64 = 0
+    for _ in 0..values.next(book, 0, mut r)? {
+        let p = Patch { from: values.next(book, 1, mut r)?.to_u64(), x0: 0, y0: 0, w: 0, h: 0, x: 0, y: 0, ways: 0 }
+        p.x0 = values.next(book, 3, mut r)?.to_u64()
+        p.y0 = values.next(book, 3, mut r)?.to_u64()
+        p.w = values.next(book, 2, mut r)?.to_u64() + 1
+        p.h = values.next(book, 2, mut r)?.to_u64() + 1
+        if p.from > 3 || stored[p.from].w == 0 { fail .Malformed }
+        let source = stored[p.from]
+        if p.x0 + p.w > source.w || p.y0 + p.h > source.h || p.w > wide || p.h > high { fail .Malformed }
+        let count = values.next(book, 7, mut r)?.to_u64() + 1
+        for i in 0..count {
+            r.check()?
+            // The first place as it is, then steps from the last one.
+            let x = values.next(book, if i == 0 { 4 } else { 6 }, mut r)?
+            let y = values.next(book, if i == 0 { 4 } else { 6 }, mut r)?
+            let to_x = if i == 0 { x.to_i64() } else { p.x.to_i64() + unpack_signed(x).to_i64() }
+            let to_y = if i == 0 { y.to_i64() } else { p.y.to_i64() + unpack_signed(y).to_i64() }
+            if to_x < 0 || to_y < 0 || to_x > (wide - p.w).to_i64() || to_y > (high - p.h).to_i64() { fail .Malformed }
+            p.x = to_x.to_u64()
+            p.y = to_y.to_u64()
+            p.ways = out.ways.len()
+            for _ in 0..extras + 1 { out.ways.push(read_patch_blending(extras, book, mut values, mut r)?) }
+            // Real ones hardly overlap. Without a limit, a small file could take forever.
+            pixels += p.w * p.h
+            if pixels > 16 * wide * high { fail .Unsupported }
+            out.list.push(p)
         }
     }
-    if !alpha { return }
-    let limited = if frame.alpha.limit { std.num.clamp(opaque, 0.0, 1.0) } else { opaque }
-    out[to + 3] = if mode == .Over { sum } else {
-        match frame.alpha.mode {
-            .Replace => opaque,
-            .Add => below + opaque,
-            .Over => 1.0 - (1.0 - limited) * (1.0 - below),
-            .AddOver => below,
-            .Multiply => below * limited,
+    values.finish()?
+    r.check()?
+    out
+}
+
+priv fn read_patch_blending(extras: u64, book: Codebook, mut values: Values, mut r: BitReader) -> Blending fails { DecodeError } {
+    let mode = match values.next(book, 5, mut r)? {
+        0 => Mode.Keep,
+        1 => Mode.Replace,
+        2 => Mode.Add,
+        3 => Mode.Multiply,
+        4 => Mode.Over,
+        5 => Mode.Under,
+        6 => Mode.AddOver,
+        7 => Mode.AddUnder,
+        _ => fail .Malformed,
+    }
+    let out = Blending { mode, below: 0, alpha: 0, limit: false }
+    let see_through = mode == .Over || mode == .Under || mode == .AddOver || mode == .AddUnder
+    if see_through && extras > 1 {
+        out.alpha = values.next(book, 8, mut r)?.to_u64()
+        if out.alpha >= extras { fail .Malformed }
+    }
+    if see_through || mode == .Multiply { out.limit = values.next(book, 9, mut r)? != 0 }
+    out
+}
+
+/// Adds the parts of other frames that a frame repeats.
+priv fn apply_patches(header: Header, stored: Vec<Content>, mut content: Content) {
+    let patches = std.mem.replace<Patches>(mut content.patches, Patches { list: [], ways: [] })
+    if patches.list.len() == 0 { return }
+    let (w, h, extras) = (content.w, content.h, header.extras.len())
+    let rows = rows_for(header, w)
+    let channels = rows.channels
+    for p in patches.list {
+        let across = std.num.min(p.w, w - std.num.min(p.x, w))
+        let ways = patches.ways[p.ways..p.ways + extras + 1]
+        // Most only touch the colors, and add to them.
+        let plain = ways[0].mode == .Add
+        for i in 0..extras { plain = plain && ways[1 + i].mode == .Keep }
+        for row in 0..std.num.min(p.h, h - std.num.min(p.y, h)) {
+            let (from_row, to_row) = (p.y0 + row, p.y + row)
+            if plain {
+                let source = stored[p.from].sheet
+                for c in 0..3u64 {
+                    let from = c * source.size + from_row * source.stride + p.x0
+                    let to = c * content.sheet.size + to_row * content.sheet.stride + p.x
+                    for x in 0..across { content.sheet.px[to + x] += source.px[from + x] }
+                }
+                continue
+            }
+            take_row(stored[p.from], p.x0, from_row, across, channels * w, mut rows)
+            take_row(content, p.x, to_row, across, 0, mut rows)
+            blend(header, ways, across, mut rows)
+            for c in 0..channels {
+                let from = (2 * channels + c) * w
+                if c < 3 {
+                    let to = c * content.sheet.size + to_row * content.sheet.stride + p.x
+                    for x in 0..across { content.sheet.px[to + x] = rows.px[from + x] }
+                } else if content.extras[c - 3].w == w {
+                    for x in 0..across { content.extras[c - 3].px[to_row * w + p.x + x] = rows.px[from + x] }
+                }
+            }
         }
     }
 }
 
-/// Rounds a finished picture to bytes.
-priv fn bytes_of(header: Header, picture: Canvas) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(picture.px.len())
-    for i in 0..picture.px.len() {
-        out.push(if i % 4 == 3 && !header.alpha { 255 } else { (std.num.clamp(picture.px[i], 0.0, 1.0) * 255.0 + 0.5).to_u8() })
+/// Copies part of a row of every channel into `rows`, from `to` on.
+priv fn take_row(content: Content, x0: u64, y: u64, n: u64, to: u64, mut rows: Rows) {
+    for c in 0..rows.channels {
+        let start = to + c * rows.length
+        if c < 3 {
+            let from = c * content.sheet.size + y * content.sheet.stride + x0
+            for x in 0..n { rows.px[start + x] = content.sheet.px[from + x] }
+        } else {
+            let extra = content.extras[c - 3]
+            for x in 0..n { rows.px[start + x] = if extra.w == content.w { extra.px[y * extra.w + x0 + x] } else { 0.0 } }
+        }
     }
-    out
 }

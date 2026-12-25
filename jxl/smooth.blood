@@ -1,5 +1,5 @@
 /// Filters for decoded pixels, one of which evens out blocks and ringing but keeps edges. After libjxl's
-/// epf.cc, stage_epf.cc, stage_gaborish.cc, stage_upsampling.cc and compressed_dc.cc.
+/// epf.cc, stage_epf.cc, stage_gaborish.cc and compressed_dc.cc.
 namespace jxl
 
 /// How far a filter pass can look, in pixels.
@@ -13,38 +13,40 @@ priv struct Sheet { priv px: Vec<f32>, priv stride: u64, priv size: u64 }
 
 /// How different two pixels have to be to stay apart, inverted, per block. The more finely a block is
 /// quantized, the less.
-priv fn edge_limits(f: Field, scale: f32) -> Vec<f32> {
+priv fn edge_limits(f: Field, scale: f32, filters: Filters) -> Vec<f32> {
     let out: Vec<f32> = []
     for i in 0..f.strengths.len() {
-        let sigma = 0.46 / (scale * f.strengths[i].to_f32() * -1.1715729) * (f.softness[i].to_f32() / 7.0)
+        let sigma = filters.reach / (scale * f.strengths[i].to_f32() * -1.1715729) * filters.softness[f.softness[i].to_u64()]
         out.push(1.0 / std.num.min(sigma, -0.0001))
     }
     out
 }
 
 /// Filters a picture of `w` by `h` pixels in place, up to three times.
-priv fn smooth(limits: Vec<f32>, times: u32, w: u64, h: u64, mut s: Sheet) {
+priv fn smooth(limits: Vec<f32>, filters: Filters, w: u64, h: u64, mut s: Sheet) {
+    let times = filters.smooth
     if times == 0 { return }
     let cross: [(i64, i64); 5] = [(0, 0), (0, -1), (-1, 0), (1, 0), (0, 1)]
     if times == 3 {
         let near: [(i64, i64); 12] = [
             (0, -2), (-1, -1), (0, -1), (1, -1), (-2, 0), (-1, 0), (1, 0), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2),
         ]
-        smooth_once(limits, near, cross, 0.9 * 1.65, w, h, mut s)
+        smooth_once(limits, near, cross, filters.first * 1.65, filters, w, h, mut s)
     }
-    smooth_once(limits, cross[1..], cross, 1.65, w, h, mut s)
-    if times >= 2 { smooth_once(limits, cross[1..], cross[..1], 6.5 * 1.65, w, h, mut s) }
+    smooth_once(limits, cross[1..], cross, 1.65, filters, w, h, mut s)
+    if times >= 2 { smooth_once(limits, cross[1..], cross[..1], filters.last * 1.65, filters, w, h, mut s) }
 }
 
 /// Averages each pixel with those at the steps `near`, as (x, y). How much each counts depends on
 /// how alike the pixels at the steps `compared` from both are, the first of which is no step at all.
-priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)], scale: f32, w: u64, h: u64, mut s: Sheet) {
+priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)], scale: f32, filters: Filters, w: u64, h: u64, mut s: Sheet) {
     let (stride, plane) = (s.stride, s.size)
     // The rows around the current one as they were, with room on both sides.
     let wide = stride + 16
     let rows = Vec.filled<f32>(3 * WINDOW_ROWS * wide, 0.0)
     for y in 0..std.num.min(REACH, h) { keep_row(s, w, y, mut rows) }
-    let middle = [scale * 2.0 / 3.0, scale, scale, scale, scale, scale, scale, scale * 2.0 / 3.0]
+    let edge = scale * filters.border
+    let middle = [edge, scale, scale, scale, scale, scale, scale, edge]
     // Where in the window the current row's first pixel is, moved by each step: those of `compared`
     // first, then of `near`, then of both together.
     let at = Vec.filled<u64>(compared.len() + near.len() * (1 + compared.len()), 0)
@@ -58,7 +60,7 @@ priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
                 at[compared.len() + near.len() + n * compared.len() + k] = place((dx + compared[k].0, dy + compared[k].1), y, h, wide)
             }
         }
-        let border = if y % 8 == 0 || y % 8 == 7 { splat(scale * 2.0 / 3.0) } else { std.simd.f32x8.from_array(middle) }
+        let border = if y % 8 == 0 || y % 8 == 7 { splat(edge) } else { std.simd.f32x8.from_array(middle) }
         for bx in 0..count_for(w, 8) {
             let limit = limits[y / 8 * (stride / 8) + bx]
             // Too finely quantized to need it.
@@ -77,7 +79,7 @@ priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
                         let there = std.simd.f32x8.load_slice(rows, from + at[compared.len() + near.len() + n * compared.len() + k])
                         difference = difference + std.simd.f32x8.abs(here - there)
                     }
-                    apart = apart + difference * splat(CHANNEL_SCALES[c])
+                    apart = apart + difference * splat(filters.scales[c])
                 }
                 let weight = std.simd.f32x8.max(apart * strength + splat(1.0), splat(0.0))
                 total = total + weight
@@ -95,9 +97,6 @@ priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
 priv fn place(step: (i64, i64), y: u64, h: u64, wide: u64) -> u64 {
     ((mirrored(y.to_i64() + step.1, h) % WINDOW_ROWS * wide + 8).to_i64() + step.0).to_u64()
 }
-
-/// How much differences in X, Y and B count.
-priv const CHANNEL_SCALES: [f32; 3] = [40.0, 5.0, 3.5]
 
 /// Copies row `y` of every plane into the window, and mirrors its ends.
 priv fn keep_row(s: Sheet, w: u64, y: u64, mut rows: Vec<f32>) {
@@ -122,9 +121,11 @@ priv fn mirrored(i: i64, n: u64) -> u64 {
 }
 
 /// Averages each pixel a little with those around it, which undoes what an encoder did to sharpen them.
-priv fn soften(w: u64, h: u64, mut s: Sheet) {
+priv fn soften(kernel: [f32; 6], w: u64, h: u64, mut s: Sheet) {
     let wide = s.stride + 16
     for c in 0..3u64 {
+        let (side, corner) = (splat(kernel[c * 2]), splat(kernel[c * 2 + 1]))
+        let all = splat(1.0 / (1.0 + 4.0 * (kernel[c * 2] + kernel[c * 2 + 1])))
         // The rows above, at and below the current one, as they were.
         let rows = Vec.filled<f32>(3 * wide, 0.0)
         for i in [2u64, 0] { copy_row(s.px, c * s.size, w, mut rows, i * wide + 8) }
@@ -138,7 +139,7 @@ priv fn soften(w: u64, h: u64, mut s: Sheet) {
                     std.simd.f32x8.load_slice(rows, here + x - 1) + std.simd.f32x8.load_slice(rows, here + x + 1)
                 let corners = std.simd.f32x8.load_slice(rows, above + x - 1) + std.simd.f32x8.load_slice(rows, above + x + 1) +
                     std.simd.f32x8.load_slice(rows, below + x - 1) + std.simd.f32x8.load_slice(rows, below + x + 1)
-                let sum = (middle + sides * splat(0.115169525) + corners * splat(0.061248593)) * splat(0.58627903)
+                let sum = (middle + sides * side + corners * corner) * all
                 std.simd.f32x8.store_slice(sum, mut s.px, c * s.size + y * s.stride + x)
             }
         }
@@ -165,51 +166,6 @@ priv fn smooth_means(steps: [f32; 3], mut f: Field) {
             for c in 0..3u64 {
                 let at = c * blocks + y * w + x
                 f.means[at] = old[at] + (smoothed[c] - old[at]) * share
-            }
-        }
-    }
-}
-
-/// How the 25 pixels around one count for its top left quarter, for those pairs of rows and columns that
-/// aren't the same as an earlier one's.
-priv const ENLARGING: [f32; 15] = [
-    -0.017162, -0.03452303, -0.04022174, -0.02921014, -0.00624645,
-    0.14111091, 0.28896755, 0.00278718, -0.01610267, 0.5666155,
-    0.03777607, -0.01986694, -0.03144731, -0.01185068, -0.00213539,
-]
-
-/// Makes `w` by `h` samples from `from` on twice as wide and high, and adds them to `out`.
-priv fn enlarge(px: [f32], from: u64, stride: u64, w: u64, h: u64, mut out: Vec<f32>) {
-    let wide = w + 24
-    let rows = Vec.filled<f32>(5 * wide, 0.0)
-    for y in 0..4u64 { copy_row(px, from + mirrored(y.to_i64() - 2, h) * stride, w, mut rows, y * wide + 8) }
-    let kernel = [splat(0.0); 25]
-    for i in 0..25u64 {
-        let (low, high) = (std.num.min(i % 5, i / 5), std.num.max(i % 5, i / 5))
-        kernel[i] = splat(ENLARGING[low * (11 - low) / 2 + high - low])
-    }
-    let start = out.len()
-    out.append_copy(Vec.filled<f32>(4 * w * h, 0.0))
-    for y in 0..h {
-        copy_row(px, from + mirrored(y.to_i64() + 2, h) * stride, w, mut rows, (y + 4) % 5 * wide + 8)
-        for i in 0..count_for(w, 8) {
-            let least = splat(std.f32.MAX)
-            let most = splat(-std.f32.MAX)
-            let sums = [splat(0.0); 4]
-            for k in 0..25u64 {
-                let v = std.simd.f32x8.load_slice(rows, (y + k / 5) % 5 * wide + 8 + i * 8 + k % 5 - 2)
-                least = std.simd.f32x8.min(least, v)
-                most = std.simd.f32x8.max(most, v)
-                let (row, column) = (k / 5, k % 5)
-                sums[0] = sums[0] + v * kernel[k]
-                sums[1] = sums[1] + v * kernel[row * 5 + 4 - column]
-                sums[2] = sums[2] + v * kernel[(4 - row) * 5 + column]
-                sums[3] = sums[3] + v * kernel[24 - k]
-            }
-            for q in 0..4u64 {
-                let v = std.simd.f32x8.max(std.simd.f32x8.min(sums[q], most), least).to_array()
-                let to = start + (y * 2 + q / 2) * 2 * w + q % 2
-                for x in 0..std.num.min(8u64, w - i * 8) { out[to + (i * 8 + x) * 2] = v[x] }
             }
         }
     }

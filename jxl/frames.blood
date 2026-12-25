@@ -1,13 +1,13 @@
 /// Reads frames: their headers, their groups, and those that hold parts to repeat. After libjxl's
-/// frame_header.cc, dec_frame.cc, dec_modular.cc and dec_patch_dictionary.cc.
+/// frame_header.cc, dec_frame.cc, and dec_modular.cc.
 namespace jxl
 
 /// What a frame is for.
 @derive(Copy, Eq)
 priv enum Role {
     Picture,
-    /// The means of the blocks of the next frame.
-    Means,
+    /// The means of the blocks of a later frame. 1 is for pictures, 2 for the means of means, and so on.
+    Means(u64),
     /// Parts for later frames to repeat, kept in one of four places.
     Parts(u64),
 }
@@ -21,21 +21,27 @@ priv struct Frame {
     /// How much wider and higher to make it, and its size then.
     priv larger: u64,
     priv shown: (u64, u64),
+    /// The same for each channel besides color.
+    priv extras_larger: Vec<u64>,
     /// Where in the picture it goes, and how. Without layers, it is the whole picture.
     priv layered: bool,
     priv x: i64,
     priv y: i64,
-    priv color: Blending,
-    priv alpha: Blending,
+    /// For the colors, then for each other channel.
+    priv blendings: Vec<Blending>,
     priv last: bool,
     /// Whether to keep the picture so far for later frames, and where.
     priv kept: bool,
     priv place: u64,
+    /// Whether it is kept with the colors of the file, for its parts, instead of as it is shown.
+    priv early: bool,
     /// How long to show the picture so far. The next frame goes on top at once if this is 0.
     priv ticks: u64,
-    /// Whether parts of stored frames get added.
+    /// Whether parts of stored frames get added, and lines, and grain.
     priv patches: bool,
-    /// Whether the frame before has the means of the blocks, and else whether to even them out.
+    priv splines: bool,
+    priv grain: bool,
+    /// Whether a frame before has the means of the blocks, and else whether to even them out.
     priv means_apart: bool,
     priv even_out: bool,
     /// The side of a group.
@@ -65,10 +71,21 @@ priv struct Pass {
 /// What to do to pixels once they are decoded.
 @derive(Copy)
 priv struct Filters {
+    /// Whether to blur a little, and how much a neighbor at the side and one at the corner count, for X, Y
+    /// and B.
     priv soften: bool,
+    priv kernel: [f32; 6],
     /// How many times to filter edges, and how strongly if there are no blocks to tell.
     priv smooth: u32,
     priv sigma: f32,
+    /// What the softness of a block means, how much differences in X, Y and B count, how strong the filter
+    /// is, also the first and the last time, and at the edges of blocks.
+    priv softness: [f32; 8],
+    priv scales: [f32; 3],
+    priv reach: f32,
+    priv first: f32,
+    priv last: f32,
+    priv border: f32,
 }
 
 priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> Frame fails { DecodeError } {
@@ -77,29 +94,28 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
     let kind = if usual { 0 } else { r.read(2) }
     if kind == 3 { kind = 0 } // like others, but not to be shown before it is whole
     let whole = !usual && r.read(1) == 1
-    r.need(whole || kind == 0)?
-    let flags = if usual { 0 } else { r.pick([(0, 0), (4, 1), (8, 17), (0, 1 << 32)]) }
-    // Not noise, splines, or what comes after them.
-    r.need(flags & ~162u64 == 0)?
+    let flags = if usual { 0 } else { r.read_long() }
+    r.need(flags & ~179u64 == 0)?
     let out = Frame {
         role: .Picture, whole, width: header.width, height: header.height, larger: 1, shown: (header.width, header.height),
-        layered: false, x: 0, y: 0, last: true, kept: false, place: 0, ticks: 0,
-        color: Blending { mode: .Replace, below: 0, limit: false }, alpha: Blending { mode: .Replace, below: 0, limit: false },
-        patches: flags & 2 != 0, means_apart: flags & 32 != 0, even_out: flags & 160 == 0,
+        extras_larger: [], layered: false, x: 0, y: 0, last: true, kept: false, place: 0, early: false, ticks: 0,
+        blendings: Vec.filled<Blending>(1 + header.extras.len(), REPLACE), patches: flags & 2 != 0, splines: flags & 16 != 0,
+        grain: flags & 1 != 0, means_apart: flags & 32 != 0, even_out: flags & 160 == 0,
         side: GROUP, x_scale: if header.lossy { 3 } else { 2 }, b_scale: 2, ycc: false, thin: false, thinned: [(0, 0); 3], unit: (8, 8),
-        passes: [Pass { most: 2, least: 0, late_bits: 0 }], filters: Filters { soften: true, smooth: 2, sigma: 1.0 },
+        passes: [Pass { most: 2, least: 0, late_bits: 0 }], filters: usual_filters(),
     }
+    for e in header.extras { out.extras_larger.push(1u64 << e.halvings) }
     if usual { return out }
-    r.need(!(if whole { out.means_apart } else { out.patches && !header.lossy }))?
     if !header.lossy {
         out.ycc = r.read(1) == 1
-        r.need(!(whole && out.ycc))?
         if out.ycc && !out.means_apart { read_thinning(mut out, mut r) }
     }
     if !out.means_apart {
         out.larger = 1u64 << r.read(2)
-        let alpha_larger = if header.alpha { 1u64 << r.read(2) } else { out.larger }
-        r.need(alpha_larger == out.larger && (out.larger == 1 || out.larger == 2 && header.lossy && kind == 0))?
+        for n in mut out.extras_larger {
+            n <<= r.read(2)
+            if n < out.larger || n > 8 { fail .Malformed }
+        }
     }
     if whole {
         out.side = 128u64 << r.read(2)
@@ -110,10 +126,9 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
     if kind != 2 { out.passes = read_passes(mut r)? }
     let partial = false
     if kind == 1 {
-        r.expect(2, 0)? // for blocks, not for the means of means
-        out.role = .Means
-        out.width = count_for(header.width, 8)
-        out.height = count_for(header.height, 8)
+        let level = r.read(2) + 1
+        out.role = .Means(level)
+        out.shown = (count_for(header.width, 1u64 << 3 * level), count_for(header.height, 1u64 << 3 * level))
     } else if r.read(1) == 1 {
         // Its own size, and where it goes in the picture.
         let ranges: [(u64, u64); 4] = [(8, 0), (11, 256), (14, 2304), (30, 18_688)]
@@ -122,18 +137,20 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
             out.x = unpack_signed(r.pick(ranges).to_u32()).to_i64()
             out.y = unpack_signed(r.pick(ranges).to_u32()).to_i64()
         }
-        out.width = r.pick(ranges)
-        out.height = r.pick(ranges)
-        if out.width == 0 || out.height == 0 { fail .Malformed }
-        if out.width > max_pixels / out.height { fail .TooLarge }
-        let (right, bottom) = (out.x + out.width.to_i64(), out.y + out.height.to_i64())
+        let (w, h) = (r.pick(ranges), r.pick(ranges))
+        if w == 0 || h == 0 { fail .Malformed }
+        if w > max_pixels / h || w * h * header.extras.len() / 8 > max_pixels { fail .TooLarge }
+        let (right, bottom) = (out.x + w.to_i64(), out.y + h.to_i64())
         partial = out.x > 0 || out.y > 0 || right < header.width.to_i64() || bottom < header.height.to_i64()
-        out.shown = (out.width, out.height)
+        out.shown = (w, h)
     }
+    out.width = count_for(out.shown.0, out.larger)
+    out.height = count_for(out.shown.1, out.larger)
     if kind == 0 {
-        out.color = read_blending(header.alpha, partial, mut r)?
-        if header.alpha { out.alpha = read_blending(true, partial, mut r)? }
-        out.layered = out.layered || out.color.mode != .Replace || out.alpha.mode != .Replace
+        for way in mut out.blendings {
+            way = read_blending(header.extras.len(), partial, mut r)?
+            out.layered = out.layered || way.mode != .Replace
+        }
         if header.clock is .Some(clock) {
             out.ticks = r.pick([(0, 0), (0, 1), (8, 0), (32, 0)])
             if clock.coded { let _ = r.read(32) }
@@ -142,17 +159,15 @@ priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> 
         if !out.last {
             out.place = r.read(2)
             out.kept = out.ticks == 0 || out.place != 0
-            if out.kept && out.color.mode == .Replace && !partial { r.expect(1, 0)? } // not stored as X, Y and B
+            if out.kept && out.blendings[0].mode == .Replace && !partial { out.early = r.read(1) == 1 }
         }
-        out.width = count_for(out.width, out.larger)
-        out.height = count_for(out.height, out.larger)
     }
     if kind == 2 {
         out.role = .Parts(r.read(2))
-        r.expect(1, 1)? // stored with the colors of the file
+        out.early = r.read(1) == 1
+        if !out.early && (out.shown.0 < header.width || out.shown.1 < header.height) { fail .Malformed }
     }
     out.filters = read_filters(whole, mut r)?
-    r.need(!whole || header.lossy || !out.filters.soften && out.filters.smooth == 0)?
     out
 }
 
@@ -202,27 +217,63 @@ priv fn read_passes(mut r: BitReader) -> Vec<Pass> fails { DecodeError } {
     out
 }
 
+/// What a frame has if it doesn't say.
+priv fn usual_filters() -> Filters {
+    let out = Filters {
+        soften: true, kernel: [0.115169525, 0.061248593, 0.115169525, 0.061248593, 0.115169525, 0.061248593], smooth: 2, sigma: 1.0,
+        softness: [0.0; 8], scales: [40.0, 5.0, 3.5], reach: 0.46, first: 0.9, last: 6.5, border: 0.6666667,
+    }
+    for i in 0..8u64 { out.softness[i] = i.to_f32() / 7.0 }
+    out
+}
+
 /// Reads the last fields of a frame header.
 priv fn read_filters(whole: bool, mut r: BitReader) -> Filters fails { DecodeError } {
-    for _ in 0..r.pick([(0, 0), (4, 0), (5, 16), (10, 48)]) { let _ = r.read(8) } // its name
-    let out = Filters { soften: true, smooth: 2, sigma: 1.0 }
+    skip_name(mut r)
+    let out = usual_filters()
     if r.read(1) == 0 {
         out.soften = r.read(1) == 1
-        if out.soften { r.expect(1, 0)? } // default weights
+        if out.soften && r.read(1) == 1 {
+            for i in 0..6u64 { out.kernel[i] = read_half(mut r)? }
+            for c in 0..3u64 {
+                if (1.0 + 4.0 * (out.kernel[c * 2] + out.kernel[c * 2 + 1])).abs() < 1.0e-8 { fail .Malformed }
+            }
+        }
         out.smooth = r.read(2).to_u32()
         if out.smooth > 0 {
-            if !whole { r.expect(1, 0)? } // default sharpness
-            r.expect(1, 0)? // default weights
-            r.expect(1, 0)? // default sigma
+            if !whole && r.read(1) == 1 {
+                for i in 0..8u64 { out.softness[i] = read_half(mut r)? }
+            }
+            if r.read(1) == 1 {
+                for i in 0..3u64 { out.scales[i] = read_half(mut r)? }
+                let _ = r.read(32) // two numbers that nothing uses
+            }
+            if r.read(1) == 1 {
+                if !whole { out.reach = read_half(mut r)? }
+                out.first = read_half(mut r)?
+                out.last = read_half(mut r)?
+                out.border = read_half(mut r)?
+            }
             if whole {
                 out.sigma = read_half(mut r)?
                 if out.sigma < 1e-8 { fail .Malformed }
             }
         }
-        r.expect(2, 0)? // no loop filter extensions
+        skip_extensions(mut r)?
     }
-    r.expect(2, 0)? // no frame extensions
+    skip_extensions(mut r)?
     out
+}
+
+/// Moves past a preview.
+priv fn skip_preview(header: Header, max_pixels: u64, mut r: BitReader) fails { DecodeError } {
+    let .Some((width, height)) = header.preview else { return }
+    let small = Header {
+        width, height, orientation: 1, lossy: header.lossy, gray: header.gray, depth: header.depth, extras: header.extras.clone(),
+        alpha: header.alpha, meaning: srgb_meaning(), icc: [], clock: header.clock, preview: .None, brightness: header.brightness, mix: header.mix,
+        biases: header.biases, restored: header.restored, enlarging: [[], [], []],
+    }
+    let _ = read_sections(section_count(read_frame_header(small, max_pixels, mut r)?), mut r)?
 }
 
 /// Counts the pictures that an animation shows.
@@ -231,7 +282,7 @@ priv fn count_shown(header: Header, max_pixels: u64, mut r: BitReader) -> u32 fa
     loop {
         let frame = read_frame_header(header, max_pixels, mut r)?
         let _ = read_sections(section_count(frame), mut r)?
-        if frame.role != .Picture { continue }
+        if !(frame.role is .Picture) { continue }
         if frame.last || frame.ticks > 0 { shown += 1 }
         if frame.last { return shown }
     }
@@ -298,20 +349,33 @@ priv fn read_order(book: Codebook, mut values: Values, kept: u64, move left: Vec
 
 priv fn order_context(n: u64) -> u64 { if n == 0 { 0 } else { std.num.min(floor_log2(n.to_u32()).to_u64() + 1, 7) } }
 
+/// Fractions of a channel, row by row.
+priv struct Shade { priv px: Vec<f32>, priv w: u64, priv h: u64 }
+
 /// What a frame holds.
 priv struct Content {
-    /// Whole numbers: one or three channels of color if the frame has them, and one of transparency.
-    priv channels: Vec<Channel>,
-    /// X, Y and B of a lossy frame, and limits for [[smooth]].
+    /// Its size, which is 0 if there is none.
+    priv w: u64,
+    priv h: u64,
+    /// X, Y and B of a lossy file, and otherwise Cb, Y and Cr or red, green and blue. And limits for [[smooth]].
     priv sheet: Sheet,
     priv limits: Vec<f32>,
-    priv patches: Vec<Patch>,
-    /// What 1 stands for in channels of X, Y and B.
-    priv steps: [f32; 3],
+    /// The other channels.
+    priv extras: Vec<Shade>,
+    priv patches: Patches,
+    /// Lines, how much finer than usual they are, and how strong grain is.
+    priv splines: Vec<Spline>,
+    priv finer: i32,
+    priv grain: [f32; 8],
+    /// How much of Y to add to X and to B in those.
+    priv base: [f32; 2],
 }
 
 pub fn Content.empty() -> Content {
-    Content { channels: [], sheet: Sheet { px: [], stride: 0, size: 0 }, limits: [], patches: [], steps: [0.0; 3] }
+    Content {
+        w: 0, h: 0, sheet: Sheet { px: [], stride: 0, size: 0 }, limits: [], extras: [], patches: Patches { list: [], ways: [] },
+        splines: [], finer: 0, grain: [0.0; 8], base: [0.0, 1.0],
+    }
 }
 
 /// Reads a frame. `stored` holds those kept for their parts, and `means` those of the blocks if they came
@@ -325,9 +389,21 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     let sections = read_sections(section_count(frame), mut r)?
     let one = sections.len() == 1
 
-    let patches: Vec<Patch> = if frame.patches { read_patches(header, w, h, stored, mut sections[0])? } else { [] }
+    let out = Content.empty()
+    out.w = w
+    out.h = h
+    if frame.patches { out.patches = read_patches(header, w, h, stored, mut sections[0])? }
+    if frame.splines {
+        let (splines, finer) = read_splines(w * h, mut sections[0])?
+        out.splines = move splines
+        out.finer = finer
+    }
+    if frame.grain {
+        for i in 0..8u64 { out.grain[i] = sections[0].read(10).to_f32() / 1024.0 }
+    }
     let steps = read_mean_steps(mut sections[0])?
     let scales: Option<Scales> = if frame.whole { .None } else { .Some(read_scales(steps, mut sections[0])?) }
+    if scales is .Some(s) { out.base = s.base }
     let field = Field.new(0, 0)
     if !frame.whole {
         let (across, down) = frame.unit
@@ -338,10 +414,19 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
         }
     }
     let colors: u64 = if header.gray && !header.lossy && !frame.ycc { 1 } else { 3 }
-    let extra: u64 = if header.alpha { 1 } else { 0 }
+    let extra = header.extras.len()
     let shared: Option<Tree> = if sections[0].read(1) == 1 { .Some(read_tree(w * h * (colors + extra) / 16, mut sections[0])?) } else { .None }
-    let set = Set { channels: [], palettes: 0, bits: header.bits, changes: [], tuning: USUAL_TUNING }
-    for _ in 0..(if frame.whole { colors } else { 0 }) + extra { set.channels.push(Channel { w, h, across: 0, down: 0, px: [] }) }
+    let set = Set { channels: [], palettes: 0, bits: header.depth.bits, changes: [], tuning: USUAL_TUNING }
+    if frame.whole {
+        for c in 0..colors {
+            let (across, down) = frame.thinned[c]
+            set.channels.push(Channel { w: count_for(w, 1u64 << across), h: count_for(h, 1u64 << down), across: across.to_i32(), down: down.to_i32(), px: [] })
+        }
+    }
+    for larger in frame.extras_larger {
+        let halvings = (larger / frame.larger).trailing_zeros().to_i32()
+        set.channels.push(Channel { w: count_for(frame.shown.0, larger), h: count_for(frame.shown.1, larger), across: halvings, down: halvings, px: [] })
+    }
     // Small channels come whole, and groups hold squares of the others.
     let small = read_set(mut set, side, 0, shared, mut sections[0])?
     for c in mut set.channels {
@@ -359,26 +444,26 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     let limits: Vec<f32> = []
     if scales is .Some(s) {
         if frame.even_out {
-            if frame.thin { fail .Unsupported }
-            smooth_means(s.means, mut field)
+            // Only one that isn't thinned out can be.
+            if !frame.thin { smooth_means(s.means, mut field) }
         }
         let coder = read_coder(frame, field, s.contexts, groups, shared, 1 + 3 * dc_groups, mut sections[if one { 0 } else { 1 + dc_groups }])?
         sheet.px = Vec.filled<f32>(3 * sheet.size, 0.0)
-        let room = Room.new()
+        let room = Room.new(field)
         for i in 0..groups {
             let readers: Vec<BitReader> = []
             for n in 0..frame.passes.len() {
                 let section = if one { 0 } else { 2 + dc_groups + groups * n + i }
                 readers.push(std.mem.replace<BitReader>(mut sections[section], BitReader.new([])))
             }
-            read_group(frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut room, mut readers, mut sheet.px)?
+            read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut room, mut readers, mut sheet.px)?
             for n in 0..frame.passes.len() {
                 // Transparency follows.
                 let section = if one { 0 } else { 2 + dc_groups + groups * n + i }
                 sections[section] = std.mem.replace<BitReader>(mut readers[n], BitReader.new([]))
             }
         }
-        limits = edge_limits(field, s.scale)
+        limits = edge_limits(field, s.scale, frame.filters)
     }
     for pass in 0..frame.passes.len() {
         let p = frame.passes[pass]
@@ -388,7 +473,20 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
             read_squares(mut set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, shared, mut sections[section])?
         }
     }
-    Content { channels: undo_changes(move set)?, sheet: move sheet, limits: move limits, patches: move patches, steps }
+    let channels = undo_changes(move set)?
+    if frame.whole {
+        sheet = sheet_of(header, frame, channels, steps)
+        limits = Vec.filled<f32>(sheet.size / 64, -1.1715729 / frame.filters.sigma)
+    }
+    out.sheet = move sheet
+    out.limits = move limits
+    for i in 0..extra {
+        let c = channels[channels.len() - extra + i]
+        let px = Vec.filled<f32>(c.px.len(), 0.0)
+        to_fractions(c.px, 0, c.px.len(), header.extras[i].depth, mut px, 0)
+        out.extras.push(Shade { px: move px, w: c.w, h: c.h })
+    }
+    out
 }
 
 /// Reads one group: of each channel from `first` on, the part in the square of the picture at `x`, `y`,
@@ -419,101 +517,20 @@ priv fn read_squares(mut set: Set, first: u64, x: u64, y: u64, side: u64, most: 
     }
 }
 
-/// A rectangle to take from a stored frame, and where to put it.
-@derive(Copy)
-priv struct Patch {
-    priv from: u64,
-    priv x0: u64,
-    priv y0: u64,
-    priv w: u64,
-    priv h: u64,
-    priv x: u64,
-    priv y: u64,
-    /// What to do with color and with transparency: nothing, replace what is there, or add to it.
-    priv color: u32,
-    priv alpha: u32,
-}
-
-priv fn read_patches(header: Header, w: u64, h: u64, stored: Vec<Content>, mut r: BitReader) -> Vec<Patch> fails { DecodeError } {
-    let book = read_codebook(10, true, mut r)?
-    let values = Values.start(book, 0, mut r)
-    let out: Vec<Patch> = []
-    // They may reach into the last block, past the edge.
-    let (wide, high) = (count_for(w, 8) * 8, count_for(h, 8) * 8)
-    let pixels: u64 = 0
-    for _ in 0..values.next(book, 0, mut r)? {
-        let p = Patch { from: values.next(book, 1, mut r)?.to_u64(), x0: 0, y0: 0, w: 0, h: 0, x: 0, y: 0, color: 0, alpha: 0 }
-        p.x0 = values.next(book, 3, mut r)?.to_u64()
-        p.y0 = values.next(book, 3, mut r)?.to_u64()
-        p.w = values.next(book, 2, mut r)?.to_u64() + 1
-        p.h = values.next(book, 2, mut r)?.to_u64() + 1
-        if p.from > 3 || stored[p.from].channels.len() == 0 { fail .Malformed }
-        let source = stored[p.from].channels[0]
-        if p.x0 + p.w > source.w || p.y0 + p.h > source.h || p.w > wide || p.h > high { fail .Malformed }
-        let count = values.next(book, 7, mut r)?.to_u64() + 1
-        for i in 0..count {
-            r.check()?
-            // The first place as it is, then steps from the last one.
-            let x = values.next(book, if i == 0 { 4 } else { 6 }, mut r)?
-            let y = values.next(book, if i == 0 { 4 } else { 6 }, mut r)?
-            let to_x = if i == 0 { x.to_i64() } else { p.x.to_i64() + unpack_signed(x).to_i64() }
-            let to_y = if i == 0 { y.to_i64() } else { p.y.to_i64() + unpack_signed(y).to_i64() }
-            if to_x < 0 || to_y < 0 || to_x > (wide - p.w).to_i64() || to_y > (high - p.h).to_i64() { fail .Malformed }
-            p.x = to_x.to_u64()
-            p.y = to_y.to_u64()
-            p.color = values.next(book, 5, mut r)?
-            if header.alpha { p.alpha = values.next(book, 5, mut r)? }
-            if p.color > 2 || p.alpha > 2 { fail .Unsupported }
-            // Real ones hardly overlap. Without a limit, a small file could take forever.
-            pixels += p.w * p.h
-            if pixels > 16 * wide * high { fail .Unsupported }
-            out.push(p)
-        }
-    }
-    values.finish()?
-    r.check()?
-    out
-}
-
-/// Adds the parts of other frames that a frame repeats.
-priv fn apply_patches(header: Header, frame: Frame, stored: Vec<Content>, mut content: Content) {
-    let (w, h) = (frame.width, frame.height)
-    let patches = std.mem.replace<Vec<Patch>>(mut content.patches, [])
-    for p in patches {
-        let across = std.num.min(p.w, w - std.num.min(p.x, w))
-        for row in 0..std.num.min(p.h, h - std.num.min(p.y, h)) {
-            for c in 0..content.channels.len() {
-                // The colors of a lossy frame are elsewhere.
-                let clear = header.alpha && c + 1 == content.channels.len()
-                let how = if clear { p.alpha } else if header.lossy { 0 } else { p.color }
-                if how == 0 { continue }
-                // Colors come first, also in frames that have only transparency as whole numbers.
-                let all = stored[p.from].channels
-                let source = all[if clear { all.len() - 1 } else { c }]
-                for col in 0..across {
-                    let v = source.px[(p.y0 + row) * source.w + p.x0 + col]
-                    let to = (p.y + row) * w + p.x + col
-                    content.channels[c].px[to] = if how == 1 { v } else { content.channels[c].px[to].wrapping_add(v) }
-                }
-            }
-            if !header.lossy || p.color == 0 { continue }
-            let source = stored[p.from].sheet
-            for c in 0..3u64 {
-                for col in 0..across {
-                    let v = source.px[c * source.size + (p.y0 + row) * source.stride + p.x0 + col]
-                    let to = c * content.sheet.size + (p.y + row) * content.sheet.stride + p.x + col
-                    content.sheet.px[to] = if p.color == 1 { v } else { content.sheet.px[to] + v }
-                }
-            }
-        }
-    }
-}
-
-/// X, Y and B from whole numbers: Y, X and what B has more than Y. Covers whole blocks.
-priv fn sheet_of(channels: Vec<Channel>, steps: [f32; 3], w: u64, h: u64) -> Sheet {
-    let (stride, rows) = (count_for(w, 8) * 8, count_for(h, 8) * 8)
+/// The colors of a frame coded as whole numbers. Covers whole blocks.
+priv fn sheet_of(header: Header, frame: Frame, channels: Vec<Channel>, steps: [f32; 3]) -> Sheet {
+    let (stride, rows) = (count_for(frame.width, 8) * 8, count_for(frame.height, 8) * 8)
     let out = Sheet { px: Vec.filled<f32>(3 * stride * rows, 0.0), stride, size: stride * rows }
-    for i in 0..w * h {
+    if !header.lossy {
+        for c in 0..3u64 {
+            let from = channels[if header.gray && !frame.ycc { 0 } else { c }]
+            for y in 0..from.h { to_fractions(from.px, y * from.w, from.w, header.depth, mut out.px, c * out.size + y * stride) }
+        }
+        return out
+    }
+    // Y, X and what B has more than Y.
+    let w = frame.width
+    for i in 0..w * frame.height {
         let to = i / w * stride + i % w
         let y = channels[0].px[i].to_f32()
         out.px[to] = channels[1].px[i].to_f32() * steps[0]
@@ -522,3 +539,36 @@ priv fn sheet_of(channels: Vec<Channel>, steps: [f32; 3], w: u64, h: u64) -> She
     }
     out
 }
+
+/// Turns `n` whole numbers of a file into fractions, mostly from 0 to 1.
+priv fn to_fractions(px: [i32], from: u64, n: u64, depth: Depth, mut out: [f32], to: u64) {
+    if depth.exponent == 0 {
+        let unit = 1.0 / ((1u64 << depth.bits) - 1).to_f64()
+        if depth.bits > 22 {
+            for i in 0..n { out[to + i] = (px[from + i].to_f64() * unit).to_f32() }
+        } else {
+            let small = unit.to_f32()
+            for i in 0..n { out[to + i] = px[from + i].to_f32() * small }
+        }
+        return
+    }
+    // The bits of a number with a sign, an exponent and a mantissa.
+    let mantissa_bits = depth.bits - depth.exponent - 1
+    let bias = (1i32 << (depth.exponent - 1).to_i32()) - 1
+    let one = (1u32 << mantissa_bits).to_f32()
+    for i in 0..n {
+        let bits = px[from + i].to_u32()
+        let exponent = (bits >> mantissa_bits & ((1u32 << depth.exponent) - 1)).to_i32()
+        let mantissa = (bits & ((1u32 << mantissa_bits) - 1)).to_f32() / one
+        // Nothing sensible can be done with infinity, or what isn't a number.
+        let size = if exponent == (1i32 << depth.exponent.to_i32()) - 1 {
+            if mantissa == 0.0 { std.f32.MAX } else { 0.0 }
+        } else if exponent == 0 {
+            mantissa * power_of_two(1 - bias)
+        } else { (1.0 + mantissa) * power_of_two(exponent - bias) }
+        out[to + i] = if bits >> (depth.bits - 1) & 1 == 1 { -size } else { size }
+    }
+}
+
+@inline
+priv fn power_of_two(n: i32) -> f32 { if n < -126 { 0.0 } else { std.f32.from_bits((n + 127).to_u32() << 23) } }

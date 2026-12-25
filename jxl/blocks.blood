@@ -1,4 +1,4 @@
-/// Every way the format can transform a square of up to 64 pixels, for the decoder. Those the encoder
+/// Every way the format can transform a square of up to 256 pixels, for the decoder. Those the encoder
 /// uses are in transform.blood. After libjxl's ac_strategy.cc, dec_transforms-inl.h and
 /// quant_weights.cc.
 namespace jxl
@@ -15,18 +15,17 @@ pub struct Block {
     priv table: u64,
 }
 
-priv const BLOCKS: [(u64, u64, u64, u64); 21] = [
+priv const BLOCKS: [(u64, u64, u64, u64); 27] = [
     (1, 1, 0, 0), (1, 1, 1, 1), (1, 1, 1, 2), (1, 1, 1, 3), (2, 2, 2, 4), (4, 4, 3, 5), (1, 2, 4, 6),
     (2, 1, 4, 6), (1, 4, 5, 7), (4, 1, 5, 7), (2, 4, 6, 8), (4, 2, 6, 8), (1, 1, 1, 9), (1, 1, 1, 9),
     (1, 1, 1, 10), (1, 1, 1, 10), (1, 1, 1, 10), (1, 1, 1, 10), (8, 8, 7, 11), (4, 8, 8, 12), (8, 4, 8, 12),
+    (16, 16, 9, 13), (8, 16, 10, 14), (16, 8, 10, 14), (32, 32, 11, 15), (16, 32, 12, 16), (32, 16, 12, 16),
 ]
-priv const ORDERS: u64 = 9
+priv const ORDERS: u64 = 13
 /// A transform of each class.
-priv const OF_CLASS: [u64; 9] = [0, 1, 4, 5, 6, 8, 10, 18, 19]
+priv const OF_CLASS: [u64; 13] = [0, 1, 4, 5, 6, 8, 10, 18, 19, 21, 22, 24, 25]
 /// And of each table.
-priv const OF_TABLE: [u64; 13] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 18, 19]
-/// The most coefficients one has.
-priv const MOST: u64 = 4096
+priv const OF_TABLE: [u64; 17] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 18, 19, 21, 22, 24, 25]
 
 @inline
 pub fn Block.of(code: u64) -> Block {
@@ -61,33 +60,59 @@ priv fn natural_order(class: u64) -> Vec<u64> {
     out
 }
 
-/// The quantization steps of a table's coefficients, for X, then Y, then B.
+/// The quantization steps of a table's coefficients unless a file has its own, for X, then Y, then B.
 priv fn steps_of(table: u64) -> Vec<f32> {
     let b = Block.of(OF_TABLE[table])
-    let (w, h) = (b.long() * 8, b.short() * 8)
-    let out: Vec<f32> = []
     if table == 1 || table == 2 {
         // The encoder has these too.
         let all = weights()
         let from = weights_at(if table == 1 { .Pixels } else { .Pairs }, 0)
+        let out: Vec<f32> = []
         for i in 0..192u64 { out.push(all.steps[from + i]) }
         return out
     }
-    for c in 0..3u64 {
-        for y in 0..h {
-            for x in 0..w {
-                let fineness = if table == 3 {
-                    band(3, c, how_far(x / 2, 4, y / 2, 4))
-                } else if table == 9 {
-                    band(9, c, how_far(x, 8, y / 2, 4))
-                } else if table == 10 {
-                    corner_fineness(c, x, y)
-                } else { band(table, c, how_far(x, w, y, h)) }
-                out.push(1.0 / fineness)
-            }
-        }
+    if table == 3 { return quarter_steps(usual_bands(3), [1.0; 6]) }
+    if table == 9 { return half_steps(usual_bands(9), [1.0; 3]) }
+    if table == 10 { return corner_steps(usual_bands(9), usual_bands(3), usual_bands(10), CORNER_FINENESS) }
+    band_steps(usual_bands(table), b.long() * 8, b.short() * 8)
+}
+
+/// How fine coefficients are at a few frequencies from the lowest to the highest one, for X, then Y, then B.
+priv struct Bands { priv count: u64, priv fineness: [f32; 48] }
+
+/// Bands whose fineness is `values`, 16 for each channel: the lowest, then how much finer or coarser each
+/// is than the one before.
+priv fn bands_from(values: [f32; 48], count: u64) -> Option<Bands> {
+    let out = Bands { count, fineness: values }
+    for i in 0..48u64 {
+        if i % 16 >= count { continue }
+        let change = values[i]
+        if i % 16 > 0 { out.fineness[i] = out.fineness[i - 1] * (if change > 0.0 { 1.0 + change } else { 1.0 / (1.0 - change) }) }
+        if !(out.fineness[i] >= LEAST_FINENESS) { return .None }
     }
-    out
+    .Some(out)
+}
+/// Steps have to stay between this and one over it.
+priv const LEAST_FINENESS: f32 = 1.0e-8
+
+priv fn usual_bands(table: u64) -> Bands {
+    // Those above 64 pixels only differ in the first number.
+    let shape: u64 = if table < 13 { table } else if table % 2 == 1 { 11 } else { 12 }
+    let values = [0.0f32; 48]
+    for i in 0..24u64 { values[i / 8 * 16 + i % 8] = BANDS[shape * 24 + i] }
+    if table >= 13 {
+        for c in 0..3u64 { values[c * 16] = LARGE_FINENESS[(table - 13) * 3 + c] }
+    }
+    bands_from(values, BAND_COUNTS[shape]) ?? Bands { count: 1, fineness: [1.0; 48] }
+}
+
+/// The fineness of channel `c` some way along the bands, from 0 to less than 1.
+pub fn Bands.at(b: Bands, c: u64, along: f32) -> f32 {
+    if b.count == 1 { return b.fineness[c * 16] }
+    let at = along * (b.count - 1).to_f32()
+    let i = std.num.min(at.to_u64(), b.count - 2)
+    let (low, high) = (b.fineness[c * 16 + i], b.fineness[c * 16 + i + 1])
+    low * std.f32.pow(high / low, at - i.to_f32())
 }
 
 /// How far a frequency is from the lowest one, from 0 to 1.
@@ -96,15 +121,32 @@ priv fn how_far(x: u64, w: u64, y: u64, h: u64) -> f32 {
     std.f32.sqrt(dx * dx + dy * dy) / 1.4142146
 }
 
-/// The fineness of channel `c` some way along the bands of a table.
-priv fn band(table: u64, c: u64, along: f32) -> f32 {
-    let from = table * 24 + c * 8
-    let at = along * (BAND_COUNTS[table] - 1).to_f32()
-    let out = BANDS[from]
-    for i in 1..BAND_COUNTS[table] {
-        let part = std.num.clamp(at - (i - 1).to_f32(), 0.0, 1.0)
-        let change = BANDS[from + i]
-        if change != 0.0 && part > 0.0 { out *= std.f32.pow(if change > 0.0 { 1.0 + change } else { 1.0 / (1.0 - change) }, part) }
+priv fn band_steps(b: Bands, w: u64, h: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(3 * w * h)
+    for c in 0..3u64 {
+        for i in 0..w * h { out.push(1.0 / b.at(c, how_far(i % w, w, i / w, h))) }
+    }
+    out
+}
+
+/// For four 4x4 squares. The coefficients for how their means differ are `coarser`, two for each channel.
+priv fn quarter_steps(b: Bands, coarser: [f32; 6]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..192u64 {
+        let (c, x, y) = (i / 64, i % 8, i / 8 % 8)
+        let step = 1.0 / b.at(c, how_far(x / 2, 4, y / 2, 4))
+        out.push(if x + y > 0 && x < 2 && y < 2 { step * coarser[c * 2 + (if x == y { 1 } else { 0 })] } else { step })
+    }
+    out
+}
+
+/// For two halves of 8x4.
+priv fn half_steps(b: Bands, coarser: [f32; 3]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..192u64 {
+        let (c, x, y) = (i / 64, i % 8, i / 8 % 8)
+        let step = 1.0 / b.at(c, how_far(x, 8, y / 2, 4))
+        out.push(if x == 0 && y == 1 { step * coarser[c] } else { step })
     }
     out
 }
@@ -114,43 +156,65 @@ priv const CORNER_FREQUENCIES: [f32; 16] = [
     0.0, 0.0, 0.85177789, 5.3777844, 0.0, 0.0, 4.7347479, 5.4492454,
     1.6598270, 4.0, 7.2757491, 10.423228, 2.6629323, 7.6306578, 8.9623886, 12.971662,
 ]
-/// Fineness per channel: of the first coefficient of the 4x4 square, of the 4x8 one, and of the first
+/// Fineness per channel: of the first coefficient of the 4x8 rectangle, of the 4x4 square, and of the first
 /// three patterns.
-priv const CORNER_FINENESS: [f32; 9] = [3072.0, 3072.0, 256.0, 1024.0, 1024.0, 50.0, 384.0, 384.0, 12.0]
+priv const CORNER_FINENESS: [f32; 15] = [
+    3072.0, 3072.0, 256.0, 256.0, 256.0, 1024.0, 1024.0, 50.0, 50.0, 50.0, 384.0, 384.0, 12.0, 12.0, 12.0,
+]
 
 /// The three parts are interleaved: the corner's patterns in even columns of even rows, a 4x4 square in
 /// odd columns, and 4x8 in odd rows.
-priv fn corner_fineness(c: u64, x: u64, y: u64) -> f32 {
-    if y % 2 == 1 { return if x == 0 && y == 1 { CORNER_FINENESS[c * 3 + 1] } else { band(9, c, how_far(x, 8, y / 2, 4)) } }
-    if x % 2 == 1 { return if x == 1 && y == 0 { CORNER_FINENESS[c * 3] } else { band(3, c, how_far(x / 2, 4, y / 2, 4)) } }
-    if x == 0 && y == 0 { return 1.0 }
-    if x < 4 && y < 4 { return CORNER_FINENESS[c * 3 + 2] }
-    band(10, c, (CORNER_FREQUENCIES[y / 2 * 4 + x / 2] - 0.85177789) / 12.119885)
+priv fn corner_steps(half: Bands, square: Bands, corner: Bands, first: [f32; 15]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..192u64 {
+        let (c, x, y) = (i / 64, i % 8, i / 8 % 8)
+        let fineness = if x + y == 0 {
+            1.0
+        } else if x + y == 1 {
+            first[c * 5 + x]
+        } else if y % 2 == 1 {
+            half.at(c, how_far(x, 8, y / 2, 4))
+        } else if x % 2 == 1 {
+            square.at(c, how_far(x / 2, 4, y / 2, 4))
+        } else if x < 4 && y < 4 {
+            first[c * 5 + 2 + (if x == y { 2 } else { x / 2 })]
+        } else { corner.at(c, (CORNER_FREQUENCIES[y / 2 * 4 + x / 2] - 0.85177789) / 12.119885) }
+        out.push(1.0 / fineness)
+    }
+    out
 }
 
-/// What frequencies lose when 8 pixels become one, for 8 blocks in a row.
-priv const MEAN_LOSS: [f32; 8] = [1.0, 1.0063535, 1.0257601, 1.0593017, 1.1089374, 1.1777765, 1.2705594, 1.3944898]
+/// What frequencies lose when 8 pixels become one, for 32 blocks in a row.
+priv const MEAN_LOSS: [f32; 32] = [
+    1.0, 1.00039543, 1.00158305, 1.00356684, 1.0063535, 1.00995244, 1.01437591, 1.01963907,
+    1.0257601, 1.03276037, 1.04066459, 1.04950102, 1.05930173, 1.07010282, 1.08194477, 1.09487283,
+    1.10893735, 1.12419435, 1.140706, 1.15854124, 1.17777654, 1.19849667, 1.22079568, 1.24477792,
+    1.27055937, 1.29826901, 1.32805056, 1.36006439, 1.39448984, 1.43152789, 1.47140432, 1.51437344,
+]
 
-/// How to get the lowest frequencies of a transform from the means of 1, 2, 4 or 8 blocks in a row: for
-/// each frequency, how much each mean counts. The rows for `n` blocks start at `n * 8`.
-priv fn mean_shares() -> [f32; 128] {
-    let out = mean_waves()
-    for n in [1u64, 2, 4, 8] {
+/// How to get the lowest frequencies of a transform from the means of 1, 2, 4 up to 32 blocks in a row:
+/// for each frequency, how much each mean counts. The rows for `n` blocks start at `n * 32`. Leaves out
+/// more than `most` blocks.
+priv fn mean_shares(most: u64) -> [f32; 2048] {
+    let out = mean_waves(most)
+    for n in [1u64, 2, 4, 8, 16, 32] {
+        if n > most { break }
         for k in 0..n {
-            for i in 0..n { out[(n + k) * 8 + i] *= MEAN_LOSS[k * 8 / n] * MEAN_LOSS[k * 8 / n] / n.to_f32() }
+            for i in 0..n { out[(n + k) * 32 + i] *= MEAN_LOSS[k * 32 / n] * MEAN_LOSS[k * 32 / n] / n.to_f32() }
         }
     }
     out
 }
 
 /// The way back: how much each frequency counts for each mean.
-priv fn mean_waves() -> [f32; 128] {
-    let out = [0.0f32; 128]
-    for n in [1u64, 2, 4, 8] {
+priv fn mean_waves(most: u64) -> [f32; 2048] {
+    let out = [0.0f32; 2048]
+    for n in [1u64, 2, 4, 8, 16, 32] {
+        if n > most { break }
         for k in 0..n {
             for i in 0..n {
                 let wave = std.f32.cos(((2 * i + 1) * k).to_f32() * 3.1415927 / (2 * n).to_f32())
-                out[(n + k) * 8 + i] = (if k == 0 { 1.0 } else { 1.4142135 * wave }) / MEAN_LOSS[k * 8 / n]
+                out[(n + k) * 32 + i] = (if k == 0 { 1.0 } else { 1.4142135 * wave }) / MEAN_LOSS[k * 32 / n]
             }
         }
     }
@@ -159,20 +223,22 @@ priv fn mean_waves() -> [f32; 128] {
 
 /// Fills in the lowest frequencies of a transform from the means of its blocks, the first of which is
 /// at `at`.
-priv fn put_means(b: Block, shares: [f32; 128], means: [f32], at: u64, stride: u64, mut coeffs: [f32]) {
+priv fn put_means(b: Block, shares: [f32; 2048], means: [f32], at: u64, stride: u64, mut coeffs: [f32]) {
     if b.across * b.down == 1 {
         coeffs[0] = means[at]
         return
     }
     let side = b.long() * 8
-    for v in 0..b.down {
-        for u in 0..b.across {
+    let column = [0.0f32; 32]
+    for u in 0..b.across {
+        for y in 0..b.down {
             let sum: f32 = 0.0
-            for y in 0..b.down {
-                let row: f32 = 0.0
-                for x in 0..b.across { row += means[at + y * stride + x] * shares[(b.across + u) * 8 + x] }
-                sum += row * shares[(b.down + v) * 8 + y]
-            }
+            for x in 0..b.across { sum += means[at + y * stride + x] * shares[(b.across + u) * 32 + x] }
+            column[y] = sum
+        }
+        for v in 0..b.down {
+            let sum: f32 = 0.0
+            for y in 0..b.down { sum += column[y] * shares[(b.down + v) * 32 + y] }
             coeffs[if b.down >= b.across { u * side + v } else { v * side + u }] = sum
         }
     }
@@ -245,10 +311,10 @@ priv fn undo_corner(right: bool, bottom: bool, coeffs: [f32], mut px: [f32], at:
     for y in 0..4u64 { std.simd.f32x8.store_slice(wide[y], mut px, at + (if bottom { y } else { y + 4 }) * stride) }
 }
 
-/// A DCT with sides of 8 to 64.
+/// A DCT with sides of 8 to 256.
 priv fn undo_large(b: Block, coeffs: [f32], mut space: [f32], mut px: [f32], at: u64, stride: u64) {
     let (w, h) = (b.across * 8, b.down * 8)
-    let v = [splat(0.0); 64]
+    let v = [splat(0.0); 256]
     // Along the width first. Coefficients are transposed if they are at least as high as wide.
     for row in 0..b.down {
         for i in 0..b.across {
@@ -270,10 +336,38 @@ priv fn undo_large(b: Block, coeffs: [f32], mut space: [f32], mut px: [f32], at:
     }
 }
 
-/// One over twice the cosine of odd multiples of a quarter turn over 32, then over 64.
+/// One over twice the cosine of odd multiples of a quarter turn over 32, and the same for others.
 priv const WC32: [f32; 16] = [
     0.500602998, 0.50547096, 0.51544731, 0.531042591, 0.553103896, 0.582934968, 0.622504123, 0.674808341,
     0.744536271, 0.839349645, 0.972568238, 1.16943993, 1.48416462, 2.05778101, 3.40760842, 10.1900081,
+]
+priv const WC128: [f32; 64] = [
+    0.500037652, 0.500339037, 0.500942718, 0.501850517, 0.503065191, 0.504590443, 0.506430955, 0.508592421,
+    0.511081593, 0.51390633, 0.517075663, 0.520599866, 0.52449054, 0.528760709, 0.533424933, 0.538499435,
+    0.544002246, 0.549953374, 0.556374993, 0.563291665, 0.570730588, 0.578721885, 0.587298937, 0.596498763,
+    0.606362462, 0.616935726, 0.628269432, 0.640420338, 0.653451895, 0.667435201, 0.682450126, 0.698586651,
+    0.715946455, 0.734644824, 0.754812939, 0.776600658, 0.800179896, 0.825748774, 0.853536751, 0.883811005,
+    0.916884446, 0.953125874, 0.992972961, 1.03694904, 1.08568506, 1.13994868, 1.20068326, 1.26906117,
+    1.34655763, 1.43505509, 1.5369941, 1.65559652, 1.79520522, 1.96181785, 2.16395782, 2.41416,
+    2.73164503, 3.14746219, 3.71524274, 4.53629094, 5.82768838, 8.1538486, 13.5842903, 40.7446881,
+]
+priv const WC256: [f32; 128] = [
+    0.500009413, 0.500084723, 0.500235402, 0.500461562, 0.500763373, 0.501141065, 0.501594922, 0.502125288,
+    0.502732567, 0.503417222, 0.504179775, 0.505020811, 0.505940978, 0.506940987, 0.508021614, 0.509183704,
+    0.510428167, 0.511755985, 0.513168213, 0.514665978, 0.516250484, 0.517923015, 0.519684936, 0.521537694,
+    0.523482828, 0.525521963, 0.52765682, 0.529889218, 0.532221077, 0.534654423, 0.537191393, 0.539834238,
+    0.542585331, 0.545447171, 0.548422389, 0.551513754, 0.55472418, 0.558056735, 0.561514646, 0.565101311,
+    0.568820302, 0.572675382, 0.576670509, 0.580809853, 0.585097801, 0.589538976, 0.594138248, 0.598900748,
+    0.603831884, 0.608937363, 0.614223201, 0.61969575, 0.625361718, 0.631228189, 0.637302652, 0.643593028,
+    0.650107698, 0.656855535, 0.663845942, 0.671088887, 0.678594946, 0.686375349, 0.694442026, 0.702807665,
+    0.711485769, 0.720490724, 0.729837863, 0.739543553, 0.749625275, 0.760101722, 0.770992902, 0.782320257,
+    0.794106789, 0.806377203, 0.819158067, 0.832477991, 0.846367818, 0.860860854, 0.875993109, 0.891803579,
+    0.908334559, 0.925631999, 0.943745903, 0.962730785, 0.982646188, 1.00355728, 1.02553551, 1.04865941,
+    1.07301549, 1.09869926, 1.12581641, 1.15448427, 1.18483336, 1.2170094, 1.25117548, 1.28751481,
+    1.32623388, 1.36756626, 1.41177723, 1.4591693, 1.51008903, 1.56493528, 1.62416951, 1.68832855,
+    1.75804061, 1.83404561, 1.91722116, 2.00861611, 2.10949453, 2.22139378, 2.34620266, 2.48626791,
+    2.64454188, 2.8247914, 3.03189945, 3.27231159, 3.55471533, 3.89110779, 4.29853753, 4.80207601,
+    5.44016622, 6.27490841, 7.41356676, 9.05875145, 11.6446273, 16.3000231, 27.1639777, 81.4878422,
 ]
 priv const WC64: [f32; 32] = [
     0.500150636, 0.501358452, 0.503788726, 0.507471172, 0.512451479, 0.518792713, 0.526577315, 0.535909817,
@@ -283,7 +377,7 @@ priv const WC64: [f32; 32] = [
 ]
 
 /// Undoes a DCT of the first `n` vectors.
-priv fn undo_dct(n: u64, mut v: [simd<f32, 8>; 64]) {
+priv fn undo_dct(n: u64, mut v: [simd<f32, 8>]) {
     if n <= 16 {
         let first = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]
         if n == 8 {
@@ -298,9 +392,19 @@ priv fn undo_dct(n: u64, mut v: [simd<f32, 8>; 64]) {
         }
         return
     }
+    if n <= 64 {
+        let (even, odd) = ([splat(0.0); 32], [splat(0.0); 32])
+        if n == 32 { undo_halves_of(n, WC32, mut even, mut odd, mut v) } else { undo_halves_of(n, WC64, mut even, mut odd, mut v) }
+    } else {
+        let (even, odd) = ([splat(0.0); 128], [splat(0.0); 128])
+        if n == 128 { undo_halves_of(n, WC128, mut even, mut odd, mut v) } else { undo_halves_of(n, WC256, mut even, mut odd, mut v) }
+    }
+}
+
+/// Makes a DCT from two of half its size.
+@inline(always)
+priv fn undo_halves_of(n: u64, shares: [f32], mut even: [simd<f32, 8>], mut odd: [simd<f32, 8>], mut v: [simd<f32, 8>]) {
     let half = n / 2
-    let even = [splat(0.0); 64]
-    let odd = [splat(0.0); 64]
     for i in 0..half {
         even[i] = v[2 * i]
         odd[i] = if i == 0 { v[1] * splat(1.4142135) } else { v[2 * i - 1] + v[2 * i + 1] }
@@ -308,7 +412,7 @@ priv fn undo_dct(n: u64, mut v: [simd<f32, 8>; 64]) {
     undo_dct(half, mut even)
     undo_dct(half, mut odd)
     for i in 0..half {
-        let o = odd[i] * splat(if n == 32 { WC32[i] } else { WC64[i] })
+        let o = odd[i] * splat(shares[i])
         v[i] = even[i] + o
         v[n - 1 - i] = even[i] - o
     }

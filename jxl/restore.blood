@@ -211,7 +211,6 @@ priv fn read_field(frame: Frame, shared: Option<Tree>, stream: u64, bx: u64, by:
             let strength = std.num.clamp(fields[2].px[count + next], 0, 255) + 1
             next += 1
             if code < 0 || code > 26 { fail .Malformed }
-            if code.to_u64() >= BLOCKS.len() { fail .Unsupported }
             let b = Block.of(code.to_u64())
             // All of its blocks have to be in the same group, and free.
             if x + b.across > std.num.min(bx + w, (x / SIDE + 1) * SIDE) || y + b.down > std.num.min(by + h, (y / SIDE + 1) * SIDE) { fail .Malformed }
@@ -257,15 +256,14 @@ priv fn read_coder(frame: Frame, f: Field, contexts: Contexts, groups: u64, shar
             used_tables |= 1u64 << Block.of(code).table
         }
     }
-    for table in 0..17u64 {
+    for table in 0..OF_TABLE.len() {
         let own: Option<Vec<f32>> = if own_steps { read_steps(table, shared, first_stream + table, mut r)? } else { .None }
-        if table < OF_TABLE.len() { out.steps.push(own ?? (if used_tables >> table & 1 == 1 { steps_of(table) } else { [] })) }
+        out.steps.push(own ?? (if used_tables >> table & 1 == 1 { steps_of(table) } else { [] }))
     }
 
     out.sets = r.read(ceil_log2(groups)) + 1
     for _ in 0..frame.passes.len() {
         let listed = r.pick([(0, 0x5f), (0, 0x13), (0, 0), (13, 0)])
-        r.need(listed >> ORDERS == 0)?
         let orders: Vec<Vec<u64>> = []
         for class in 0..ORDERS {
             let usual = if (listed | used_classes) >> class & 1 == 1 { natural_order(class) } else { [] }
@@ -286,22 +284,92 @@ priv fn read_coder(frame: Frame, f: Field, contexts: Contexts, groups: u64, shar
     out
 }
 
-/// Reads the steps of a table if they aren't the usual ones. Of the ways to describe them, only the one
-/// for JPEG files is known here, which lists them.
+/// Reads the steps of a table if they aren't the usual ones. Most ways to describe them give a few numbers
+/// for one kind of transform. The last, which JPEG files need, lists them all.
 priv fn read_steps(table: u64, shared: Option<Tree>, stream: u64, mut r: BitReader) -> Option<Vec<f32>> fails { DecodeError } {
     let how = r.read(3)
     if how == 0 { return .None }
-    r.need(how == 7 && (table < 4 || table == 9 || table == 10))?
-    let unit = read_half(mut r)?
-    if unit < 1.0e-8 { fail .Malformed }
-    let out: Vec<f32> = []
-    for p in read_planes([(8, 8), (8, 8), (8, 8)], 8, stream, shared, mut r)? {
-        for v in p.px {
-            if v <= 0 { fail .Malformed }
-            out.push(v.to_f32() * unit)
-        }
+    let b = Block.of(OF_TABLE[table])
+    let (w, h) = (b.long() * 8, b.short() * 8)
+    if how < 6 && w * h > 64 { fail .Malformed }
+    let out: Vec<f32> = match how {
+        1 => {
+            let own = [0.0f32; 9]
+            read_finenesses(9, mut r, mut own)?
+            let steps: Vec<f32> = []
+            for i in 0..192u64 { steps.push(1.0 / own[i / 64 * 3 + pixel_kind(i % 8, i / 8 % 8)]) }
+            steps
+        },
+        2 => {
+            let own = [0.0f32; 18]
+            read_finenesses(18, mut r, mut own)?
+            let steps: Vec<f32> = []
+            for i in 0..192u64 { steps.push(1.0 / own[i / 64 * 6 + pair_kind(i % 8, i / 8 % 8)]) }
+            steps
+        },
+        3 => {
+            let coarser = [0.0f32; 6]
+            for i in 0..6u64 { coarser[i] = read_factor(mut r)? }
+            quarter_steps(read_bands(mut r)?, coarser)
+        },
+        4 => {
+            let coarser = [0.0f32; 3]
+            for i in 0..3u64 { coarser[i] = read_factor(mut r)? }
+            half_steps(read_bands(mut r)?, coarser)
+        },
+        5 => {
+            let first = [0.0f32; 15]
+            let values = [0.0f32; 48]
+            for c in 0..3u64 {
+                for i in 0..5u64 { first[c * 5 + i] = read_half(mut r)? * 64.0 }
+                for i in 0..4u64 { values[c * 16 + i] = read_half(mut r)? }
+                values[c * 16] *= 64.0
+            }
+            let half = read_bands(mut r)?
+            let square = read_bands(mut r)?
+            let .Some(corner) = bands_from(values, 4) else { fail .Malformed }
+            corner_steps(half, square, corner, first)
+        },
+        6 => band_steps(read_bands(mut r)?, w, h),
+        _ => {
+            let unit = read_half(mut r)?
+            if unit < 1.0e-8 { fail .Malformed }
+            let steps: Vec<f32> = []
+            for p in read_planes([(h, w), (h, w), (h, w)], 8, stream, shared, mut r)? {
+                for v in p.px {
+                    if v <= 0 { fail .Malformed }
+                    steps.push(v.to_f32() * unit)
+                }
+            }
+            steps
+        },
+    }
+    for step in out {
+        if !(step > LEAST_FINENESS && step <= 1.0 / LEAST_FINENESS) { fail .Malformed }
     }
     .Some(out)
+}
+
+/// A number that can't be close to 0.
+priv fn read_factor(mut r: BitReader) -> f32 fails { DecodeError } {
+    let v = read_half(mut r)?
+    if v.abs() < 1.0e-8 { fail .Malformed }
+    v
+}
+
+priv fn read_finenesses(n: u64, mut r: BitReader, mut out: [f32]) fails { DecodeError } {
+    for i in 0..n { out[i] = read_factor(mut r)? * 64.0 }
+}
+
+priv fn read_bands(mut r: BitReader) -> Bands fails { DecodeError } {
+    let count = r.read(4) + 1
+    let values = [0.0f32; 48]
+    for c in 0..3u64 {
+        for i in 0..count { values[c * 16 + i] = read_half(mut r)? }
+        values[c * 16] *= 64.0
+    }
+    let .Some(out) = bands_from(values, count) else { fail .Malformed }
+    out
 }
 
 /// Reads one channel of a block, adding `unit` times each value to `q`. Undoes [[code_block]], and
@@ -330,15 +398,24 @@ priv fn read_block(order: [u64], first: u64, contexts: u64, context: u64, guess:
 }
 
 /// What reading groups needs room for.
-priv struct Room { priv coeffs: [Vec<f32>; 3], priv space: Vec<f32>, priv shares: [f32; 128] }
+priv struct Room { priv coeffs: [Vec<f32>; 3], priv space: Vec<f32>, priv shares: [f32; 2048] }
 
-pub fn Room.new() -> Room {
-    Room { coeffs: [Vec.filled<f32>(MOST, 0.0), Vec.filled<f32>(MOST, 0.0), Vec.filled<f32>(MOST, 0.0)], space: Vec.filled<f32>(MOST, 0.0), shares: mean_shares() }
+/// Room for the largest transform that a frame has.
+pub fn Room.new(f: Field) -> Room {
+    let (blocks, long) = (1u64, 1u64)
+    for code in 0..BLOCKS.len() {
+        if f.used >> code.to_u32() & 1 == 0 { continue }
+        let b = Block.of(code)
+        blocks = std.num.max(blocks, b.across * b.down)
+        long = std.num.max(long, b.long())
+    }
+    let none = Vec.filled<f32>(blocks * 64, 0.0)
+    Room { coeffs: [none.clone(), none.clone(), none.clone()], space: move none, shares: mean_shares(long) }
 }
 
 /// Reads one group, whose first block is at `bx`, `by`, and draws it in `px`: X, then Y, then B, for
 /// all blocks of the picture. There is a reader per pass.
-priv fn read_group(frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut room: Room, mut readers: Vec<BitReader>, mut px: Vec<f32>) fails { DecodeError } {
+priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut room: Room, mut readers: Vec<BitReader>, mut px: Vec<f32>) fails { DecodeError } {
     let passes = coder.passes.len()
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros: Vec<[u32; 3072]> = []
@@ -389,7 +466,7 @@ priv fn read_group(frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by:
                 let luma = splat(0.0)
                 for c in [1u64, 0, 2] {
                     let steps = std.simd.f32x8.load_slice(coder.steps[b.table], c * size + i * 8) * splat(step / boosts[c])
-                    let v = restored8(std.simd.f32x8.load_slice(room.coeffs[c], i * 8), RESTORED_ONE[c]) * steps + luma * from_y[c]
+                    let v = restored8(std.simd.f32x8.load_slice(room.coeffs[c], i * 8), header.restored[c], header.restored[3]) * steps + luma * from_y[c]
                     if c == 1 { luma = v }
                     std.simd.f32x8.store_slice(v, mut room.coeffs[c], i * 8)
                 }
@@ -409,9 +486,9 @@ priv fn read_group(frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by:
 
 /// [[restored]] for eight values.
 @inline
-priv fn restored8(q: simd<f32, 8>, one: f32) -> simd<f32, 8> {
+priv fn restored8(q: simd<f32, 8>, one: f32, off: f32) -> simd<f32, 8> {
     let size = std.simd.f32x8.abs(q)
-    let large = q - splat(0.145) / q
+    let large = q - splat(off) / q
     let small = std.simd.f32x8.select(size < splat(0.5), splat(0.0), q * splat(one))
     std.simd.f32x8.select(size < splat(1.5), small, large)
 }
