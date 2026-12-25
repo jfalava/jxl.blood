@@ -141,6 +141,31 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } 
 }
 
 /**
+ * Decodes what is there of a JPEG XL file that is still loading. Returns `null` when that isn't enough to show
+ * anything, which for small files lasts until the end.
+ *
+ * Parts without detail yet are blurred, or clear in lossless files. Each call starts over, so leave some time
+ * between them, and use `decode` for the whole file. A damaged file can look like one that isn't all there.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Uint8Array} bytes The first bytes of the file.
+ * @param {{ maxPixels?: number }} [options] As for `decode`.
+ * @returns {{ width: number, height: number, rgba: Uint8ClampedArray, icc: Uint8Array } | null}
+ */
+export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {}) {
+  const { wasm, alloc, input } = start(module, bytes);
+  if (wasm.jxl_probe(input, bytes.length, maxPixels, alloc(20), 5) === -1) return null;
+  const { width, height, profile, profileSize } = probe(wasm, alloc, input, bytes.length, maxPixels);
+  const size = width * height * 4;
+  const output = alloc(size);
+  const kept = wasm.jxl_decode_part(input, bytes.length, maxPixels, output, size, profile, profileSize);
+  if (kept === -4) return null;
+  checked(kept, DECODE_FAILURES);
+  const { buffer } = wasm.memory;
+  return { width, height, rgba: new Uint8ClampedArray(buffer, output, size).slice(), icc: new Uint8Array(buffer, profile, kept).slice() };
+}
+
+/**
  * Decodes all frames of an animation. A still picture has one, to show for 0 milliseconds.
  *
  * Play the frames `loops` times, or forever if that is 0. The rest is as for `decode`.

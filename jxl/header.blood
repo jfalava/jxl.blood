@@ -69,12 +69,12 @@ priv fn shown_size(h: Header) -> (u32, u32) {
     if h.orientation >= 5 { (h.height.to_u32(), h.width.to_u32()) } else { (h.width.to_u32(), h.height.to_u32()) }
 }
 
-/// Reads up to where the first frame starts.
-priv fn open(file: [u8], max_pixels: u64) -> (Header, BitReader) fails { DecodeError } {
+/// Reads up to where the first frame starts. `partial` files can end anywhere.
+priv fn open(file: [u8], max_pixels: u64, partial: bool) -> (Header, BitReader) fails { DecodeError } {
     let boxed = has(file, 0, b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
     if !boxed && !has(file, 0, b"\xff\x0a") { fail .Malformed }
     let r = if boxed {
-        let stream = unbox(file)?
+        let stream = unbox(file, partial)?
         if !has(stream, 0, b"\xff\x0a") { fail .Malformed }
         BitReader.new(stream)
     } else { BitReader.new(file) }
@@ -84,7 +84,7 @@ priv fn open(file: [u8], max_pixels: u64) -> (Header, BitReader) fails { DecodeE
 }
 
 /// The codestream in a container file: one box of it, or several parts in order.
-priv fn unbox(file: [u8]) -> Vec<u8> fails { DecodeError } {
+priv fn unbox(file: [u8], partial: bool) -> Vec<u8> fails { DecodeError } {
     let out: Vec<u8> = []
     let at: u64 = 0
     while at + 8 <= file.len() {
@@ -98,6 +98,7 @@ priv fn unbox(file: [u8]) -> Vec<u8> fails { DecodeError } {
             start += 8
         }
         let end = if size == 0 { file.len() } else { at + size }
+        if partial { end = std.num.max(std.num.min(end, file.len()), start) }
         if end < start || end > file.len() { fail .Malformed }
         if has(file, at + 4, b"jxlc") { return file[start..end].to_vec() }
         if has(file, at + 4, b"jxlp") {

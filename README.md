@@ -63,6 +63,20 @@ const { rgba, width, height } = decode(module, new Uint8Array(await (await fetch
 context.putImageData(new ImageData(rgba, width, height), 0, 0);
 ```
 
+`decodePart` shows what there is of a file that is still loading, or `null` if that isn't enough. The whole
+picture is there early, blurred at first.
+
+```js
+const received = [];
+for await (const bytes of (await fetch("photo.jxl")).body) {
+  received.push(bytes);
+  const shown = decodePart(module, new Uint8Array(await new Blob(received).arrayBuffer()));
+  if (shown) context.putImageData(new ImageData(shown.rgba, shown.width, shown.height), 0, 0);
+}
+```
+
+Each call decodes from the start, so with a fast connection leave out most of them.
+
 `decode` also returns `icc`, the color profile. A canvas ignores it, so colors outside sRGB look off
 there. With `{ bits: 16 }` as the third argument, `rgba` is a `Uint16Array`, which HDR pictures need. Of an
 animation, `decode` returns the first frame and sets `animated`. `decodeFrames` returns all
@@ -133,7 +147,7 @@ fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
 ```
 
 `jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.Animation`, `jxl.distance_for_quality`,
-`jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
+`jxl.Error`, `jxl.decode`, `jxl.decode_part`, `jxl.Picture`, `jxl.decode16`,
 `jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
 API. Blood 0.0.23 can't hide the other public names, which can change at any time.
 

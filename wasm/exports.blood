@@ -95,6 +95,20 @@ pub fn c_decode(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8]) -> i
     picture.icc.len().to_i32()
 }
 
+/// The same with `jxl.decode_part`. Returns -4 when there is nothing to show yet.
+@export("jxl_decode_part")
+pub fn c_decode_part(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8]) -> i32 {
+    let found = try { jxl.decode_part(file, max_pixels.to_u64())? } catch {
+        jxl.DecodeError.Malformed => return -1,
+        jxl.DecodeError.Unsupported => return -2,
+        jxl.DecodeError.TooLarge => return -3,
+    }
+    let .Some(picture) = found else { return -4 }
+    for i in 0..picture.rgba.len() { rgba[i] = picture.rgba[i] }
+    for i in 0..picture.icc.len() { icc[i] = picture.icc[i] }
+    picture.icc.len().to_i32()
+}
+
 /// The same with `jxl.decode16`.
 @export("jxl_decode16")
 pub fn c_decode16(file: [u8], max_pixels: u32, mut rgba: [u16], mut icc: [u8]) -> i32 {

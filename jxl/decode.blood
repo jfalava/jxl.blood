@@ -40,9 +40,9 @@ pub struct Info {
     pub animated: bool,
 }
 
-/// Reads the size and the profile of a file, without decoding its pixels.
+/// Reads the size and the profile of a file, without decoding its pixels. The first bytes of a file are enough.
 pub fn probe(file: [u8], max_pixels: u64) -> Info fails { DecodeError } {
-    let (header, _) = open(file, max_pixels)?
+    let (header, _) = open(file, max_pixels, true)?
     let (width, height) = shown_size(header)
     Info { width, height, bits: header.depth.bits, icc: header.icc, animated: header.clock is .Some(_) }
 }
@@ -60,6 +60,21 @@ pub fn decode16(file: [u8], max_pixels: u64) -> Picture16 fails { DecodeError } 
     let all = frames(file, max_pixels)?
     let .Some(first) = all.next16()? else { fail .Malformed }
     Picture16 { rgba: first.rgba, width: all.width, height: all.height, icc: all.icc }
+}
+
+/// Decodes what is there of a file whose rest is still on its way, such as the first frame of an animation. Parts
+/// without detail yet are blurred, or clear in lossless files. `.None` if there is nothing to show so far, which
+/// for some files lasts until the end. A damaged file can look like one that isn't all there.
+pub fn decode_part(file: [u8], max_pixels: u64) -> Option<Picture> fails { DecodeError } {
+    try {
+        let all = start_frames(file, max_pixels, true)?
+        let .Some(first) = all.next()? else { return .None }
+        .Some(Picture { rgba: first.rgba, width: all.width, height: all.height, icc: all.icc })
+    } catch {
+        DecodeError.Malformed => .None,
+        DecodeError.Unsupported => fail .Unsupported,
+        DecodeError.TooLarge => fail .TooLarge,
+    }
 }
 
 /// The frames of an animation, decoded one by one with [[Frames.next]]. A still picture has one.
@@ -84,6 +99,8 @@ pub struct Frames {
     /// How many pictures there were so far, and how many other frames since the last one.
     priv count: (u64, u64),
     priv done: bool,
+    /// Whether the file can end before its last frame does.
+    priv partial: bool,
 }
 
 pub struct Shown {
@@ -97,8 +114,10 @@ pub struct Shown {
 pub struct Shown16 { pub rgba: Vec<u16>, pub milliseconds: f64 }
 
 /// Starts decoding a file with frames of up to `max_pixels` pixels.
-pub fn frames(file: [u8], max_pixels: u64) -> Frames fails { DecodeError } {
-    let (header, r) = open(file, max_pixels)?
+pub fn frames(file: [u8], max_pixels: u64) -> Frames fails { DecodeError } { start_frames(file, max_pixels, false)? }
+
+priv fn start_frames(file: [u8], max_pixels: u64, partial: bool) -> Frames fails { DecodeError } {
+    let (header, r) = open(file, max_pixels, partial)?
     let (width, height) = shown_size(header)
     skip_preview(header, max_pixels, mut r)?
     let icc = header.icc.clone()
@@ -114,13 +133,13 @@ pub fn frames(file: [u8], max_pixels: u64) -> Frames fails { DecodeError } {
         width, height, icc, loops, header, max_pixels, colors, inks, r,
         stored: [Content.empty(), Content.empty(), Content.empty(), Content.empty()],
         pictures: [Canvas.empty(), Canvas.empty(), Canvas.empty(), Canvas.empty()],
-        means: [[], [], [], []], count: (0, 0), done: false,
+        means: [[], [], [], []], count: (0, 0), done: false, partial,
     }
 }
 
 /// How many times [[Frames.next]] returns a frame of this file, without decoding any.
 pub fn count_frames(file: [u8], max_pixels: u64) -> u32 fails { DecodeError } {
-    let (header, r) = open(file, max_pixels)?
+    let (header, r) = open(file, max_pixels, false)?
     if header.clock is .None { return 1 }
     skip_preview(header, max_pixels, mut r)?
     count_shown(header, max_pixels, mut r)?
@@ -151,9 +170,10 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
         let level: u64 = if frame.role is .Means(n) { n } else { 0 }
         if frame.means_apart && level == 4 { fail .Malformed }
         let means: Vec<f32> = if frame.means_apart { f.means[level].clone() } else { [] }
-        let content = read_frame(f.header, frame, f.stored, move means, mut f.r)?
+        let content = read_frame(f.header, frame, f.stored, move means, f.partial, mut f.r)?
         f.r.align()?
         draw_all(f.header, frame, f.stored, f.count, mut content)?
+        let gaps = content.gaps.clone()
         match frame.role {
             .Means(_) => {
                 let out: Vec<f32> = []
@@ -197,6 +217,7 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
                     }
                 }
                 if !ends { continue }
+                if !frame.layered && frame.larger == 1 { clear(gaps, frame.side, f.header.width, f.header.height, mut rgba) }
                 f.done = frame.last
                 let tick = if f.header.clock is .Some(clock) { clock.milliseconds } else { 0.0 }
                 return .Some((turn<T>(move rgba, f.header.width.to_u32(), f.header.height.to_u32(), f.header.orientation), frame.ticks.to_f64() * tick))
@@ -204,6 +225,15 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
         }
     }
     fail .Unsupported
+}
+
+/// Makes the groups that start at `gaps` fully clear.
+priv fn clear<T: Sample + Copy>(gaps: Vec<(u64, u64)>, side: u64, w: u64, h: u64, mut rgba: Vec<T>) {
+    for (x0, y0) in gaps {
+        for y in y0..std.num.min(y0 + side, h) {
+            for x in x0..std.num.min(x0 + side, w) { rgba[(y * w + x) * 4 + 3] = Sample.of<T>(0.0) }
+        }
+    }
 }
 
 /// How many pixels the frames that make up one picture can have in all before the last one, and what each

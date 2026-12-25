@@ -143,6 +143,37 @@ test "containers hold a file whole or in parts" {
     assert refusal(CONTAINER.to_vec(), 600) == .Some(.Malformed)
 }
 
+/// Empty if there is nothing to show.
+priv fn part(file: [u8], max_pixels: u64) -> Vec<u8> fails { DecodeError } {
+    if decode_part(file, max_pixels)? is .Some(picture) { picture.rgba.clone() } else { [] }
+}
+
+test "the first bytes of a file show what is there" {
+    let (w, h) = (2100u64, 24u64)
+    let px = sample(w, h, 2)
+    let file = encode(px, w.to_u32(), h.to_u32(), 0.0, b"")?
+    assert part(file[..20], w * h)?.len() == 0
+    assert part(file, w * h)? == px
+    // Without its last byte the file lacks a group. Pixels are the original ones or clear.
+    let most = part(file[..file.len() - 1], w * h)?
+    assert most.len() == px.len()
+    let clear: u64 = 0
+    for i in 0..w * h {
+        if most[i * 4 + 3] == 0 { clear += 1 } else { assert most[i * 4..i * 4 + 4] == px[i * 4..i * 4 + 4] }
+    }
+    assert clear > 0 && clear < w * h
+
+    // Lossy files have blurred parts instead, which is close for a smooth picture.
+    for i in 0..px.len() {
+        if i % 4 != 3 { px[i] = (90 + (i / 4 % w + i / 4 / w) * 80 / (w + h) + i % 4 * 10).to_u8() }
+    }
+    let lossy = encode(px, w.to_u32(), h.to_u32(), 0.5, b"")?
+    let blurred = part(lossy[..lossy.len() - 1], w * h)?
+    assert blurred.len() == px.len()
+    assert blurred != decode(lossy, w * h)?.rgba
+    for i in 0..px.len() { assert (px[i].to_i32() - blurred[i].to_i32()).abs() <= 6 }
+}
+
 test "damaged files fail instead of trapping" {
     let seed: u64 = 88_172_645_463_325_252
     for kind in 0..6u64 {

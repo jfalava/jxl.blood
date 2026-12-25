@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames, encode, encodeFrames } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, decodePart, encode, encodeFrames } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -248,6 +248,35 @@ for (const [w, h] of SIZES) {
     for (let x0 = 0; x0 < 1024; x0 += 256) worst = Math.min(worst, psnr(source, decoded, { x0, y0, x1: x0 + 256, y1: y0 + 256 }));
   }
   check("70% of a file", problem ?? (worst < PARTIAL_FLOOR && `worst tile ${worst.toFixed(1)} dB, expected ${PARTIAL_FLOOR}`));
+}
+
+// What this repository's decoder shows of files that are still loading: the same as `djxl`, and in lossless files
+// only the groups that are there. Nothing before the first of them.
+{
+  const source = picture(600, 520, { texture: 20 });
+  const lossy = convert(module, source.file);
+  const passes = cjxl(source.file, "-d", "1", "-p");
+  for (const [name, file] of [["ours", lossy], ["cjxl -p", passes]]) {
+    for (const share of [0.3, 0.6, 0.9, 1]) {
+      const part = file.subarray(0, file.length * share);
+      const { decoded, problem } = djxl(part, source, "--allow_partial_files");
+      const shown = decodePart(module, part);
+      let off = 0;
+      for (let i = 0; decoded && shown && i < 600 * 520 * 3; i++) off = Math.max(off, Math.abs(decoded[i] - shown.rgba[Math.floor(i / 3) * 4 + (i % 3)]));
+      check(`${share * 100}% of a file from ${name} in wasm`, problem ?? (shown ? off > 1 && `${off} off djxl's` : "nothing"));
+    }
+  }
+  check("the first bytes of a file in wasm", decodePart(module, lossy.subarray(0, 40)) !== null && "something");
+  check("no bytes of a file in wasm", decodePart(module, lossy.subarray(0, 0)) !== null && "something");
+
+  const wide = picture(1500, 40, { texture: 20 });
+  const exact = convert(module, wide.file, { quality: 100 });
+  const shown = decodePart(module, exact.subarray(0, exact.length - 1));
+  const right = shown?.rgba.every((v, i) => {
+    const there = (i >> 2) % 1500 < 1024;
+    return i % 4 === 3 ? v === (there ? 255 : 0) : !there || v === wide.pixels[(i >> 2) * 3 + (i % 4)];
+  });
+  check("a lossless file without its last byte in wasm", !right && "other pixels");
 }
 
 // Rings of pure blue on black. They score 32.5 dB. With blue hardly predicted from the brightness they score

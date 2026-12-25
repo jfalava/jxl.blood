@@ -414,9 +414,9 @@ pub fn Room.new(f: Field) -> Room {
 }
 
 /// Reads one group, whose first block is at `bx`, `by`, and draws it in `px`: X, then Y, then B, for
-/// all blocks of the picture. There is a reader per pass.
+/// all blocks of the picture. There is a reader per pass, or for a partial file per pass that is there.
 priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut room: Room, mut readers: Vec<BitReader>, mut px: Vec<f32>) fails { DecodeError } {
-    let passes = coder.passes.len()
+    let passes = readers.len()
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros: Vec<[u32; 3072]> = []
     let values: Vec<Values> = []
