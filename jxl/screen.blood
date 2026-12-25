@@ -38,16 +38,16 @@ pub fn Unspace.value(s: Unspace, c: u64, light: f32) -> f32 {
     if bits >> 31 == 1 { -size } else { size }
 }
 
-/// The same as a byte. Nearly all light is in the part of the table that this looks at first.
+/// The same, rounded. Nearly all light is in the part of the table that this looks at first.
 @inline(always)
-pub fn Unspace.byte(s: Unspace, c: u64, light: f32) -> u8 {
+pub fn Unspace.sample<T: Sample + Copy>(s: Unspace, c: u64, light: f32) -> T {
     let bits = light.to_bits()
     if bits >= LEAST_LIGHT && bits < LEAST_LIGHT + ((LIGHTS.to_u32() - 1) << 16) {
         let i = c * LIGHTS + ((bits - LEAST_LIGHT) >> 16).to_u64()
         let v = s.numbers[i] + (s.numbers[i + 1] - s.numbers[i]) * ((bits & 0xffff).to_f32() / 65536.0)
-        return to_byte(v)
+        return Sample.of<T>(v)
     }
-    to_byte(s.value(c, light))
+    Sample.of<T>(s.value(c, light))
 }
 
 /// What a pixel's amounts of light have to be before [[Unspace.value]].

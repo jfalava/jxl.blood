@@ -1,21 +1,123 @@
 namespace jxl.convert
 
-/// Turns a JPEG XL file that [[jxl.decode]] can read into a PNG file with the same color profile.
+/// Turns a JPEG XL file that [[jxl.decode]] can read into a PNG file with the same color profile. It has
+/// 16 bits per sample if the pictures that went into the file had more than 8.
 pub fn to_png(file: [u8]) -> Vec<u8> fails { jxl.DecodeError, image.Error } {
+    if jxl.probe(file, image.MAX_RASTER_PIXELS)?.bits > 8 {
+        let picture = jxl.decode16(file, image.MAX_RASTER_PIXELS)?
+        return with_colors(deep_png(picture.rgba, picture.width, picture.height), picture.icc)
+    }
     let picture = jxl.decode(file, image.MAX_RASTER_PIXELS)?
     let png = image.png_encode(image.Image { w: picture.width, h: picture.height, pixels: picture.rgba })?
-    if picture.icc.len() == 0 { return png }
-    // The profile's chunk goes right after the first, which ends here.
-    let first: u64 = 33
-    let chunk: Vec<u8> = []
-    chunk.append_copy(b"iCCPprofile\0\0")
-    chunk.append_copy(std.compress.deflate.deflate_zlib(picture.icc))
-    let out = png[..first].to_vec()
-    push_u32((chunk.len() - 4).to_u32(), mut out)
-    out.append_copy(chunk)
-    push_u32(std.hash.crc32(chunk), mut out)
-    for byte in png[first..] { out.push(byte) }
+    with_colors(move png, picture.icc)
+}
+
+/// Where the first chunk of a PNG file ends, after which those for colors go.
+priv const PNG_START: u64 = 33
+
+priv fn with_colors(move png: Vec<u8>, icc: [u8]) -> Vec<u8> {
+    if icc.len() == 0 { return png }
+    let out = png[..PNG_START].to_vec()
+    // Profiles can only name PQ and HLG, which programs look for here.
+    if color_code(icc) is .Some(code) { add_chunk(b"cICP", code, mut out) }
+    let body = b"profile\0\0".to_vec()
+    body.append_copy(std.compress.deflate.deflate_zlib(icc))
+    add_chunk(b"iCCP", body, mut out)
+    out.append_copy(png[PNG_START..].to_vec())
     out
+}
+
+/// The four numbers in a profile's `cicp` tag: primaries, curve, matrix and range.
+priv fn color_code(icc: [u8]) -> Option<[u8; 4]> {
+    if icc.len() < 132 { return .None }
+    for i in 0..std.num.min(number(icc, 128, 4, true).to_u64(), 100) {
+        let entry = 132 + i * 12
+        if !starts(icc, entry, b"cicp") || entry + 12 > icc.len() { continue }
+        let at = number(icc, entry + 4, 4, true).to_u64()
+        if starts(icc, at, b"cicp") && at + 12 <= icc.len() { return .Some([icc[at + 8], icc[at + 9], icc[at + 10], icc[at + 11]]) }
+    }
+    .None
+}
+
+/// A PNG file with 16 bits per sample, which the `image` package can't write. Leaves out alpha if all is
+/// opaque.
+priv fn deep_png(rgba: [u16], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let clear = for i in 0..w * h {
+        if rgba[i * 4 + 3] != 65535 { break true }
+    } else { false }
+    let pixel: u64 = if clear { 8 } else { 6 }
+    let out = b"\x89PNG\r\n\x1a\n".to_vec()
+    let start: Vec<u8> = []
+    push_u32(width, mut start)
+    push_u32(height, mut start)
+    start.append_copy([16u8, if clear { 6 } else { 2 }, 0, 0, 0])
+    add_chunk(b"IHDR", start, mut out)
+
+    let row = w * pixel
+    // The row above and the current one, after a pixel that stands for what is left of the picture.
+    let above = Vec.filled<u8>(pixel + row, 0)
+    let here = Vec.filled<u8>(pixel + row, 0)
+    let filtered = Vec.filled<u8>(row, 0)
+    let best = Vec.filled<u8>(row, 0)
+    let raw = Vec.with_capacity<u8>((row + 1) * h)
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..pixel / 2 {
+                let v = rgba[(y * w + x) * 4 + c]
+                here[pixel + x * pixel + c * 2] = (v >> 8).to_u8()
+                here[pixel + x * pixel + c * 2 + 1] = (v & 0xff).to_u8()
+            }
+        }
+        // The filter whose bytes are closest to 0 mostly packs best.
+        let (least, chosen) = (std.u64.MAX, 0u8)
+        for filter in [4u8, 2, 1, 3, 0] {
+            let sum = filter_row(filter, above, here, pixel, mut filtered)
+            if sum < least {
+                least = sum
+                chosen = filter
+                std.mem.swap<Vec<u8>>(mut best, mut filtered)
+            }
+        }
+        raw.push(chosen)
+        raw.append_copy(best)
+        std.mem.swap<Vec<u8>>(mut above, mut here)
+    }
+    add_chunk(b"IDAT", std.compress.deflate.deflate_zlib(raw), mut out)
+    add_chunk(b"IEND", b"", mut out)
+    out
+}
+
+/// Predicts each byte of a row as a PNG filter does. Returns how far all are from 0.
+@overflow(wrap)
+priv fn filter_row(filter: u8, above: [u8], here: [u8], pixel: u64, mut out: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..out.len() {
+        let (left, top, corner) = (here[i].to_i32(), above[i + pixel].to_i32(), above[i].to_i32())
+        let guess = match filter {
+            0 => 0,
+            1 => left,
+            2 => top,
+            3 => (left + top) / 2,
+            _ => {
+                let (a, b, c) = ((top - corner).abs(), (left - corner).abs(), (left + top - 2 * corner).abs())
+                if a <= b && a <= c { left } else if b <= c { top } else { corner }
+            },
+        }
+        let v = ((here[i + pixel].to_i32() - guess) & 0xff).to_u8()
+        out[i] = v
+        sum += std.num.min(v.to_u64(), 256 - v.to_u64())
+    }
+    sum
+}
+
+priv fn add_chunk(name: [u8], body: [u8], mut out: Vec<u8>) {
+    push_u32(body.len().to_u32(), mut out)
+    let start = out.len()
+    out.append_copy(name.to_vec())
+    out.append_copy(body.to_vec())
+    let sum = std.hash.crc32(out[start..])
+    push_u32(sum, mut out)
 }
 
 /// Appends a number, highest byte first.

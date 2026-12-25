@@ -20,10 +20,20 @@ pub struct Picture {
     pub icc: Vec<u8>,
 }
 
+/// The same as [[Picture]] with samples of 16 bits, where 65,535 is white.
+pub struct Picture16 {
+    pub rgba: Vec<u16>,
+    pub width: u32,
+    pub height: u32,
+    pub icc: Vec<u8>,
+}
+
 /// A picture without its pixels.
 pub struct Info {
     pub width: u32,
     pub height: u32,
+    /// How many bits each color sample had before it was encoded. With more than 8, [[decode16]] shows more.
+    pub bits: u32,
     /// The color profile in the file, or empty for sRGB.
     pub icc: Vec<u8>,
     /// Whether the file is an animation, for [[frames]].
@@ -34,7 +44,7 @@ pub struct Info {
 pub fn probe(file: [u8], max_pixels: u64) -> Info fails { DecodeError } {
     let (header, _) = open(file, max_pixels)?
     let (width, height) = shown_size(header)
-    Info { width, height, icc: header.icc, animated: header.clock is .Some(_) }
+    Info { width, height, bits: header.depth.bits, icc: header.icc, animated: header.clock is .Some(_) }
 }
 
 /// Decodes a file of up to `max_pixels` pixels. Values of more than 8 bits are rounded to 8. Of an
@@ -43,6 +53,13 @@ pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
     let all = frames(file, max_pixels)?
     let .Some(first) = all.next()? else { fail .Malformed }
     Picture { rgba: first.rgba, width: all.width, height: all.height, icc: all.icc }
+}
+
+/// The same as [[decode]], with values rounded to 16 bits.
+pub fn decode16(file: [u8], max_pixels: u64) -> Picture16 fails { DecodeError } {
+    let all = frames(file, max_pixels)?
+    let .Some(first) = all.next16()? else { fail .Malformed }
+    Picture16 { rgba: first.rgba, width: all.width, height: all.height, icc: all.icc }
 }
 
 /// The frames of an animation, decoded one by one with [[Frames.next]]. A still picture has one.
@@ -75,6 +92,9 @@ pub struct Shown {
     /// How long to show it.
     pub milliseconds: f64,
 }
+
+/// The same as [[Shown]] with samples of 16 bits.
+pub struct Shown16 { pub rgba: Vec<u16>, pub milliseconds: f64 }
 
 /// Starts decoding a file with frames of up to `max_pixels` pixels.
 pub fn frames(file: [u8], max_pixels: u64) -> Frames fails { DecodeError } {
@@ -109,6 +129,18 @@ pub fn count_frames(file: [u8], max_pixels: u64) -> u32 fails { DecodeError } {
 /// Decodes the next frame to show, with all that goes on top of each other for it. `.None` after the
 /// last one.
 pub fn Frames.next(mut f: Frames) -> Option<Shown> fails { DecodeError } {
+    let .Some((rgba, milliseconds)) = next_as<u8>(mut f)? else { return .None }
+    .Some(Shown { rgba, milliseconds })
+}
+
+/// The same as [[Frames.next]], with values rounded to 16 bits.
+pub fn Frames.next16(mut f: Frames) -> Option<Shown16> fails { DecodeError } {
+    let .Some((rgba, milliseconds)) = next_as<u16>(mut f)? else { return .None }
+    .Some(Shown16 { rgba, milliseconds })
+}
+
+/// The pixels of the next frame to show, and for how many milliseconds.
+priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails { DecodeError } {
     if f.done { return .None }
     let drawn: u64 = 0
     while drawn < MOST_DRAWN {
@@ -141,14 +173,14 @@ pub fn Frames.next(mut f: Frames) -> Option<Shown> fails { DecodeError } {
                 }
             },
             .Picture => {
-                let rgba: Vec<u8> = []
+                let rgba: Vec<T> = []
                 if frame.kept && frame.early {
                     f.pictures[frame.place] = Canvas.empty()
                     f.stored[frame.place] = copy_of(content)
                 }
                 let kept = frame.kept && !frame.early
                 if !kept && !frame.layered && is_whole(f.header) {
-                    if ends { rgba = draw_whole(f.header, frame, f.colors, content) }
+                    if ends { rgba = draw_whole<T>(f.header, frame, f.colors, content) }
                 } else {
                     let picture = values_of(f.header, frame, f.colors, move content)
                     if frame.layered {
@@ -158,7 +190,7 @@ pub fn Frames.next(mut f: Frames) -> Option<Shown> fails { DecodeError } {
                         }
                         picture = put_layer(f.header, frame, picture, mut f.pictures)
                     }
-                    if ends { rgba = bytes_of(f.header, f.inks, picture) }
+                    if ends { rgba = samples_of<T>(f.header, f.inks, picture) }
                     if kept {
                         f.stored[frame.place] = Content.empty()
                         f.pictures[frame.place] = move picture
@@ -167,10 +199,7 @@ pub fn Frames.next(mut f: Frames) -> Option<Shown> fails { DecodeError } {
                 if !ends { continue }
                 f.done = frame.last
                 let tick = if f.header.clock is .Some(clock) { clock.milliseconds } else { 0.0 }
-                return .Some(Shown {
-                    rgba: turn(move rgba, f.header.width.to_u32(), f.header.height.to_u32(), f.header.orientation),
-                    milliseconds: frame.ticks.to_f64() * tick,
-                })
+                return .Some((turn<T>(move rgba, f.header.width.to_u32(), f.header.height.to_u32(), f.header.orientation), frame.ticks.to_f64() * tick))
             },
         }
     }
@@ -240,13 +269,26 @@ priv fn is_whole(header: Header) -> bool {
     true
 }
 
-@inline
-priv fn to_byte(v: f32) -> u8 { if v < 1.0 { if v > 0.0 { (v * 255.0 + 0.5).to_u8() } else { 0 } } else { 255 } }
+/// What decoded pixels can be made of.
+priv trait Sample {
+    /// Rounds a value from 0 to 1, or the closer one of those.
+    fn of(v: f32) -> Self
+}
 
-/// Turns a frame that is the whole picture into bytes.
-priv fn draw_whole(header: Header, frame: Frame, colors: Option<Unspace>, content: Content) -> Vec<u8> {
+impl Sample for u8 {
+    @inline(always)
+    fn of(v: f32) -> u8 { if v < 1.0 { if v > 0.0 { (v * 255.0 + 0.5).to_u8() } else { 0 } } else { 255 } }
+}
+
+impl Sample for u16 {
+    @inline(always)
+    fn of(v: f32) -> u16 { if v < 1.0 { if v > 0.0 { (v * 65535.0 + 0.5).to_u16() } else { 0 } } else { 65535 } }
+}
+
+/// Turns a frame that is the whole picture into samples.
+priv fn draw_whole<T: Sample + Copy>(header: Header, frame: Frame, colors: Option<Unspace>, content: Content) -> Vec<T> {
     let (w, h) = (header.width, header.height)
-    let rgba = Vec.filled<u8>(w * h * 4, 255)
+    let rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
     let sheet = content.sheet
     for y in 0..h {
         let (row, out) = (y * sheet.stride, y * w * 4)
@@ -256,7 +298,7 @@ priv fn draw_whole(header: Header, frame: Frame, colors: Option<Unspace>, conten
             while x + 8 <= w && space.scene is .None {
                 let light = eight_lights(sheet, space, row + x)
                 for c in 0..3u64 {
-                    for i in 0..8u64 { rgba[out + (x + i) * 4 + c] = space.byte(c, light[c * 8 + i]) }
+                    for i in 0..8u64 { rgba[out + (x + i) * 4 + c] = space.sample<T>(c, light[c * 8 + i]) }
                 }
                 x += 8
             }
@@ -265,17 +307,17 @@ priv fn draw_whole(header: Header, frame: Frame, colors: Option<Unspace>, conten
             let to = out + x * 4
             if colors is .Some(space) {
                 let light = light_at(sheet, space, row + x)
-                for c in 0..3u64 { rgba[to + c] = space.byte(c, light[c]) }
+                for c in 0..3u64 { rgba[to + c] = space.sample<T>(c, light[c]) }
             } else {
                 let color = plain_color(sheet, frame.ycc, row + x)
-                for c in 0..3u64 { rgba[to + c] = to_byte(color[c]) }
+                for c in 0..3u64 { rgba[to + c] = Sample.of<T>(color[c]) }
             }
             x += 1
         }
     }
     if header.alpha is .Some(n) {
         let alpha = content.extras[n]
-        for i in 0..w * h { rgba[i * 4 + 3] = to_byte(alpha.px[i]) }
+        for i in 0..w * h { rgba[i * 4 + 3] = Sample.of<T>(alpha.px[i]) }
     }
     rgba
 }
@@ -306,10 +348,10 @@ priv fn black_of(header: Header) -> Option<u64> {
     .None
 }
 
-/// Rounds a finished picture to bytes, with all that its channels do to the colors.
-priv fn bytes_of(header: Header, inks: Option<Inks>, picture: Canvas) -> Vec<u8> {
+/// Rounds a finished picture to samples, with all that its channels do to the colors.
+priv fn samples_of<T: Sample + Copy>(header: Header, inks: Option<Inks>, picture: Canvas) -> Vec<T> {
     let size = picture.w * picture.h
-    let out = Vec.filled<u8>(4 * size, 255)
+    let out = Vec.filled<T>(4 * size, Sample.of<T>(1.0))
     let plain = is_whole(header)
     let black = black_of(header)
     for i in 0..size {
@@ -327,7 +369,7 @@ priv fn bytes_of(header: Header, inks: Option<Inks>, picture: Canvas) -> Vec<u8>
             if header.extras[n].multiplied {
                 for c in 0..3u64 { color[c] /= std.num.max(opaque, 1.4901161e-08) }
             }
-            out[i * 4 + 3] = to_byte(opaque)
+            out[i * 4 + 3] = Sample.of<T>(opaque)
         }
         if black is .Some(n) {
             // 1 means no ink.
@@ -336,7 +378,7 @@ priv fn bytes_of(header: Header, inks: Option<Inks>, picture: Canvas) -> Vec<u8>
                 k.on_screen([1.0 - color[0], 1.0 - color[1], 1.0 - color[2], 1.0 - left])
             } else { [color[0] * left, color[1] * left, color[2] * left] }
         }
-        for c in 0..3u64 { out[i * 4 + c] = to_byte(color[c]) }
+        for c in 0..3u64 { out[i * 4 + c] = Sample.of<T>(color[c]) }
     }
     out
 }

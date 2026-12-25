@@ -165,14 +165,37 @@ function djxlFractions(file, { w, h }) {
   return { decoded: Uint8Array.from({ length: w * h * 3 }, (_, i) => Math.round(Math.max(0, Math.min(1, fraction(i))) * 255)) };
 }
 
+/**
+ * Why the command-line tool's PNG file doesn't hold the 16-bit samples `rgba` of the module, if so. `cjxl`
+ * reads the PNG file, because this repository's encoder only sees the upper 8 bits.
+ */
+function deepProblem(file, { w, h, channels }, rgba) {
+  writeFileSync(join(dir, "b.jxl"), file);
+  const run = spawnSync(process.argv[3], [join(dir, "b.jxl"), join(dir, "b.png")], { encoding: "utf8" });
+  if (run.status !== 0) return `refused: ${run.stderr || run.signal}`;
+  const { decoded, problem } = djxl(cjxl(readFileSync(join(dir, "b.png")), "-d", "0"), { w, h, channels }, "--bits_per_sample=16");
+  const same = decoded && rgba.every((v, i) => v === (i % 4 < channels ? decoded.readUInt16BE((Math.floor(i / 4) * channels + (i % 4)) * 2) : 65535));
+  return problem ?? (!same && "not what the module made");
+}
+
 /** Checks this repository's decoder on a file. It may be 1 off, because `djxl` dithers lossy pixels. */
 function checkDecoder(name, file, source, decoded, most = 1) {
   if (!decoded) return;
+  // The module has to agree with the command-line tool, whose PNG files have 16 bits if the source had
+  // more than 8.
+  const { width, height, rgba, sourceBits } = decodeInWasm(module, file);
+  if (sourceBits > 8) {
+    let most8 = 0;
+    rgba.forEach((v, i) => {
+      if (i % 4 < source.channels) most8 = Math.max(most8, Math.abs(v - decoded[Math.floor(i / 4) * source.channels + (i % 4)]));
+    });
+    check(`${name}, decoded in wasm`, most8 > most && `${most8} off djxl's pixels`);
+    check(`${name}, decoded`, deepProblem(file, source, decodeInWasm(module, file, { bits: 16 }).rgba));
+    return;
+  }
   const { decoded: ours, problem } = decodeOurselves(file, source);
   let off = 0;
   for (let i = 0; ours && i < ours.length; i++) off = Math.max(off, Math.abs(ours[i] - decoded[i]));
-  // The module has to agree with the command-line tool.
-  const { width, height, rgba } = decodeInWasm(module, file);
   const same = ours && [width, height].join() === [source.w, source.h].join() && rgba.length === width * height * 4 &&
     rgba.every((v, i) => (i % 4 < source.channels ? ours[Math.floor(i / 4) * source.channels + (i % 4)] : 255) === v);
   check(`${name}, decoded in wasm`, !same && "not what the command-line tool made");
@@ -418,7 +441,7 @@ for (const [name, curve, expected] of [
 
 /** What libjxl's `cjxl` makes of a PNG, JPEG, PPM or PFM file. */
 function cjxl(file, ...options) {
-  const input = join(dir, { [0xff]: "p.jpg", [0x89]: "p.png" }[file[0]] ?? (file[1] === 0x36 ? "p.ppm" : "p.pfm"));
+  const input = join(dir, { [0xff]: "p.jpg", [0x89]: "p.png" }[file[0]] ?? { 0x36: "p.ppm", 0x37: "p.pam" }[file[1]] ?? "p.pfm");
   writeFileSync(input, file);
   const run = spawnSync("cjxl", [input, join(dir, "c.jxl"), ...options], { encoding: "utf8" });
   if (run.error) throw run.error;
@@ -511,6 +534,36 @@ function cjxl(file, ...options) {
     const { decoded, problem } = djxlFractions(file, source);
     check(name, problem);
     checkDecoder(name, file, source, decoded);
+  }
+}
+
+// Samples of 16 bits, from the module and in the PNG files of the command-line tool.
+{
+  const [w, h] = [301, 203];
+  for (const channels of [3, 4]) {
+    const pixels = Buffer.alloc(w * h * channels * 2);
+    for (let i = 0; i < w * h; i++) {
+      const [x, y] = [i % w, Math.floor(i / w)];
+      const color = [x * 217 + y, 32768 + 32000 * Math.sin(x / 17 + y / 29), y * 322 + x, Math.min(65535, x * 400 + 7)];
+      for (let c = 0; c < channels; c++) pixels.writeUInt16BE(Math.round(color[c]), (i * channels + c) * 2);
+    }
+    const kind = channels === 4 ? "RGB_ALPHA" : "RGB";
+    const pam = Buffer.concat([Buffer.from(`P7\nWIDTH ${w}\nHEIGHT ${h}\nDEPTH ${channels}\nMAXVAL 65535\nTUPLTYPE ${kind}\nENDHDR\n`), pixels]);
+    for (const distance of ["0", "0.5"]) {
+      const name = `cjxl -d ${distance}, ${channels} channels of 16 bits`;
+      const file = cjxl(pam, "-d", distance);
+      const { decoded, problem } = djxl(file, { w, h, channels }, "--bits_per_sample=16");
+      check(name, problem ?? (distance === "0" && !decoded.equals(pixels) && "djxl changed pixels"));
+      if (!decoded) continue;
+      const { rgba, sourceBits } = decodeInWasm(module, file, { bits: 16 });
+      let off = 0;
+      rgba.forEach((v, i) => {
+        const there = i % 4 < channels ? decoded.readUInt16BE((Math.floor(i / 4) * channels + (i % 4)) * 2) : 65535;
+        off = Math.max(off, Math.abs(v - there));
+      });
+      check(`${name}, decoded in wasm`, sourceBits !== 16 ? `${sourceBits} bits` : off > (distance === "0" ? 0 : 16) && `${off} off djxl's`);
+      check(`${name}, as PNG`, deepProblem(file, { w, h, channels }, rgba));
+    }
   }
 }
 

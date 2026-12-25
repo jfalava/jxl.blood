@@ -30,7 +30,7 @@ Add `--opt z` to the second build for a module about a fifth smaller after gzip.
 out/bjxl photo.jpg photo.jxl          # quality 90
 out/bjxl photo.jpg small.jxl 80 1920  # quality 80, longest side 1920
 out/bjxl logo.png logo.jxl 100        # lossless
-out/bjxl photo.jxl photo.png          # back to PNG, the first frame of an animation
+out/bjxl photo.jxl photo.png          # back to PNG, with 16 bits if the source had more than 8
 ```
 
 ```js
@@ -63,7 +63,8 @@ context.putImageData(new ImageData(rgba, width, height), 0, 0);
 ```
 
 `decode` also returns `icc`, the color profile. A canvas ignores it, so colors outside sRGB look off
-there. Of an animation, `decode` returns the first frame and sets `animated`. `decodeFrames` returns all
+there. With `{ bits: 16 }` as the third argument, `rgba` is a `Uint16Array`, which HDR pictures need. Of an
+animation, `decode` returns the first frame and sets `animated`. `decodeFrames` returns all
 of them:
 
 ```js
@@ -99,7 +100,8 @@ fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
 fn load(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } { jxl.decode(file, 50_000_000)? }
 ```
 
-Of an animation, that is the first frame. `jxl.frames` decodes all of them, one at a time.
+`jxl.decode16` returns samples of 16 bits, which HDR pictures need. `jxl.probe` tells how many bits the
+source had. Of an animation, both return the first frame. `jxl.frames` decodes all of them, one at a time.
 
 ```blood
 /// How long an animation runs, in milliseconds. Each `shown` also has its pixels in `rgba`.
@@ -113,8 +115,8 @@ fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
 }
 ```
 
-`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.frames`,
-`jxl.Frames`, `jxl.Shown`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
+`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
+`jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
 API. Blood 0.0.22 can't hide the other public names, which can change at any time.
 
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
@@ -167,7 +169,7 @@ exactly if that is smaller, and then it has no such preview.
   within 3 of what Little CMS makes of it, because `djxl` doesn't convert its colors.
 - CMYK pictures become sRGB, by the ink table in their profile. Without a usable table, colors only look
   roughly right.
-- HDR pictures keep their PQ or HLG numbers, at 8 bits. Their profile dims what is brighter than usual
+- HDR pictures keep their PQ or HLG numbers. Their profile dims what is brighter than usual
   screens can show, and names the real curve for programs that know it.
 - It still fails with `Unsupported` on losslessly stored XYB colors, gray profiles without a curve, and kinds
   of channels that the format has no name for yet.
@@ -175,7 +177,7 @@ exactly if that is smaller, and then it has no such preview.
 - The layers of a picture, or of one frame of an animation, can have about 537 million pixels in all.
   Each counts as at least the whole picture. A small file made to reach that can keep the decoder busy
   for a minute. Repeated parts and splines have limits of their own, far above what real files need.
-- Decoded pixels have 8 bits per channel. Files with more get rounded, and gray becomes RGB.
+- Decoded samples have 8 or 16 bits, and get rounded if the file has more. Gray becomes RGB.
 - The decoder needs the whole file, so it can't show a progressive one early.
 
 ## Test

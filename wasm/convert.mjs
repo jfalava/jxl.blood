@@ -82,24 +82,30 @@ export function encode(module, rgba, width, height, { quality = 90, maxBytes = 3
  * `rgba` fits `new ImageData(rgba, width, height)`. It holds colors as the profile in `icc` means
  * them, or sRGB if that is empty. A canvas ignores the profile.
  *
+ * With `bits` 16, `rgba` is a `Uint16Array` where 65,535 is white. `sourceBits` tells whether that shows
+ * more: it is how many bits each sample had before it was encoded.
+ *
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
- * @param {{ maxPixels?: number }} [options] Decoding takes 20 to 35 bytes of memory per
+ * @param {{ maxPixels?: number, bits?: 8 | 16 }} [options] Decoding takes 20 to 40 bytes of memory per
  *   pixel, and up to about 100 if the file has layers or is an animation.
- * @returns {{ width: number, height: number, rgba: Uint8ClampedArray, icc: Uint8Array, animated: boolean }}
+ * @returns {{ width: number, height: number, rgba: Uint8ClampedArray | Uint16Array, icc: Uint8Array, animated: boolean, sourceBits: number }}
  */
-export function decode(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
+export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
   const { wasm, alloc, input } = start(module, file);
-  const { width, height, profile, profileSize, animated } = probe(wasm, alloc, input, file.length, maxPixels);
+  const { width, height, profile, profileSize, animated, sourceBits } = probe(wasm, alloc, input, file.length, maxPixels);
+  const Samples = samplesOf(bits);
   const size = width * height * 4;
-  const output = alloc(size);
-  const kept = checked(wasm.jxl_decode(input, file.length, maxPixels, output, size, profile, profileSize), DECODE_FAILURES);
+  const output = alloc(size * Samples.BYTES_PER_ELEMENT);
+  const run = bits === 16 ? wasm.jxl_decode16 : wasm.jxl_decode;
+  const kept = checked(run(input, file.length, maxPixels, output, size, profile, profileSize), DECODE_FAILURES);
   return {
     width,
     height,
-    rgba: new Uint8ClampedArray(wasm.memory.buffer, output, size).slice(),
+    rgba: new Samples(wasm.memory.buffer, output, size).slice(),
     icc: new Uint8Array(wasm.memory.buffer, profile, kept).slice(),
     animated,
+    sourceBits,
   };
 }
 
@@ -110,21 +116,23 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
  *
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
- * @param {{ maxPixels?: number }} [options] The most pixels of all frames together. Each takes 4
- *   bytes of memory here and 4 in the result.
- * @returns {{ width: number, height: number, icc: Uint8Array, loops: number, frames: { rgba: Uint8ClampedArray, milliseconds: number }[] }}
+ * @param {{ maxPixels?: number, bits?: 8 | 16 }} [options] The most pixels of all frames together. Each
+ *   takes 4 bytes of memory here and 4 in the result, or 8 and 8 with `bits` 16.
+ * @returns {{ width: number, height: number, icc: Uint8Array, loops: number, frames: { rgba: Uint8ClampedArray | Uint16Array, milliseconds: number }[] }}
  */
-export function decodeFrames(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
+export function decodeFrames(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
   const { wasm, alloc, input } = start(module, file);
   const { width, height, profile, profileSize } = probe(wasm, alloc, input, file.length, maxPixels);
   const count = checked(wasm.jxl_count_frames(input, file.length, maxPixels), DECODE_FAILURES);
   if (width * height * count > maxPixels) checked(-3, DECODE_FAILURES);
   const size = width * height * 4;
-  const output = alloc(size * count);
+  const Samples = samplesOf(bits);
+  const output = alloc(size * count * Samples.BYTES_PER_ELEMENT);
   const times = alloc(count * 8);
   const loops = alloc(4);
+  const run = bits === 16 ? wasm.jxl_decode_frames16 : wasm.jxl_decode_frames;
   const kept = checked(
-    wasm.jxl_decode_frames(input, file.length, maxPixels, output, size * count, profile, profileSize, times, count, loops, 1),
+    run(input, file.length, maxPixels, output, size * count, profile, profileSize, times, count, loops, 1),
     DECODE_FAILURES,
   );
   const { buffer } = wasm.memory;
@@ -134,16 +142,22 @@ export function decodeFrames(module, file, { maxPixels = 64 * 1024 * 1024 } = {}
     icc: new Uint8Array(buffer, profile, kept).slice(),
     loops: new Uint32Array(buffer, loops, 1)[0],
     frames: Array.from(new Float64Array(buffer, times, count), (milliseconds, i) => ({
-      rgba: new Uint8ClampedArray(buffer, output + i * size, size).slice(),
+      rgba: new Samples(buffer, output + i * size * Samples.BYTES_PER_ELEMENT, size).slice(),
       milliseconds,
     })),
   };
 }
 
+/** What holds samples of 8 or 16 bits. */
+function samplesOf(bits) {
+  if (bits !== 8 && bits !== 16) throw new RangeError("jxl: bits must be 8 or 16");
+  return bits === 16 ? Uint16Array : Uint8ClampedArray;
+}
+
 /** The size of the picture, room for its profile, and whether it is an animation. */
 function probe(wasm, alloc, input, length, maxPixels) {
-  const info = alloc(16);
-  checked(wasm.jxl_probe(input, length, maxPixels, info, 4), DECODE_FAILURES);
-  const [width, height, profileSize, animated] = new Uint32Array(wasm.memory.buffer, info, 4);
-  return { width, height, profile: alloc(Math.max(profileSize, 1)), profileSize, animated: animated === 1 };
+  const info = alloc(20);
+  checked(wasm.jxl_probe(input, length, maxPixels, info, 5), DECODE_FAILURES);
+  const [width, height, profileSize, animated, sourceBits] = new Uint32Array(wasm.memory.buffer, info, 5);
+  return { width, height, profile: alloc(Math.max(profileSize, 1)), profileSize, animated: animated === 1, sourceBits };
 }
