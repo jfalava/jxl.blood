@@ -23,7 +23,10 @@ jobs:
       BLOOD_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Blood, wasm-ld and djxl
+        with:
+          # The speed check needs the last release.
+          fetch-depth: 0
+      - name: Install Blood, wasm-ld, djxl and Valgrind
         run: |
           curl -fsSLo "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
           echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
@@ -31,7 +34,7 @@ jobs:
           tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
           sudo apt-get update
-          sudo apt-get install -y clang lld libjxl-tools
+          sudo apt-get install -y clang lld libjxl-tools valgrind
       - run: npm install --no-save jxl-oxide-wasm@0.12.6
       - run: blood pkg fetch
       - run: blood check
@@ -40,6 +43,15 @@ jobs:
       - run: blood build bjxl.main -o out/bjxl
       - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
       - run: node wasm/check.mjs out/jxl.wasm out/bjxl
+      # Built with the same compiler, so this doesn't show what a new version of Blood changes.
+      - name: No slower than the last release
+        run: |
+          tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD^)
+          echo "Comparing with $tag"
+          mkdir "$RUNNER_TEMP/old"
+          git archive "$tag" | tar x -C "$RUNNER_TEMP/old"
+          (cd "$RUNNER_TEMP/old" && blood pkg fetch && blood build bjxl.main -o "$RUNNER_TEMP/old-bjxl")
+          node cli/speed.mjs "$RUNNER_TEMP/old-bjxl" out/bjxl
       - name: Pack the npm package
         run: |
           cp out/jxl.wasm LICENSE jxl/NOTICE wasm/

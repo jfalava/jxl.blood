@@ -275,6 +275,9 @@ decoder, natively and in WebAssembly. It also makes files with `cjxl` and decode
 files with layers and an animation. Lossless pixels have to be exact. Lossy ones have to be within 1
 of `djxl`'s.
 
+With Valgrind installed, `node cli/speed.mjs OLD_BJXL out/bjxl` compares how many instructions two builds take to
+encode and decode eight pictures. CI runs it against the last release, and fails if one takes over 10% more.
+
 ## Licence
 
 [MIT](LICENSE). The encoder in `jxl/` is a port of
