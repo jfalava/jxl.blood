@@ -85,7 +85,8 @@ priv const SAMPLE_STEP: u64 = 8
 
 /// Whether a large picture is almost sure to take fewer bytes at `distance` than exactly, going by an
 /// eighth of it. On 20 pictures, exact files that were smaller took up to 1.07 times the lossy bytes in the
-/// sample. Only patterns that repeat too far apart for it to see them went past the 1.4 it takes here.
+/// sample, and it takes 1.4 here. That is more when the whole picture repeats itself more than the sample
+/// does, because exact files store repeats as copies.
 priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, meaning: Option<Meaning>, alpha: bool) -> bool {
     if h < EXACT_GROUP || w * h < EXACT_GROUP * EXACT_GROUP { return false }
     let sample: Vec<T> = []
@@ -94,8 +95,44 @@ priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, m
         for v in rgba[y * w * 4..(y + 1) * w * 4] { sample.push(v.clone()) }
     }
     let rows = sample.len() / (w * 4)
-    let limit = encode_as<T>(sample, w, rows, distance, [], meaning, alpha, std.u64.MAX).len() * 7 / 5
+    let lossy = encode_as<T>(sample, w, rows, distance, [], meaning, alpha, std.u64.MAX).len()
+    let repeats = new_share<T>(sample, w) / new_share<T>(rgba, w)
+    let limit = (lossy.to_f64() * std.num.max(1.4, 1.1 * repeats)).to_u64()
     encode_as<T>(sample, w, rows, 0.0, [], meaning, alpha, limit).len() > limit
+}
+
+/// Pixels in each of the runs that [[new_share]] compares.
+priv const RUN: u64 = 16
+
+/// The share of the runs of pixels in a picture that their group doesn't hold in an earlier row. Runs of one
+/// color don't count, because they take next to nothing either way.
+@overflow(wrap)
+priv fn new_share<T: Sample + Copy>(rgba: [T], w: u64) -> f64 {
+    let seen = Map.new<u64, bool>()
+    let runs: u64 = 0
+    let fresh: u64 = 0
+    for y in 0..rgba.len() / (w * 4) {
+        if y % EXACT_GROUP == 0 {
+            fresh += seen.len()
+            seen = Map.new<u64, bool>()
+        }
+        for x in 0..w / RUN {
+            let start = (y * w + x * RUN) * 4
+            let hash = x * RUN / EXACT_GROUP
+            let flat = true
+            for i in start..start + RUN * 4 {
+                let v = Sample.level<T>(rgba[i])
+                if i >= start + 4 && v != Sample.level<T>(rgba[i - 4]) { flat = false }
+                hash = (hash ^ v) * 0x9e37_79b9_7f4a_7c15
+                hash = hash ^ (hash >> 32)
+            }
+            if flat { continue }
+            runs += 1
+            seen.insert(hash, true)
+        }
+    }
+    fresh += seen.len()
+    std.num.max(fresh, 1).to_f64() / std.num.max(runs, 1).to_f64()
 }
 
 /// A file with a frame that is exact if `distance` is 0. An exact one that takes more than `limit` bytes
@@ -191,7 +228,7 @@ priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, a
         write_leaf(ZERO, 0, mut leaf)
         write_tree(leaf, mut global)
         global.write(1, 0) // no LZ77
-        write_coded([], 1, mut global)
+        write_coded([], identity(1), mut global)
         write_empty(mut global)
         sections.push(move global)
         // DC groups, then the AC global section.
@@ -243,8 +280,8 @@ priv fn change_planes<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, g
 /// Writes how opaque the pixels of a group of a lossy frame are.
 priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u64, mut out: BitWriter) {
     let planes = group_planes<T>(rgba, w, h, GROUP, gx, gy, 3, 4)
-    let shift = if is_deep<T>() { best_shift(planes, false).0 } else { 0 }
-    write_planes(move planes, false, shift, std.u64.MAX, mut out)
+    let shift = if is_deep<T>() { best_coding(planes, false, true, 0.0).1 } else { 0 }
+    write_planes(move planes, 0, shift, std.u64.MAX, mut out)
 }
 
 /// Appends a frame of quantized DCT coefficients.

@@ -695,7 +695,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
         for k in 0..64u64 { px[sideways(k)] = j.blocks.steps[c * 64 + k] }
         planes.push(Plane { w: 8, h: 8, px: move px })
     }
-    write_planes(move planes, false, 0, std.u64.MAX, mut shared)
+    write_planes(move planes, 0, 0, std.u64.MAX, mut shared)
     shared.write(48, 0) // the usual ones for 16 other transforms
     shared.write(ceil_log2(ac.len()), 0) // one set of codes
     write_orders(usual, orders, mut shared)
@@ -759,7 +759,7 @@ priv fn write_orders(usual: Vec<u64>, orders: Vec<Vec<u64>>, mut w: BitWriter) {
     w.write(2, 3) // which orders follow
     w.write(13, 1)
     w.write(1, 0) // no LZ77
-    write_coded(tokens, 8, mut w)
+    write_coded(tokens, identity(8), mut w)
 }
 
 /// How many bits of a token hold the value. There can be up to 16 times 495 contexts.

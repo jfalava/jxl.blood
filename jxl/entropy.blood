@@ -144,9 +144,9 @@ priv fn count_tokens(tokens: Vec<u32>, mut histograms: Vec<Histogram>) {
     }
 }
 
-/// Greedily picks up to `MAX_CLUSTERS` dissimilar histograms, merges every other one into the
-/// closest, and numbers the results by first use.
-priv fn build_codes(mut input: Vec<Histogram>) -> Codes {
+/// Greedily picks up to `most` dissimilar histograms and merges every other one into the closest. Returns which
+/// one each went to, and the merged ones.
+priv fn gather(mut input: Vec<Histogram>, most: u64) -> (Vec<u64>, Vec<Histogram>) {
     let n = input.len()
     let unset = std.u64.MAX
     let assigned: Vec<u64> = []
@@ -160,7 +160,7 @@ priv fn build_codes(mut input: Vec<Histogram>) -> Codes {
         if input[i].total > input[next].total { next = i }
     }
     let out: Vec<Histogram> = []
-    while out.len() < MAX_CLUSTERS {
+    while out.len() < most {
         let seed = input[next]
         assigned[next] = out.len()
         distance[next] = 0.0
@@ -188,10 +188,16 @@ priv fn build_codes(mut input: Vec<Histogram>) -> Codes {
         out[best].cost = out[best].price()
         assigned[i] = best
     }
+    (assigned, out)
+}
+
+/// Codes for up to `MAX_CLUSTERS` groups of histograms that are alike, numbered by first use.
+priv fn build_codes(mut input: Vec<Histogram>) -> Codes {
+    let (assigned, out) = gather(mut input, MAX_CLUSTERS)
     let codes: Vec<Code> = []
     let cluster: Vec<u8> = []
     let renamed = [255u8; 256]
-    for i in 0..n {
+    for i in 0..input.len() {
         // One that never occurs goes with the last one, which makes the map simpler.
         if input[i].total == 0 && i > 0 {
             cluster.push(cluster[i - 1])
@@ -524,7 +530,7 @@ priv fn write_context_map(map: [u8], mut w: BitWriter) {
             trial.write(1, if by_age { 1 } else { 0 })
             if copies {
                 write_copy_header(mut trial)
-                write_coded(with_copies(tokens, 0, 1, std.u64.MAX), 2, mut trial)
+                write_coded(with_copies(tokens, 0, 1, std.u64.MAX), identity(2), mut trial)
             } else {
                 trial.write(1, 0) // no LZ77
                 let histograms = Vec.filled<Histogram>(1, no_counts())

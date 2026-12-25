@@ -37,24 +37,39 @@ priv fn write_empty(mut w: BitWriter) {
     write_ans([], [], [], mut w)
 }
 
-/// Writes planes of equal size as one sub-image. With `color`, the first three are red, green and
-/// blue, and are stored as differences. `shift` is how many times larger, as a power of 2, errors are than
+/// Pixels that are worth a tree of their own.
+priv const LEAST_LEARNED: u64 = 4096
+
+/// Writes planes of equal size as one sub-image. Unless `mix` is 0, the first three are red, green and blue, and
+/// go through [[mix_colors]]. `shift` is how many times larger, as a power of 2, errors are than
 /// those that `ERROR_STEPS` are for. `limit` is as for `write_values`.
-priv fn write_planes(move planes: Vec<Plane>, color: bool, shift: u32, limit: u64, mut w: BitWriter) {
+priv fn write_planes(move planes: Vec<Plane>, mix: u64, shift: u32, limit: u64, mut w: BitWriter) {
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
-    if color {
+    if mix > 0 {
         w.write(2, 1) // one transform
         w.write(2, 0) // color
         w.write(5, 0) // from the first channel
-        w.write(2, 0) // YCoCg
-        split_color(mut planes)
+        if mix == 6 {
+            w.write(2, 0)
+        } else if mix < 10 {
+            w.write(2, 2)
+            w.write(4, mix - 2)
+        } else {
+            w.write(2, 3)
+            w.write(6, mix - 10)
+        }
+        mix_colors(mix, mut planes)
     } else {
         w.write(2, 0) // no transforms
     }
 
-    // Few values can't pay for many histograms.
     let n = planes[0].px.len()
+    if n >= LEAST_LEARNED {
+        write_learned(move planes, limit, mut w)
+        return
+    }
+    // Few values can't pay for many histograms.
     let stride: u64 = if n >= 16_384 { 1 } else if n >= 4096 { 2 } else if n >= 1024 { 4 } else if n >= 256 { 8 } else { 40 }
     let steps: Vec<i32> = []
     for i in 0..ERROR_STEPS.len() {
@@ -101,27 +116,36 @@ priv fn write_planes(move planes: Vec<Plane>, color: bool, shift: u32, limit: u6
             code_weighted(planes[c], steps, shift, of_plane, mut tokens)
         }
     }
-    write_values(tokens, leaves.to_u64(), planes[0].w, is_repetitive(tokens), limit, mut w)
+    write_values(tokens, identity(leaves.to_u64()), planes[0].w, is_repetitive(tokens), limit, mut w)
 }
 
 /// How many bytes values have to take for copies to be worth a search.
 priv const LEAST_COPIED: f64 = 64.0
 
-/// Writes the values of a sub-image after their codes. With `repeats`, puts copies in place of runs that
-/// repeat earlier ones if that is smaller. More than `limit` bytes needn't be as few as possible.
-priv fn write_values(tokens: Vec<u32>, contexts: u64, width: u64, repeats: bool, limit: u64, mut w: BitWriter) {
+/// Writes the values of a sub-image after their codes. `map` has the context of the tokens for each one of the
+/// tree. With `repeats`, puts copies in place of runs that repeat earlier ones if that is smaller. More than
+/// `limit` bytes needn't be as few as possible.
+priv fn write_values(tokens: Vec<u32>, move map: Vec<u8>, width: u64, repeats: bool, limit: u64, mut w: BitWriter) {
+    let contexts = count_contexts(map)
     let size = size_of(tokens, contexts)
     // Values that nearly always follow from their context take no room, as in a picture of one color.
     if repeats && size > LEAST_COPIED {
         let copied = with_copies(tokens, width, contexts, limit)
         if size_of(copied, contexts + 1) < size {
             write_copy_header(mut w)
-            write_coded(copied, contexts + 1, mut w)
+            map.push(contexts.to_u8())
+            write_coded(copied, map, mut w)
             return
         }
     }
     w.write(1, 0) // no LZ77
-    write_coded(tokens, contexts, mut w)
+    write_coded(tokens, map, mut w)
+}
+
+priv fn count_contexts(map: [u8]) -> u64 {
+    let most: u64 = 0
+    for c in map { most = std.num.max(most, c.to_u64() + 1) }
+    most
 }
 
 /// Whether two in three values equal the one before. Photos stay under that. Copies made none of 16
@@ -134,12 +158,12 @@ priv fn is_repetitive(tokens: Vec<u32>) -> bool {
     equal * 3 >= tokens.len() * 2
 }
 
-/// Writes the codes for some tokens, then the tokens.
-priv fn write_coded(tokens: Vec<u32>, contexts: u64, mut w: BitWriter) {
-    let histograms = Vec.filled<Histogram>(contexts, no_counts())
+/// Writes the codes for some tokens, then the tokens. `map` is as for [[write_values]].
+priv fn write_coded(tokens: Vec<u32>, map: [u8], mut w: BitWriter) {
+    let histograms = Vec.filled<Histogram>(count_contexts(map), no_counts())
     count_tokens(tokens, mut histograms)
     let codes = build_codes(mut histograms)
-    write_codes(codes, identity(contexts), mut w)
+    write_codes(codes, map, mut w)
     write_tokens(tokens, codes, mut w)
 }
 
@@ -160,7 +184,7 @@ priv fn write_split(property: u32, above: i32, mut tree: Vec<u32>) {
 /// Writes the tokens that spell a context tree, with their codes.
 priv fn write_tree(tokens: Vec<u32>, mut w: BitWriter) {
     w.write(1, 0) // no LZ77
-    write_coded(tokens, 6, mut w)
+    write_coded(tokens, identity(6), mut w)
 }
 
 priv fn is_flat(p: Plane) -> bool {
@@ -170,16 +194,31 @@ priv fn is_flat(p: Plane) -> bool {
     true
 }
 
-/// Red, green and blue to luma and two differences, reversibly.
-priv fn split_color(mut planes: Vec<Plane>) {
-    for i in 0..planes[0].px.len() {
-        let co = planes[0].px[i] - planes[2].px[i]
-        let base = planes[2].px[i] + (co >> 1)
-        let cg = planes[1].px[i] - base
-        planes[0].px[i] = base + (cg >> 1)
-        planes[1].px[i] = co
-        planes[2].px[i] = cg
+/// Red, green and blue to values that say less about each other, reversibly: luma and two differences for kind
+/// 6, and otherwise one color, and how far others are from it or from the mean of two. [[unmix]] undoes it.
+priv fn mix_colors(mix: u64, mut planes: Vec<Plane>) {
+    if mix == 0 { return }
+    let (kind, order) = (mix % 7, mix / 7)
+    let a = planes[order % 3].px.clone()
+    let b = planes[(order + 1 + order / 3) % 3].px.clone()
+    let c = planes[(order + 2 - order / 3) % 3].px.clone()
+    for i in 0..a.len() {
+        if kind == 6 {
+            let co = a[i] - c[i]
+            let base = c[i] + (co >> 1)
+            let cg = b[i] - base
+            a[i] = base + (cg >> 1)
+            b[i] = co
+            c[i] = cg
+            continue
+        }
+        if kind / 2 == 1 { b[i] -= a[i] }
+        if kind / 2 == 2 { b[i] -= (a[i] + c[i]) >> 1 }
+        if kind % 2 == 1 { c[i] -= a[i] }
     }
+    planes[0].px = move a
+    planes[1].px = move b
+    planes[2].px = move c
 }
 
 /// `2^24 / (i + 1)`.

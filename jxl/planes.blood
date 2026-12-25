@@ -163,17 +163,7 @@ priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Valu
                 n = nodes[by_error[(std.num.clamp(recent, -512, 511) + 512).to_u64()]]
             } else if n.property != LEAF {
                 known[3] = x.to_i32()
-                known[4] = magnitude(top)
-                known[5] = magnitude(left)
-                known[6] = top
-                known[7] = left
-                known[8] = left - known[9]
-                known[9] = left + top - corner
-                known[10] = left - corner
-                known[11] = corner - top
-                known[12] = top - (if x + 1 < w && y > 0 { px[at - w + 1] } else { top })
-                known[13] = top - (if y > 1 { px[at - 2 * w] } else { top })
-                known[14] = left - (if x > 1 { px[at - 2] } else { left })
+                look_around(px, w, x, y, left, top, corner, mut known)
                 known[15] = recent
                 while n.property != LEAF {
                     let v = if n.property < OTHERS { known[n.property] } else { other_property(set, others, n.property - OTHERS, x, y) }
@@ -187,6 +177,25 @@ priv fn read_channel(tree: Tree, set: Set, c: u64, stream: u64, mut values: Valu
         }
     }
     px
+}
+
+/// Sets the properties that follow from the values around one, all from 4 to 14. Before that, number 9 is
+/// that of the value to its left.
+@inline(always)
+@overflow(wrap)
+priv fn look_around(px: [i32], w: u64, x: u64, y: u64, left: i32, top: i32, corner: i32, mut known: [i32; 16]) {
+    let at = y * w + x
+    known[4] = magnitude(top)
+    known[5] = magnitude(left)
+    known[6] = top
+    known[7] = left
+    known[8] = left - known[9]
+    known[9] = left + top - corner
+    known[10] = left - corner
+    known[11] = corner - top
+    known[12] = top - (if x + 1 < w && y > 0 { px[at - w + 1] } else { top })
+    known[13] = top - (if y > 1 { px[at - 2 * w] } else { top })
+    known[14] = left - (if x > 1 { px[at - 2] } else { left })
 }
 
 /// The part of a tree that applies to channel `c` of a stream.

@@ -9,8 +9,8 @@ priv const MAX_COLORS: u64 = 4096
 priv const CLASS_ENDS: [u32; 6] = [0, 1, 2, 3, 7, 15]
 priv const CLASSES: u64 = 7
 
-/// Writes three colors and any alpha as one sub-image, with a palette when that is smaller. `color` is as
-/// for `write_planes`, `limit` as for `write_values`, and `deep` says that samples have 16 bits.
+/// Writes three colors and any alpha as one sub-image, with a palette when that is smaller. `color` says that
+/// they are red, green and blue, `limit` is as for `write_values`, and `deep` says that samples have 16 bits.
 priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u64, mut w: BitWriter) {
     // Colors aren't negative, but differences and other values can be.
     let least: i32 = 0
@@ -18,39 +18,67 @@ priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u
         for v in p.px { if v < 0 { least = -32_768 } }
     }
     let .Some(palette) = find_palette(planes, least) else {
-        let shift = if deep { best_shift(planes, color).0 } else { 0 }
-        write_planes(move planes, color, shift, limit, mut w)
+        let (mix, shift, _) = best_coding(planes, color, deep, std.f64.MAX)
+        write_planes(move planes, mix, shift, limit, mut w)
         return
     }
     let best = BitWriter.new()
     write_indexed(planes, palette, least, limit, mut best)
+    if palette.len() > 16 {
+        let ranked = ranked_planes(planes, palette, least)
+        if best_coding([ranked[1].clone()], false, false, 0.0).2 * LEARNED_SHARE < std.num.min(best.bytes.len(), limit).to_f64() {
+            let trial = BitWriter.new()
+            write_palette_header(palette.len(), planes.len(), mut trial)
+            write_learned(move ranked, limit, mut trial)
+            if trial.bytes.len() < best.bytes.len() { best = move trial }
+        }
+    }
     let size = best.bytes.len()
-    let (shift, sampled) = if deep { best_shift(planes, color) } else { (0u32, sampled_size(planes, color, 0)) }
-    if sampled < size.to_f64() {
+    let enough = std.num.min(size.to_f64(), limit.to_f64() / LEARNED_SHARE)
+    let (mix, shift, sampled) = best_coding(planes, color, deep, enough)
+    if sampled < enough {
         let direct = BitWriter.new()
-        write_planes(move planes, color, shift, std.num.min(size, limit), mut direct)
+        write_planes(move planes, mix, shift, std.num.min(size, limit), mut direct)
         if direct.bytes.len() < size { best = move direct }
     }
     w.append(best)
 }
 
+/// About the least that a learned tree takes of what [[best_coding]] says.
+priv const LEARNED_SHARE: f64 = 0.45
+
 /// Rows per band of a sample, and one in how many bands it takes.
 priv const BAND: u64 = 16
 priv const BAND_STEP: u64 = 8
 
-/// The best `shift` for [[write_planes]] and samples of 16 bits, which can be smooth or as noisy as those of
-/// 8, and about how many bytes the planes take with it.
-priv fn best_shift(planes: Vec<Plane>, color: bool) -> (u32, f64) {
-    let best = (0u32, std.f64.MAX)
-    for shift in [0u32, 2, 4, 6, 8] {
-        let size = sampled_size(planes, color, shift)
-        if size < best.1 { best = (shift, size) }
+/// About the least that another kind of [[mix_colors]] takes of what the first one does.
+priv const MIX_SHARE: f64 = 0.7
+/// Kinds that can be the best.
+priv const MIXES: [u64; 6] = [6, 10, 26, 5, 40, 0]
+
+/// The best `mix` and `shift` for [[write_planes]], and about how many bytes the planes take with them. `mix` is
+/// 0 without `color`, and `shift` without `deep`, as only samples of 16 bits can be noisier than those of 8.
+/// Only tries other kinds of `mix` if they could take fewer than `enough` bytes.
+priv fn best_coding(planes: Vec<Plane>, color: bool, deep: bool, enough: f64) -> (u64, u32, f64) {
+    let (sample, share) = sample_of(planes)
+    let first: u64 = if color { MIXES[0] } else { 0 }
+    let best = (first, 0u32, sampled_size(sample, first, 0) * share)
+    for shift in [2u32, 4, 6, 8] {
+        if !deep { break }
+        let size = sampled_size(sample, first, shift) * share
+        if size < best.2 { best = (first, shift, size) }
+    }
+    if color && best.2 * MIX_SHARE < enough {
+        for mix in MIXES[1..] {
+            let size = sampled_size(sample, mix, best.1) * share
+            if size < best.2 { best = (mix, best.1, size) }
+        }
     }
     best
 }
 
-/// About how many bytes the planes take without a palette or copies, going by some of their rows.
-priv fn sampled_size(planes: Vec<Plane>, color: bool, shift: u32) -> f64 {
+/// Some rows of the planes, and how many times more there are in all.
+priv fn sample_of(planes: Vec<Plane>) -> (Vec<Plane>, f64) {
     let (w, h) = (planes[0].w, planes[0].h)
     let sample: Vec<Plane> = []
     for p in planes {
@@ -62,7 +90,13 @@ priv fn sampled_size(planes: Vec<Plane>, color: bool, shift: u32) -> f64 {
         sample.push(Plane { w, h: px.len() / w, px: move px })
     }
     let share = h.to_f64() / sample[0].h.to_f64()
-    if color { split_color(mut sample) }
+    (move sample, share)
+}
+
+/// About how many bytes planes take without a palette or copies.
+priv fn sampled_size(planes: Vec<Plane>, mix: u64, shift: u32) -> f64 {
+    let sample = planes.clone()
+    mix_colors(mix, mut sample)
     let steps: Vec<i32> = []
     for i in 0..ERROR_STEPS.len() {
         if i % 4 == 0 { steps.push(ERROR_STEPS[i]) }
@@ -75,7 +109,7 @@ priv fn sampled_size(planes: Vec<Plane>, color: bool, shift: u32) -> f64 {
         code_weighted(p, steps, shift, contexts, mut tokens)
         bytes += size_of(tokens, contexts.len())
     }
-    bytes * share
+    bytes
 }
 
 /// The colors of a picture, the most common first, or `.None` with one color or too many.
@@ -120,15 +154,14 @@ priv fn class_of(index: u32) -> u64 {
     c
 }
 
-/// Writes the palette as a plane with a row per channel, then the plane of indices into it.
-priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: u64, mut w: BitWriter) {
-    let colors = palette.len()
+/// Says that a sub-image has a palette of so many colors, for so many channels.
+priv fn write_palette_header(colors: u64, channels: u64, mut w: BitWriter) {
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
     w.write(2, 1) // one transform
     w.write(2, 1) // palette
     w.write(5, 0) // from the first channel
-    w.write(2, planes.len() - 2) // for 3 or 4 channels
+    w.write(2, channels - 2) // for 3 or 4 of them
     if colors < 256 {
         w.write(2, 0)
         w.write(8, colors)
@@ -141,6 +174,42 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: 
     }
     w.write(2, 0) // none of them relative to a prediction
     w.write(4, 0)
+}
+
+/// The palette as a plane with a row per channel, the darkest color first, and the plane of indices into it.
+/// Their values say how alike pixels are, which helps to predict them if there are many colors.
+priv fn ranked_planes(planes: Vec<Plane>, palette: Vec<u64>, least: i32) -> Vec<Plane> {
+    let ranked: Vec<(i32, u64)> = []
+    for color in palette {
+        let light: i32 = 0
+        for c in 0..planes.len() { light += channel(color, least, c) * [3i32, 6, 1, 8][c] }
+        ranked.push((light, color))
+    }
+    ranked.sort()
+    let index_of = Map.new<u64, i32>()
+    for i in 0..ranked.len() { index_of.insert(ranked[i].1, i.to_i32()) }
+    let entries: Vec<i32> = []
+    for c in 0..planes.len() {
+        for r in ranked { entries.push(channel(r.1, least, c)) }
+    }
+    let index = Vec.with_capacity<i32>(planes[0].px.len())
+    let last = ranked[0].1
+    let last_index: i32 = 0
+    for i in 0..planes[0].px.len() {
+        let color = color_at(planes, least, i)
+        if color != last {
+            last = color
+            last_index = index_of.lookup(color) ?? 0
+        }
+        index.push(last_index)
+    }
+    [Plane { w: ranked.len(), h: planes.len(), px: move entries }, Plane { w: planes[0].w, h: planes[0].h, px: move index }]
+}
+
+/// Writes the palette as a plane with a row per channel, then the plane of indices into it.
+priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: u64, mut w: BitWriter) {
+    let colors = palette.len()
+    write_palette_header(colors, planes.len(), mut w)
 
     // The tree goes out breadth first: indices or palette, then the class to the left, then on top.
     let classes = class_of(colors.to_u32() - 1) + 1
@@ -200,5 +269,5 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: 
         let top = if i >= width { index[i - width] } else { left }
         tokens.push(word(contexts[class_of(left) * CLASSES + class_of(top)], pack_signed(last_index.to_i32())))
     }
-    write_values(tokens, leaves.to_u64(), std.num.max(width, colors), true, limit, mut w)
+    write_values(tokens, identity(leaves.to_u64()), std.num.max(width, colors), true, limit, mut w)
 }

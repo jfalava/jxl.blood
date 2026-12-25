@@ -369,7 +369,7 @@ pub fn Parts.write_places(p: Parts, alpha: bool, mut w: BitWriter) {
         }
     }
     w.write(1, 0) // no LZ77
-    write_coded(tokens, 10, mut w)
+    write_coded(tokens, identity(10), mut w)
 }
 
 /// The bits of a positive number with 5 bits of exponent and 10 of mantissa.

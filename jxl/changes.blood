@@ -185,7 +185,7 @@ priv fn undo_changes(move set: Set) -> Vec<Channel> fails { DecodeError } {
     std.mem.replace<Vec<Channel>>(mut set.channels, [])
 }
 
-/// Undoes [[split_color]], which is kind 6, and simpler differences to the first channel.
+/// Undoes [[mix_colors]], but for the order of the channels.
 @overflow(wrap)
 priv fn unmix(kind: u64, mut a: [i32], mut b: [i32], mut c: [i32]) {
     if kind == 0 { return }

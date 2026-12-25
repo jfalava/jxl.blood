@@ -1,0 +1,390 @@
+/// Context trees that fit a picture. A tree sorts the values of its channels by what is around them, so that
+/// each leaf has values that are alike, and picks how a leaf predicts its own. After libjxl's
+/// modular/encoding/enc_ma.cc.
+namespace jxl
+
+/// How many values to learn from at most, spread over all channels.
+priv const SAMPLES: u64 = 1 << 18
+/// The most groups that a property's values are told apart in.
+priv const BINS: u64 = 64
+/// How many samples decide where those start and end.
+priv const RANKED: u64 = 4096
+priv const MAX_LEAVES: u64 = 600
+/// Leaves with like values share contexts, of which tokens have few.
+priv const MAX_SHARED: u64 = 128
+/// Bits a split must save in all, and among the samples, which it always seems to fit better than the rest.
+priv const LEAST_SAVED: f64 = 120.0
+priv const LEAST_SAMPLED: f64 = 24.0
+/// How many earlier channels a tree can look at.
+priv const MOST_OTHERS: u64 = 3
+/// How many predictors leaves choose from, and those.
+priv const PREDICTORS: u64 = 4
+priv const LEARNED_PREDICTORS: [u32; 4] = [WEIGHTED, GRADIENT, 1, 2]
+
+/// What the weighted prediction said for all values of a channel, and the largest error around each.
+priv struct Weighed { priv guesses: Vec<i32>, priv recent: Vec<i32> }
+
+priv struct Samples {
+    priv count: u64,
+    priv properties: Vec<u32>,
+    /// For each property, the values where bins end, and the bin of every sample.
+    priv limits: Vec<Vec<i32>>,
+    priv bins: Vec<Vec<u8>>,
+    /// The symbols that the predictors leave of every sample, 8 bits each.
+    priv symbols: Vec<u32>,
+}
+
+/// The best way found to split some samples, and the bits it saves among them.
+@derive(Copy)
+priv struct Cut { priv property: u64, priv bin: u64, priv saved: f64, priv high: u64, priv low: u64 }
+
+priv fn weigh(c: Channel) -> Weighed {
+    let w = c.w
+    let px = c.px
+    let out = Weighed { guesses: Vec.with_capacity<i32>(px.len()), recent: Vec.with_capacity<i32>(px.len()) }
+    let weighted = Weighted.new(w, USUAL_TUNING)
+    for y in 0..c.h {
+        for x in 0..w {
+            let at = y * w + x
+            let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
+            let top = if y > 0 { px[at - w] } else { left }
+            let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
+            out.recent.push(weighted.predict(x, y, left, top, right, left, top))
+            out.guesses.push(((weighted.guess + 3) >> 3).to_i32())
+            weighted.learn(x, y, px[at])
+        }
+    }
+    out
+}
+
+/// The channels before `c` of the same size, the last one first.
+priv fn earlier(set: Set, c: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for back in 1..std.num.min(c, MOST_OTHERS) + 1 {
+        if alike_in_shape(set.channels[c - back], set.channels[c]) { out.push(c - back) }
+    }
+    out
+}
+
+/// Takes samples of all channels, which have `size` values.
+@overflow(wrap)
+priv fn take_samples(set: Set, weighed: Vec<Weighed>, size: u64) -> Samples {
+    let s = Samples { count: 0, properties: [CHANNEL], limits: [], bins: [], symbols: [] }
+    for p in TOP..16 { s.properties.push(p) }
+    for p in 0..4 * std.num.min(set.channels.len() - 1, MOST_OTHERS) { s.properties.push(OTHERS + p.to_u32()) }
+    let values: Vec<Vec<i32>> = []
+    for _ in s.properties { values.push([]) }
+
+    let step = (size + SAMPLES - 1) / SAMPLES
+    let known = [0i32; 16]
+    for c in 0..set.channels.len() {
+        let (w, h) = (set.channels[c].w, set.channels[c].h)
+        let px = set.channels[c].px
+        let others = earlier(set, c)
+        known[0] = c.to_i32()
+        let random: u32 = 1
+        let wait: u64 = 0
+        for y in 0..h {
+            known[2] = y.to_i32()
+            known[9] = 0
+            for x in 0..w {
+                let at = y * w + x
+                // Steps vary, so that they don't fall in with a pattern.
+                if wait > 0 {
+                    wait -= 1
+                    continue
+                }
+                random = random * 1_664_525 + 1_013_904_223
+                wait = (random >> 8).to_u64() % (2 * step - 1)
+                let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
+                let top = if y > 0 { px[at - w] } else { left }
+                let corner = if x > 0 && y > 0 { px[at - w - 1] } else { left }
+                // What the pixel to the left had.
+                known[9] = if x > 0 { slope_at(px, w, x - 1, y) } else { 0 }
+                known[3] = x.to_i32()
+                look_around(px, w, x, y, left, top, corner, mut known)
+                known[15] = weighed[c].recent[at]
+                for i in 0..s.properties.len() {
+                    let p = s.properties[i]
+                    values[i].push(if p < OTHERS { known[p] } else { other_property(set, others, p - OTHERS, x, y) })
+                }
+                let symbols: u32 = 0
+                for k in 0..PREDICTORS {
+                    let guess = guess_of(LEARNED_PREDICTORS[k], weighed[c], px, w, x, y, left, top, corner)
+                    symbols |= encode_uint(pack_signed(px[at] - guess)).token << (8 * k.to_u32())
+                }
+                s.symbols.push(symbols)
+                s.count += 1
+            }
+        }
+    }
+    for v in values {
+        let limits = limits_of(v)
+        let bins = Vec.with_capacity<u8>(v.len())
+        for value in v { bins.push(bin_of(limits, value).to_u8()) }
+        s.limits.push(move limits)
+        s.bins.push(move bins)
+    }
+    s
+}
+
+/// Left plus top less the corner between them.
+@inline
+@overflow(wrap)
+priv fn slope_at(px: [i32], w: u64, x: u64, y: u64) -> i32 {
+    let at = y * w + x
+    let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
+    let top = if y > 0 { px[at - w] } else { left }
+    left + top - (if x > 0 && y > 0 { px[at - w - 1] } else { left })
+}
+
+@inline
+priv fn guess_of(kind: u32, weighed: Weighed, px: [i32], w: u64, x: u64, y: u64, left: i32, top: i32, corner: i32) -> i32 {
+    if kind == WEIGHTED { weighed.guesses[y * w + x] } else { predict(kind, px, w, x, y, left, top, corner).to_i32() }
+}
+
+/// Values that split others into bins of about the same size.
+priv fn limits_of(values: Vec<i32>) -> Vec<i32> {
+    let ranked: Vec<i32> = []
+    let step = (values.len() + RANKED - 1) / RANKED
+    for i in 0..values.len() / step { ranked.push(values[i * step]) }
+    ranked.sort()
+    let out: Vec<i32> = []
+    for i in 1..BINS {
+        let v = ranked[i * ranked.len() / BINS]
+        if v < ranked[ranked.len() - 1] && (out.len() == 0 || out[out.len() - 1] < v) { out.push(v) }
+    }
+    out
+}
+
+/// How many of `limits` are below `v`.
+@inline
+priv fn bin_of(limits: [i32], v: i32) -> u64 {
+    let (from, to) = (0u64, limits.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if v > limits[mid] { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// `n * log2(n)` for all numbers up to `most`.
+priv fn logs(most: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(most + 1)
+    out.push(0.0)
+    for n in 1..most + 1 { out.push(n.to_f64() * std.f64.log2(n.to_f64())) }
+    out
+}
+
+/// Verbatim bits that follow a symbol.
+@inline
+priv fn verbatim(symbol: u64) -> u64 { if symbol < 16 { 0 } else { symbol / 4 - 2 } }
+
+/// A leaf that can still become a split: which samples it has, and the best way to split them.
+@derive(Copy)
+priv struct Bud { priv from: u64, priv to: u64, priv cut: Cut }
+
+/// A tree for channels that `s` has samples of, out of `values` values.
+priv fn grow(s: Samples, values: u64) -> Vec<Node> {
+    let log = logs(s.count)
+    let least = std.num.max(LEAST_SAVED * s.count.to_f64() / values.to_f64(), LEAST_SAMPLED)
+    let order: Vec<u32> = []
+    for i in 0..s.count { order.push(i.to_u32()) }
+    let counts = Vec.filled<u32>(BINS * PREDICTORS * ALPHABET, 0)
+    // The samples of each leaf are together in `order`. The leaf that saves the most is split first.
+    let nodes: Vec<Node> = [Node { property: LEAF, split: 0, next: 0, predictor: WEIGHTED, step: 1 }]
+    let buds: Vec<Bud> = [Bud { from: 0, to: s.count, cut: best_cut(s, order, log, mut counts) }]
+    for _ in 1..MAX_LEAVES {
+        let at: u64 = 0
+        for i in 0..buds.len() { if buds[i].cut.saved > buds[at].cut.saved { at = i } }
+        let bud = buds[at]
+        let cut = bud.cut
+        if cut.saved < least { break }
+        let bins = s.bins[cut.property]
+        let below: Vec<u32> = []
+        let mid = bud.from
+        for k in bud.from..bud.to {
+            let i = order[k]
+            if bins[i].to_u64() > cut.bin {
+                order[mid] = i
+                mid += 1
+            } else {
+                below.push(i)
+            }
+        }
+        for i in 0..below.len() { order[mid + i] = below[i] }
+        nodes[at] = Node { property: s.properties[cut.property], split: s.limits[cut.property][cut.bin], next: nodes.len(), predictor: ZERO, step: 1 }
+        buds[at].cut.saved = 0.0
+        for (from, to, kind) in [(bud.from, mid, cut.high), (mid, bud.to, cut.low)] {
+            nodes.push(Node { property: LEAF, split: 0, next: 0, predictor: LEARNED_PREDICTORS[kind], step: 1 })
+            buds.push(Bud { from, to, cut: best_cut(s, order[from..to], log, mut counts) })
+        }
+    }
+    in_order(nodes)
+}
+
+/// The same tree breadth first, as files have it, with the leaves numbered.
+priv fn in_order(nodes: Vec<Node>) -> Vec<Node> {
+    let out: Vec<Node> = [nodes[0]]
+    let next: u64 = 0
+    for leaves in 0..nodes.len() / 2 + 1 {
+        while out[next].property != LEAF {
+            let from = out[next].next
+            out[next].next = out.len()
+            out.push(nodes[from])
+            out.push(nodes[from + 1])
+            next += 1
+        }
+        out[next].next = leaves
+        next += 1
+    }
+    out
+}
+
+/// How to split samples to save the most bits. `counts` is room to count in, and stays all 0.
+priv fn best_cut(s: Samples, order: [u32], log: Vec<f64>, mut counts: Vec<u32>) -> Cut {
+    let best = Cut { property: 0, bin: 0, saved: 0.0, high: 0, low: 0 }
+    let whole = [0u32; 512]
+    let packed = Vec.with_capacity<u32>(order.len())
+    for i in order {
+        let symbols = s.symbols[i]
+        packed.push(symbols)
+        for k in 0..PREDICTORS { whole[k * ALPHABET + symbol_of(symbols, k)] += 1 }
+    }
+    let now = std.f64.MAX
+    let symbols: u64 = 1
+    for k in 0..PREDICTORS {
+        let bits = log[order.len()]
+        for v in 0..ALPHABET {
+            let c = whole[k * ALPHABET + v]
+            if c == 0 { continue }
+            symbols = std.num.max(symbols, v + 1)
+            bits += c.to_f64() * verbatim(v).to_f64() - log[c]
+        }
+        now = std.num.min(now, bits)
+    }
+    if now < LEAST_SAMPLED { return best }
+    for p in 0..s.properties.len() {
+        let bins = s.bins[p]
+        let all = s.limits[p].len() + 1
+        if all < 2 { continue }
+        let filled = [0u32; 64]
+        for j in 0..order.len() {
+            let bin = bins[order[j]].to_u64()
+            let at = bin * PREDICTORS * ALPHABET
+            filled[bin] += 1
+            for k in 0..PREDICTORS { counts[at + k * ALPHABET + symbol_of(packed[j], k)] += 1 }
+        }
+        let lows = [(std.f64.MAX, 0u64); 64]
+        let highs = [(std.f64.MAX, 0u64); 64]
+        for k in 0..PREDICTORS {
+            let above = [0u32; 128]
+            let below = [0u32; 128]
+            let (count, plain_low, plain_high) = (0u64, 0.0f64, 0.0f64)
+            for v in 0..symbols {
+                above[v] = whole[k * ALPHABET + v]
+                plain_high += above[v].to_f64() * verbatim(v).to_f64() - log[above[v]]
+            }
+            for b in 0..all {
+                if filled[b] == 0 { continue }
+                let from = (b * PREDICTORS + k) * ALPHABET
+                for v in 0..symbols {
+                    let c = counts[from + v]
+                    if c == 0 { continue }
+                    counts[from + v] = 0
+                    let raw = c.to_f64() * verbatim(v).to_f64()
+                    plain_low += log[below[v]] - log[below[v] + c] + raw
+                    plain_high += log[above[v]] - log[above[v] - c] - raw
+                    below[v] += c
+                    above[v] -= c
+                }
+                count += filled[b].to_u64()
+                if count == order.len() { continue }
+                let low = plain_low + log[count]
+                let high = plain_high + log[order.len() - count]
+                if low < lows[b].0 { lows[b] = (low, k) }
+                if high < highs[b].0 { highs[b] = (high, k) }
+            }
+        }
+        for b in 0..all - 1 {
+            let saved = now - lows[b].0 - highs[b].0
+            if saved > best.saved { best = Cut { property: p, bin: b, saved, high: highs[b].1, low: lows[b].1 } }
+        }
+    }
+    best
+}
+
+/// The symbol that predictor `k` leaves, out of those of all.
+@inline(always)
+priv fn symbol_of(packed: u32, k: u64) -> u64 { ((packed >> (8 * k.to_u32())) & 255).to_u64() }
+
+/// Writes planes with a tree of their own, after the header of their sub-image.
+priv fn write_learned(move planes: Vec<Plane>, limit: u64, mut w: BitWriter) {
+    let set = Set { channels: [], palettes: 0, bits: 0, changes: [], tuning: USUAL_TUNING }
+    let weighed: Vec<Weighed> = []
+    let (size, widest) = (0u64, 0u64)
+    for p in planes {
+        size += p.px.len()
+        widest = std.num.max(widest, p.w)
+        let c = Channel { w: p.w, h: p.h, across: 0, down: 0, px: p.px.clone() }
+        weighed.push(weigh(c))
+        set.channels.push(move c)
+    }
+    let nodes = grow(take_samples(set, weighed, size), size)
+    let tree: Vec<u32> = []
+    let leaves: u64 = 0
+    for t in nodes {
+        if t.property == LEAF {
+            write_leaf(t.predictor, 0, mut tree)
+            leaves += 1
+        } else {
+            write_split(t.property, t.split, mut tree)
+        }
+    }
+    write_tree(tree, mut w)
+    let tokens = Vec.with_capacity<u32>(size)
+    let places = Vec.with_capacity<u16>(size)
+    for c in 0..planes.len() { code_channel(set, c, weighed[c], nodes, mut tokens, mut places) }
+    let histograms = Vec.filled<Histogram>(leaves, no_counts())
+    for i in 0..tokens.len() {
+        let leaf = places[i].to_u64()
+        histograms[leaf].counts[encode_uint(tokens[i]).token] += 1
+        histograms[leaf].total += 1
+    }
+    let map: Vec<u8> = []
+    for group in gather(mut histograms, MAX_SHARED).0 { map.push(group.to_u8()) }
+    for i in 0..tokens.len() { tokens[i] = word(map[places[i]].to_u32(), tokens[i]) }
+    write_values(tokens, move map, widest, is_repetitive(tokens), limit, mut w)
+}
+
+/// Appends how far the values of channel `c` are from what their leaf predicts, and which leaf that is.
+@overflow(wrap)
+priv fn code_channel(set: Set, c: u64, weighed: Weighed, tree: Vec<Node>, mut tokens: Vec<u32>, mut places: Vec<u16>) {
+    let (w, h) = (set.channels[c].w, set.channels[c].h)
+    let px = set.channels[c].px
+    let nodes = prune(tree, c.to_i32(), 0)
+    let others = earlier(set, c)
+    let known = [0i32; 16]
+    known[0] = c.to_i32()
+    for y in 0..h {
+        known[2] = y.to_i32()
+        known[9] = 0
+        for x in 0..w {
+            let at = y * w + x
+            let left: i32 = if x > 0 { px[at - 1] } else if y > 0 { px[at - w] } else { 0 }
+            let top = if y > 0 { px[at - w] } else { left }
+            let corner = if x > 0 && y > 0 { px[at - w - 1] } else { left }
+            known[3] = x.to_i32()
+            look_around(px, w, x, y, left, top, corner, mut known)
+            known[15] = weighed.recent[at]
+            let n = nodes[0]
+            while n.property != LEAF {
+                let v = if n.property < OTHERS { known[n.property] } else { other_property(set, others, n.property - OTHERS, x, y) }
+                n = nodes[if v > n.split { n.next } else { n.next + 1 }]
+            }
+            let guess = guess_of(n.predictor, weighed, px, w, x, y, left, top, corner)
+            tokens.push(pack_signed(px[at] - guess))
+            places.push(n.next.to_u16())
+        }
+    }
+}

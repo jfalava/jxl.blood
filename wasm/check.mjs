@@ -441,6 +441,39 @@ for (const [name, message, ...rest] of [
   check("one busy band", Buffer.compare(convert(module, file, { quality: 80 }), convert(module, file, { quality: 100 })) && "not the exact file");
 }
 
+// Grain in a tile that repeats every 200 rows. The encoder looks at 64 of every 512, which don't show that, so
+// it has to compare all of them. The exact file takes 166 kB, and the lossy one 245 kB.
+{
+  const [w, h] = [1100, 1024];
+  let seed = 1;
+  const tile = Uint8Array.from({ length: w * 200 }, () => 7 * ((seed = (seed * 48271) % 2147483647) % 36));
+  const pixels = Buffer.alloc(w * h * 3);
+  for (let i = 0; i < w * h; i++) pixels.fill(tile[i % tile.length], i * 3, i * 3 + 3);
+  const file = png(w, h, 3, pixels);
+  check("a tile", Buffer.compare(convert(module, file, { quality: 40 }), convert(module, file, { quality: 100 })) && "not the exact file");
+}
+
+// A drawing with soft edges on a transparent background, lossless. What the values around a pixel are says a
+// lot about it, in one way inside of the shapes and in another at their edges. With contexts that only follow
+// from the last errors, the file takes 52 kB. Now it takes 16 kB.
+{
+  const [w, h] = [600, 400];
+  const pixels = Buffer.alloc(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    const [x, y] = [i % w, Math.floor(i / w)];
+    const near = Math.min(...[0, 1, 2, 3, 4, 5].map((k) => Math.hypot(x - 60 - 95 * k, y - 200 - 90 * Math.sin(2 * k)) - 45 - 6 * k));
+    const alpha = Math.max(0, Math.min(1, 0.5 - near / 3));
+    const shade = 1 + 0.3 * Math.sin(x / 40) - y / 900;
+    if (alpha > 0) pixels.set([200 * shade, 120 * shade + 30 * (near < -20), 90 * shade, 255 * alpha].map((v) => Math.min(255, Math.round(v))), i * 4);
+  }
+  const source = { w, h, channels: 4, pixels };
+  const file = convert(module, png(w, h, 4, pixels), { quality: 100 });
+  const { decoded, problem } = decode(file, source);
+  const exact = decoded && psnr(source, decoded, { c1: 4 }) === Infinity;
+  check("soft drawing", problem ?? (!exact ? "pixels changed" : file.length > 20_000 && `${file.length} bytes, expected 20000`));
+  checkDecoder("soft drawing", file, source, decoded, 0);
+}
+
 // A gray photo on a white page, lossless. It has few colors, but a palette would hide how close they are.
 {
   const [w, h] = [600, 400];
