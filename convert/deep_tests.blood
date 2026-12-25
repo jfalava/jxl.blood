@@ -1,0 +1,50 @@
+namespace jxl.convert
+
+/// Samples across the whole range, of which none fits in 8 bits.
+priv fn deep_sample(w: u64, h: u64, clear: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..w * h {
+        for c in 0..3u64 { out.push((i * 7919 * (c + 1) % 65_000 / 257 * 257 + 1 + c).to_u16()) }
+        out.push(if clear { (i * 263 % 65_535).to_u16() } else { 65_535 })
+    }
+    out
+}
+
+test "keeps all 16 bits of PNG files" {
+    for clear in [false, true] {
+        let px = deep_sample(37, 23, clear)
+        let file = convert(deep_png(px, 37, 23), 0, 0.0)?
+        assert jxl.probe(file, 1000)?.bits == 16
+        assert jxl.decode16(file, 1000)?.rgba == px
+    }
+}
+
+test "shrinking keeps an even color even" {
+    let px: Vec<u16> = []
+    for _ in 0..90u64 * 40 { px.append_copy([1234u16, 40_000, 65_000, 30_000]) }
+    let file = convert(deep_png(px, 90, 40), 30, 0.0)?
+    let small = jxl.decode16(file, 1000)?
+    assert small.width == 30 && small.height == 13
+    for i in 0..small.rgba.len() { assert (small.rgba[i].to_i32() - px[i % 4].to_i32()).abs() <= 1 }
+}
+
+test "damaged 16-bit PNG files fail instead of trapping" {
+    let good = deep_png(deep_sample(20, 11, true), 20, 11)
+    let seed: u64 = 88_172_645_463_325_252
+    for round in 0..3000u64 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        let file = good.clone()
+        let at = 8 + (seed >> 20) % (if round % 2 == 0 { 60 } else { file.len() - 8 })
+        file[at] ^= 1u8 << (seed % 8).to_u8()
+        // A right checksum gets damage in the header past the first look.
+        let sum = std.hash.crc32(file[12..29])
+        for i in 0..4u64 { file[29 + i] = (sum >> (24 - 8 * i.to_u32())).to_u8() }
+        if round % 7 == 0 { file.truncate((seed >> 9) % file.len()) }
+        let _ = try { read_deep(file, 100_000)? is .Some(_) } catch {
+            image.Error.Malformed | image.Error.Unsupported => false,
+            image.Error.PixelLimit { .. } => false,
+        }
+    }
+}

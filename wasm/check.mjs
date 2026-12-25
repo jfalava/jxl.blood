@@ -567,6 +567,43 @@ function cjxl(file, ...options) {
   }
 }
 
+// The same for this repository's encoder. Neighbors as far apart as they can be bring in the largest values
+// that a file can hold.
+{
+  const [w, h] = [301, 203];
+  const kinds = {
+    waves: (x, y, c) => Math.round(32768 + 32000 * Math.sin((x * (c + 1) + y) / 60)),
+    extremes: (x, y, c) => ((x * 7919 + y * 104729 + c * 31) % 11 < 5 ? 1 : 65534),
+    colors: (x, y, c) => [3, 1000, 40001, 65534][((x >> 3) + (y >> 3) * c) % 4],
+  };
+  for (const [kind, sample] of Object.entries(kinds)) {
+    for (const channels of [3, 4]) {
+      const rgba = Uint16Array.from({ length: w * h * 4 }, (_, i) => {
+        const [x, y, c] = [(i >> 2) % w, Math.floor((i >> 2) / w), i % 4];
+        return c < channels ? sample(x, y, c) : 65535;
+      });
+      for (const quality of [100, 90]) {
+        const name = `${kind}, ${channels} channels of 16 bits, quality ${quality}`;
+        const file = encode(module, rgba, w, h, { quality });
+        const { decoded, problem } = decode(file, { w, h, channels }, "--bits_per_sample=16");
+        const place = (i) => Math.floor(i / 4) * channels + (i % 4);
+        const wrong = decoded ? rgba.map((v, i) => (i % 4 < channels ? Math.abs(decoded.readUInt16BE(place(i) * 2) - v) : 0)) : [];
+        const off = wrong.reduce((most, d, i) => (quality === 100 || i % 4 === 3 ? Math.max(most, d) : most), 0);
+        check(name, problem ?? (off && `${off} off`));
+        if (quality === 90 && kind === "waves" && decoded) {
+          // More bits can't make colors worse than those of the same picture with 8.
+          const plain = decode(encode(module, Uint8Array.from(rgba, (v) => Math.round(v / 257)), w, h, { quality }), { w, h, channels });
+          const squares = (sum, d, i) => (i % 4 === 3 ? sum : sum + d * d);
+          const few = plain.decoded ? rgba.map((v, i) => (i % 4 < channels ? Math.abs(plain.decoded[place(i)] * 257 - v) : 0)) : [];
+          const [error, usual] = [wrong.reduce(squares, 0), few.reduce(squares, 0)];
+          check(`${name}, against 8 bits`, plain.problem ?? (error > usual * 1.02 && `${(error / usual).toFixed(2)} times the error`));
+        }
+        if (quality === 100) check(`${name}, decoded in wasm`, !Buffer.from(decodeInWasm(module, file, { bits: 16 }).rgba.buffer).equals(Buffer.from(rgba.buffer)) && "changed pixels");
+      }
+    }
+  }
+}
+
 // A colorful JPEG file with a quarter of the color samples, which `cjxl` repacks instead of storing its pixels.
 {
   const jpeg = Buffer.from(

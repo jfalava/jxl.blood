@@ -2,9 +2,9 @@
 /// The stored form is libjxl's icc_codec_common.cc.
 namespace jxl
 
-/// How to read the pixels: linear light for each byte of red, then green, then blue, and how much
+/// How to read the pixels: linear light for each value of red, then green, then blue, and how much
 /// of each goes into the eye's long, medium and short wavelength responses.
-priv struct Space { priv linear: [f32; 768], priv mix: [f32; 9] }
+priv struct Space { priv linear: Vec<f32>, priv mix: [f32; 9] }
 
 /// How a file says which colors it holds. Decoders without color management can only show the named
 /// ones properly.
@@ -34,29 +34,38 @@ priv const XYZ_TO_SRGB: [f32; 9] = [
     0.0719453, -0.2289914, 1.4052427,
 ]
 
-/// Red, green and blue on the same curve, sRGB's or a plain power.
-priv fn space_with(mix: [f32; 9], power: Option<f64>) -> Space {
-    let linear = [0.0f32; 768]
-    for i in 0..768u64 {
-        let v = (i % 256).to_f64() / 255.0
-        linear[i] = (if power is .Some(p) {
+/// Red, green and blue on the same curve, sRGB's or a plain power, for `levels` values each.
+priv fn space_with(mix: [f32; 9], power: Option<f64>, levels: u64) -> Space {
+    let one = Vec.with_capacity<f32>(levels)
+    for i in 0..levels {
+        let v = i.to_f64() / (levels - 1).to_f64()
+        one.push((if power is .Some(p) {
             std.f64.pow(v, p)
-        } else if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32()
+        } else if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32())
     }
+    let linear = Vec.with_capacity<f32>(3 * levels)
+    for _ in 0..3 { linear.append_copy(one) }
     Space { linear, mix }
 }
 
-/// How to read pixels with this profile, and how to describe them. An unusable profile means sRGB.
+/// How to read pixels of 256 levels with this profile, and how to describe them. An unusable profile
+/// means sRGB.
 priv fn colors_of(icc: [u8], lossless: bool) -> (Space, Colors) {
-    let srgb = space_with(SRGB_MIX, .None)
-    if space_of(icc) is .Some(found) {
+    let srgb = space_with(SRGB_MIX, .None, 256)
+    if space_of(icc, 256) is .Some(found) {
         if alike(found, srgb) { return (srgb, .Srgb) }
-        if alike(found, space_with(P3_MIX, .None)) { return (found, .DisplayP3) }
-        if alike(found, space_with(ADOBE_MIX, .Some(563.0 / 256.0))) { return (found, .AdobeRgb) }
+        if alike(found, space_with(P3_MIX, .None, 256)) { return (found, .DisplayP3) }
+        if alike(found, space_with(ADOBE_MIX, .Some(563.0 / 256.0), 256)) { return (found, .AdobeRgb) }
         return (found, .Profile)
     }
     // Lossless files keep the numbers in the pixels, whatever they mean.
     (srgb, if lossless && is_profile_for(icc, b"RGB ") { .Profile } else { .Srgb })
+}
+
+/// The same space for pixels of `levels` levels.
+priv fn deepened(icc: [u8], colors: Colors, levels: u64) -> Space {
+    let found: Option<Space> = if colors == .Srgb { .None } else { space_of(icc, levels) }
+    found ?? space_with(SRGB_MIX, .None, levels)
 }
 
 /// Whether the two give nearly the same color for every pixel.
@@ -116,17 +125,17 @@ priv fn tag(icc: [u8], name: [u8]) -> [u8] {
 
 /// How to read pixels in a profile made of three primaries and three curves. `.None` for any
 /// other kind, such as one with lookup tables only, and for light far beyond white, or not a number.
-priv fn space_of(icc: [u8]) -> Option<Space> {
+priv fn space_of(icc: [u8], levels: u64) -> Option<Space> {
     if !is_profile_for(icc, b"RGB ") || !has(icc, 20, b"XYZ ") { return .None }
     let primaries = [tag(icc, b"rXYZ"), tag(icc, b"gXYZ"), tag(icc, b"bXYZ")]
     let curves = [tag(icc, b"rTRC"), tag(icc, b"gTRC"), tag(icc, b"bTRC")]
-    let out = Space { linear: [0.0f32; 768], mix: [0.0f32; 9] }
+    let out = Space { linear: Vec.with_capacity<f32>(3 * levels), mix: [0.0f32; 9] }
     for c in 0..3u64 {
         if !has(primaries[c], 0, b"XYZ ") || primaries[c].len() < 20 { return .None }
-        for i in 0..256u64 {
-            let light = curve(curves[c], i.to_f32() / 255.0) ?? return .None
+        for i in 0..levels {
+            let light = curve(curves[c], i.to_f32() / (levels - 1).to_f32()) ?? return .None
             if !(light.abs() <= 2.0) { return .None }
-            out.linear[c * 256 + i] = light
+            out.linear.push(light)
         }
         for row in 0..3u64 {
             for k in 0..3u64 {

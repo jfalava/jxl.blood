@@ -10,18 +10,22 @@ priv const CLASS_ENDS: [u32; 6] = [0, 1, 2, 3, 7, 15]
 priv const CLASSES: u64 = 7
 
 /// Writes three colors and any alpha as one sub-image, with a palette when that is smaller. `color` is as
-/// for `write_planes`, and `limit` as for `write_values`.
-priv fn write_picture(move planes: Vec<Plane>, color: bool, limit: u64, mut w: BitWriter) {
-    let .Some(palette) = find_palette(planes) else {
-        write_planes(move planes, color, limit, mut w)
+/// for `write_planes`, `limit` as for `write_values`, and `deep` says that samples have 16 bits.
+priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u64, mut w: BitWriter) {
+    // Colors aren't negative, but other values can be.
+    let least: i32 = if color { 0 } else { -32_768 }
+    let .Some(palette) = find_palette(planes, least) else {
+        let shift = if deep { best_shift(planes, color).0 } else { 0 }
+        write_planes(move planes, color, shift, limit, mut w)
         return
     }
     let best = BitWriter.new()
-    write_indexed(planes, palette, limit, mut best)
+    write_indexed(planes, palette, least, limit, mut best)
     let size = best.bytes.len()
-    if sampled_size(planes, color) < size.to_f64() {
+    let (shift, sampled) = if deep { best_shift(planes, color) } else { (0u32, sampled_size(planes, color, 0)) }
+    if sampled < size.to_f64() {
         let direct = BitWriter.new()
-        write_planes(move planes, color, std.num.min(size, limit), mut direct)
+        write_planes(move planes, color, shift, std.num.min(size, limit), mut direct)
         if direct.bytes.len() < size { best = move direct }
     }
     w.append(best)
@@ -31,8 +35,19 @@ priv fn write_picture(move planes: Vec<Plane>, color: bool, limit: u64, mut w: B
 priv const BAND: u64 = 16
 priv const BAND_STEP: u64 = 8
 
+/// The best `shift` for [[write_planes]] and samples of 16 bits, which can be smooth or as noisy as those of
+/// 8, and about how many bytes the planes take with it.
+priv fn best_shift(planes: Vec<Plane>, color: bool) -> (u32, f64) {
+    let best = (0u32, std.f64.MAX)
+    for shift in [0u32, 2, 4, 6, 8] {
+        let size = sampled_size(planes, color, shift)
+        if size < best.1 { best = (shift, size) }
+    }
+    best
+}
+
 /// About how many bytes the planes take without a palette or copies, going by some of their rows.
-priv fn sampled_size(planes: Vec<Plane>, color: bool) -> f64 {
+priv fn sampled_size(planes: Vec<Plane>, color: bool, shift: u32) -> f64 {
     let (w, h) = (planes[0].w, planes[0].h)
     let sample: Vec<Plane> = []
     for p in planes {
@@ -54,19 +69,19 @@ priv fn sampled_size(planes: Vec<Plane>, color: bool) -> f64 {
     let bytes: f64 = 0.0
     for p in sample {
         let tokens: Vec<u32> = []
-        code_weighted(p, steps, contexts, mut tokens)
+        code_weighted(p, steps, shift, contexts, mut tokens)
         bytes += size_of(tokens, contexts.len())
     }
     bytes * share
 }
 
 /// The colors of a picture, the most common first, or `.None` with one color or too many.
-priv fn find_palette(planes: Vec<Plane>) -> Option<Vec<u64>> {
+priv fn find_palette(planes: Vec<Plane>, least: i32) -> Option<Vec<u64>> {
     let counts = Map.new<u64, u32>()
-    let last = color_at(planes, 0)
+    let last = color_at(planes, least, 0)
     let run: u32 = 0
     for i in 0..planes[0].px.len() {
-        let color = color_at(planes, i)
+        let color = color_at(planes, least, i)
         if color != last {
             counts.insert(last, (counts.lookup(last) ?? 0) + run)
             if counts.len() > MAX_COLORS { return .None }
@@ -85,16 +100,16 @@ priv fn find_palette(planes: Vec<Plane>) -> Option<Vec<u64>> {
     .Some(palette)
 }
 
-/// All channels of a pixel in one number, the first one lowest.
+/// All channels of a pixel in one number, the first one lowest. Values go from `least` to 65,535 more.
 @inline
-priv fn color_at(planes: Vec<Plane>, i: u64) -> u64 {
+priv fn color_at(planes: Vec<Plane>, least: i32, i: u64) -> u64 {
     let out: u64 = 0
-    for c in 0..planes.len() { out |= (planes[c].px[i] + 32_768).to_u64() << (16 * c.to_u32()) }
+    for c in 0..planes.len() { out |= (planes[c].px[i] - least).to_u64() << (16 * c.to_u32()) }
     out
 }
 
 @inline
-priv fn channel(color: u64, c: u64) -> i32 { ((color >> (16 * c.to_u32())) & 65_535).to_i32() - 32_768 }
+priv fn channel(color: u64, least: i32, c: u64) -> i32 { ((color >> (16 * c.to_u32())) & 65_535).to_i32() + least }
 
 priv fn class_of(index: u32) -> u64 {
     let c: u64 = 0
@@ -103,7 +118,7 @@ priv fn class_of(index: u32) -> u64 {
 }
 
 /// Writes the palette as a plane with a row per channel, then the plane of indices into it.
-priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, limit: u64, mut w: BitWriter) {
+priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: u64, mut w: BitWriter) {
     let colors = palette.len()
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
@@ -164,7 +179,7 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, limit: u64, mut w: 
     let entries: Vec<i32> = []
     for i in 0..colors { index_of.insert(palette[i], i.to_u32()) }
     for c in 0..planes.len() {
-        for color in palette { entries.push(channel(color, c)) }
+        for color in palette { entries.push(channel(color, least, c)) }
     }
     code_plane(entries, colors, 0, 0, colors, planes.len(), .Some(of_palette), mut tokens)
     let width = planes[0].w
@@ -172,7 +187,7 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, limit: u64, mut w: 
     let last = palette[0]
     let last_index: u32 = 0
     for i in 0..planes[0].px.len() {
-        let color = color_at(planes, i)
+        let color = color_at(planes, least, i)
         if color != last {
             last = color
             last_index = index_of.lookup(color) ?? 0

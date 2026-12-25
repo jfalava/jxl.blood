@@ -41,7 +41,7 @@ const module = new WebAssembly.Module(readFileSync("out/jxl.wasm"));
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
-`encode` takes pixels instead of a file, such as those of a canvas. In a browser, call it in a worker.
+`encode` takes pixels instead of a file, such as those of a canvas, or a `Uint16Array` for 16 bits. In a browser, call it in a worker.
 
 ```js
 const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
@@ -115,7 +115,7 @@ fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
 }
 ```
 
-`jxl.encode`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
+`jxl.encode`, `jxl.encode16`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
 `jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
 API. Blood 0.0.22 can't hide the other public names, which can change at any time.
 
@@ -144,7 +144,9 @@ exactly if that is smaller, and then it has no such preview.
 
 ## Limits
 
-- Pixels are read as 8-bit, so a 16-bit PNG loses its extra precision even at quality 100.
+- PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
+  16-bit files come in a container and need a decoder for level 10 of the format.
+- Lossless 16-bit photos take about as much as from `cjxl`: 0 to 2% less over 4 of them.
 - Color profiles come from ICC data in JPEG, PNG and WebP files. PNG's `gAMA`, `cHRM` and `cICP`
   chunks are ignored. Lossy files read pixels as sRGB when the profile is for gray or CMYK, or is
   made of lookup tables.

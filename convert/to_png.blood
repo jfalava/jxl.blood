@@ -94,21 +94,26 @@ priv fn filter_row(filter: u8, above: [u8], here: [u8], pixel: u64, mut out: [u8
     let sum: u64 = 0
     for i in 0..out.len() {
         let (left, top, corner) = (here[i].to_i32(), above[i + pixel].to_i32(), above[i].to_i32())
-        let guess = match filter {
-            0 => 0,
-            1 => left,
-            2 => top,
-            3 => (left + top) / 2,
-            _ => {
-                let (a, b, c) = ((top - corner).abs(), (left - corner).abs(), (left + top - 2 * corner).abs())
-                if a <= b && a <= c { left } else if b <= c { top } else { corner }
-            },
-        }
-        let v = ((here[i + pixel].to_i32() - guess) & 0xff).to_u8()
+        let v = ((here[i + pixel].to_i32() - guess_byte(filter, left, top, corner)) & 0xff).to_u8()
         out[i] = v
         sum += std.num.min(v.to_u64(), 256 - v.to_u64())
     }
     sum
+}
+
+/// What a PNG filter expects a byte to be, from those of the pixels around it.
+@inline
+priv fn guess_byte(filter: u8, left: i32, top: i32, corner: i32) -> i32 {
+    match filter {
+        0 => 0,
+        1 => left,
+        2 => top,
+        3 => (left + top) / 2,
+        _ => {
+            let (a, b, c) = ((top - corner).abs(), (left - corner).abs(), (left + top - 2 * corner).abs())
+            if a <= b && a <= c { left } else if b <= c { top } else { corner }
+        },
+    }
 }
 
 priv fn add_chunk(name: [u8], body: [u8], mut out: Vec<u8>) {

@@ -11,7 +11,7 @@ priv const RAW: u32 = 224
 priv const COPY: u32 = 0x80_0000
 priv const MIN_COPY: u64 = 3
 /// The symbol of the shortest copy.
-priv const FIRST_LENGTH: u32 = 64
+priv const FIRST_LENGTH: u32 = 88
 priv const MAX_CLUSTERS: u64 = 48
 /// Bits a histogram must save before it gets its own code.
 priv const MIN_SAVING: f64 = 24.0
@@ -34,7 +34,7 @@ priv struct Code {
 @derive(Copy)
 priv struct Coded { priv token: u32, priv nbits: u32, priv bits: u32 }
 
-/// Splits a value into a symbol and the low bits that follow it verbatim. Values below 65,536 get
+/// Splits a value into a symbol and the low bits that follow it verbatim. Values below 2^22 get
 /// symbols below `FIRST_LENGTH`, and copy lengths the ones from there on.
 @inline
 @overflow(wrap)

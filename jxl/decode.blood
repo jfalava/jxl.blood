@@ -269,20 +269,32 @@ priv fn is_whole(header: Header) -> bool {
     true
 }
 
-/// What decoded pixels can be made of.
+/// What pixels can be made of.
 priv trait Sample {
     /// Rounds a value from 0 to 1, or the closer one of those.
     fn of(v: f32) -> Self
+    /// Its place among all values, from 0 on.
+    fn level(v: Self) -> u64
+    /// The closest byte.
+    fn byte(v: Self) -> u32
 }
 
 impl Sample for u8 {
     @inline(always)
     fn of(v: f32) -> u8 { if v < 1.0 { if v > 0.0 { (v * 255.0 + 0.5).to_u8() } else { 0 } } else { 255 } }
+    @inline(always)
+    fn level(v: u8) -> u64 { v.to_u64() }
+    @inline(always)
+    fn byte(v: u8) -> u32 { v.to_u32() }
 }
 
 impl Sample for u16 {
     @inline(always)
     fn of(v: f32) -> u16 { if v < 1.0 { if v > 0.0 { (v * 65535.0 + 0.5).to_u16() } else { 0 } } else { 65535 } }
+    @inline(always)
+    fn level(v: u16) -> u64 { v.to_u64() }
+    @inline(always)
+    fn byte(v: u16) -> u32 { (v.to_u32() + 128) / 257 }
 }
 
 /// Turns a frame that is the whole picture into samples.

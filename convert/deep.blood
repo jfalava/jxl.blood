@@ -1,0 +1,170 @@
+/// PNG files with 16 bits per sample, of which the `image` package only keeps 8: reading them, and making
+/// them smaller.
+namespace jxl.convert
+
+/// A picture with four samples per pixel: red, green, blue and alpha.
+priv struct Deep { priv w: u64, priv h: u64, priv rgba: Vec<u16> }
+
+/// Reads a PNG file, or returns `.None` if it isn't one with 16 bits.
+priv fn read_deep(file: [u8], max_pixels: u64) -> Option<Deep> fails { image.Error } {
+    if !starts(file, 0, b"\x89PNG\r\n\x1a\n") || !starts(file, 12, b"IHDR") || file.len() < 33 || file[24] != 16 { return .None }
+    let (w, h) = (number(file, 16, 4, true).to_u64(), number(file, 20, 4, true).to_u64())
+    let kind = file[25]
+    if w == 0 || h == 0 || w > 0x7fff_ffff || h > 0x7fff_ffff || file[26] != 0 || file[27] != 0 || file[28] > 1 { fail .Malformed }
+    if w * h > max_pixels { fail .PixelLimit { w: w.to_u32(), h: h.to_u32() } }
+    let samples: u64 = match kind { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => fail .Malformed }
+    let clear: Option<[u8]> = .None
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    let ended = false
+    while !ended {
+        let size = number_or_none(file, at)?
+        let body = at + 8
+        if size > file.len() - body || file.len() - body - size < 4 { fail .Malformed }
+        if std.hash.crc32(file[at + 4..body + size]) != number(file, body + size, 4, true) {
+            // Damage only matters in chunks that hold pixels.
+            if file[at + 4] & 0x20 == 0 { fail .Malformed }
+        } else if starts(file, at + 4, b"IDAT") {
+            packed.append_copy(file[body..body + size].to_vec())
+        } else if starts(file, at + 4, b"tRNS") {
+            // One color that is clear.
+            if kind > 2 || size != samples * 2 { fail .Malformed }
+            clear = .Some(file[body..body + size])
+        } else if starts(file, at + 4, b"IEND") { ended = true }
+        at = body + size + 4
+    }
+
+    // Interlaced files hold seven smaller pictures: where each starts, and its steps.
+    let passes: [[u64; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+    let used: Vec<[u64; 4]> = if file[28] == 0 { [[0, 0, 1, 1]] } else { passes.to_vec() }
+    let pixel = samples * 2
+    let expected: u64 = 0
+    for p in used {
+        let (across, down) = (steps_in(w, p[0], p[2]), steps_in(h, p[1], p[3]))
+        if across > 0 { expected += down * (1 + across * pixel) }
+    }
+    let raw = try { std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: expected })? } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge => fail .Malformed,
+        std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => fail .Malformed,
+    }
+    if raw.len() != expected { fail .Malformed }
+
+    let out = Vec.filled<u16>(w * h * 4, 65535)
+    let from: u64 = 0
+    for p in used {
+        let (across, down) = (steps_in(w, p[0], p[2]), steps_in(h, p[1], p[3]))
+        if across == 0 { continue }
+        let row = across * pixel
+        // The row above and the current one, after a pixel that stands for what is left of the picture.
+        let above = Vec.filled<u8>(pixel + row, 0)
+        let here = Vec.filled<u8>(pixel + row, 0)
+        for y in 0..down {
+            let filter = raw[from]
+            if filter > 4 { fail .Malformed }
+            unfilter_row(filter, raw[from + 1..from + 1 + row], above, pixel, mut here)
+            from += 1 + row
+            for x in 0..across {
+                let source = pixel + x * pixel
+                let to = ((p[1] + y * p[3]) * w + p[0] + x * p[2]) * 4
+                for c in 0..3u64 { out[to + c] = sample_at(here, source + (if samples > 2 { c * 2 } else { 0 })) }
+                if samples % 2 == 0 { out[to + 3] = sample_at(here, source + pixel - 2) }
+                if clear is .Some(color) {
+                    if starts(here, source, color) { out[to + 3] = 0 }
+                }
+            }
+            std.mem.swap<Vec<u8>>(mut above, mut here)
+        }
+    }
+    .Some(Deep { w, h, rgba: move out })
+}
+
+/// The size of the chunk at `at`, whose name has to be in the file as well.
+priv fn number_or_none(file: [u8], at: u64) -> u64 fails { image.Error } {
+    if at + 8 > file.len() { fail .Malformed }
+    number(file, at, 4, true).to_u64()
+}
+
+/// How many of `size` places are `first` plus some steps.
+priv fn steps_in(size: u64, first: u64, step: u64) -> u64 { if size > first { (size - first + step - 1) / step } else { 0 } }
+
+@inline
+priv fn sample_at(row: [u8], at: u64) -> u16 { row[at].to_u16() << 8 | row[at + 1].to_u16() }
+
+/// Undoes [[filter_row]].
+@overflow(wrap)
+priv fn unfilter_row(filter: u8, row: [u8], above: [u8], pixel: u64, mut here: [u8]) {
+    for i in 0..row.len() {
+        here[i + pixel] = (row[i].to_i32() + guess_byte(filter, here[i].to_i32(), above[i + pixel].to_i32(), above[i].to_i32())).to_u8()
+    }
+}
+
+/// Lanczos's filter, which averages three pixels of the result to each side.
+priv fn lanczos(x: f64) -> f64 {
+    let v = x.abs()
+    if v < 1.0e-9 { return 1.0 }
+    if v >= 3.0 { return 0.0 }
+    let a = 3.141592653589793 * v
+    3.0 * std.f64.sin(a) * std.f64.sin(a / 3.0) / (a * a)
+}
+
+/// For each of `to` places, the first of `from` places that it depends on, and how much each from there on
+/// counts.
+priv fn shares_of(from: u64, to: u64) -> Vec<(u64, Vec<f32>)> {
+    let scale = from.to_f64() / to.to_f64()
+    let out: Vec<(u64, Vec<f32>)> = []
+    for i in 0..to {
+        let center = (i.to_f64() + 0.5) * scale
+        let first = std.num.max(center - 3.0 * scale + 0.5, 0.0).to_u64()
+        let end = std.num.min((center + 3.0 * scale + 0.5).to_u64(), from)
+        let all: Vec<f64> = []
+        let sum: f64 = 0.0
+        for k in first..end {
+            let v = lanczos((k.to_f64() + 0.5 - center) / scale)
+            all.push(v)
+            sum += v
+        }
+        let shares: Vec<f32> = []
+        for v in all { shares.push((v / sum).to_f32()) }
+        out.push((first, move shares))
+    }
+    out
+}
+
+/// Makes a picture smaller. Clear pixels don't lend their color to others.
+priv fn shrink(p: Deep, w: u64, h: u64) -> Deep {
+    let (columns, rows) = (shares_of(p.w, w), shares_of(p.h, h))
+    // Only as wide, but as high as before.
+    let narrow = Vec.with_capacity<f32>(w * p.h * 4)
+    let line = Vec.filled<f32>(p.w * 4, 0.0)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let at = (y * p.w + x) * 4
+            let opaque = p.rgba[at + 3].to_f32() / 65535.0
+            for c in 0..3u64 { line[x * 4 + c] = p.rgba[at + c].to_f32() * opaque }
+            line[x * 4 + 3] = p.rgba[at + 3].to_f32()
+        }
+        for (first, shares) in columns {
+            let sums = [0.0f32; 4]
+            for k in 0..shares.len() {
+                for c in 0..4u64 { sums[c] += line[(first + k) * 4 + c] * shares[k] }
+            }
+            for v in sums { narrow.push(v) }
+        }
+    }
+    let out = Vec.with_capacity<u16>(w * h * 4)
+    for (first, shares) in rows {
+        let sums = Vec.filled<f32>(w * 4, 0.0)
+        for k in 0..shares.len() {
+            for i in 0..w * 4 { sums[i] += narrow[(first + k) * w * 4 + i] * shares[k] }
+        }
+        for x in 0..w {
+            let alpha = std.num.clamp(sums[x * 4 + 3], 0.0, 65535.0)
+            for c in 0..3u64 {
+                let v = if alpha > 0.0 { sums[x * 4 + c] * 65535.0 / alpha } else { 0.0 }
+                out.push((std.num.clamp(v, 0.0, 65535.0) + 0.5).to_u16())
+            }
+            out.push((alpha + 0.5).to_u16())
+        }
+    }
+    Deep { w, h, rgba: move out }
+}

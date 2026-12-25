@@ -36,8 +36,9 @@ priv fn write_empty(mut w: BitWriter) {
 }
 
 /// Writes planes of equal size as one sub-image. With `color`, the first three are red, green and
-/// blue, and are stored as differences. `limit` is as for `write_values`.
-priv fn write_planes(move planes: Vec<Plane>, color: bool, limit: u64, mut w: BitWriter) {
+/// blue, and are stored as differences. `shift` is how many times larger, as a power of 2, errors are than
+/// those that `ERROR_STEPS` are for. `limit` is as for `write_values`.
+priv fn write_planes(move planes: Vec<Plane>, color: bool, shift: u32, limit: u64, mut w: BitWriter) {
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
     if color {
@@ -78,7 +79,7 @@ priv fn write_planes(move planes: Vec<Plane>, color: bool, limit: u64, mut w: Bi
         let flat = is_flat(planes[b.c0])
         if b.s1 > b.s0 && !flat {
             let mid = (b.s0 + b.s1) / 2
-            write_split(ERROR, steps[mid], mut tree)
+            write_split(ERROR, steps[mid] << shift.to_i32(), mut tree)
             queue.push(Branch { c0: b.c0, c1: b.c1, s0: mid + 1, s1: b.s1 })
             queue.push(Branch { c0: b.c0, c1: b.c1, s0: b.s0, s1: mid })
             continue
@@ -95,7 +96,7 @@ priv fn write_planes(move planes: Vec<Plane>, color: bool, limit: u64, mut w: Bi
         if is_flat(planes[c]) {
             for _ in 0..n { tokens.push(word(of_plane[0], 0)) }
         } else {
-            code_weighted(planes[c], steps, of_plane, mut tokens)
+            code_weighted(planes[c], steps, shift, of_plane, mut tokens)
         }
     }
     write_values(tokens, leaves.to_u64(), planes[0].w, is_repetitive(tokens), limit, mut w)
@@ -297,10 +298,11 @@ pub fn Weighted.learn(mut p: Weighted, x: u64, y: u64, v: i32) {
 }
 
 /// Appends the differences from the weighted prediction.
-priv fn code_weighted(p: Plane, steps: Vec<i32>, contexts: [u32], mut tokens: Vec<u32>) {
+priv fn code_weighted(p: Plane, steps: Vec<i32>, shift: u32, contexts: [u32], mut tokens: Vec<u32>) {
     let w = p.w
     let px = p.px
-    // Context by recent error, from -512 to 511.
+    // Context by recent error, from -512 to 511 times 2^shift, rounded up.
+    let up = (1i32 << shift.to_i32()) - 1
     let context_of = [0u32; 1024]
     for i in 0..1024u64 {
         let above: u64 = 0
@@ -316,7 +318,7 @@ priv fn code_weighted(p: Plane, steps: Vec<i32>, contexts: [u32], mut tokens: Ve
             let right = if x + 1 < w && y > 0 { px[at - w + 1] } else { top }
             let recent = weighted.predict(x, y, left, top, right, left, top)
             let v = px[at]
-            let context = context_of[(std.num.clamp(recent, -512, 511) + 512).to_u64()]
+            let context = context_of[(std.num.clamp((recent + up) >> shift.to_i32(), -512, 511) + 512).to_u64()]
             tokens.push(word(context, pack_signed(v - ((weighted.guess + 3) >> 3).to_i32())))
             weighted.learn(x, y, v)
         }

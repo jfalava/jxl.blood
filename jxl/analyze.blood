@@ -60,11 +60,13 @@ priv fn to_xyb(mix: [f32; 9], red: simd<f32, 8>, green: simd<f32, 8>, blue: simd
     [(lr - mr) * splat(0.5), (lr + mr) * splat(0.5), cube_root(s) - splat(BIAS_ROOT)]
 }
 
-/// X, Y and B of one color, with red in the lowest byte, then green and blue.
+/// X, Y and B of one color, with 8 bits of red lowest, then green and blue.
 priv fn xyb_of(space: Space, color: u32) -> [f32; 3] {
-    let red = space.linear[(color & 255).to_u64()]
-    let green = space.linear[256 + (color >> 8 & 255).to_u64()]
-    let blue = space.linear[512 + (color >> 16 & 255).to_u64()]
+    let levels = space.linear.len() / 3
+    let step = (levels - 1) / 255
+    let red = space.linear[(color & 255).to_u64() * step]
+    let green = space.linear[levels + (color >> 8 & 255).to_u64() * step]
+    let blue = space.linear[2 * levels + (color >> 16 & 255).to_u64() * step]
     let out = to_xyb(space.mix, splat(red), splat(green), splat(blue))
     [out[0].to_array()[0], out[1].to_array()[0], out[2].to_array()[0]]
 }
@@ -79,13 +81,13 @@ priv fn move_to(plan: Plan, index: u64, mut g: Group) {
 }
 
 /// Fills `g` with its pixels, repeating the last row and column of the image up to whole blocks.
-priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, mut g: Group) {
-    load_pixels(rgba, w, h, space, (g.bx * 8).to_i64(), (g.by * 8).to_i64(), g.bw, g.bh * 8, mut g.px, GROUP, PLANE)
+priv fn load_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut g: Group) {
+    load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64(), (g.by * 8).to_i64(), g.bw, g.bh * 8, mut g.px, GROUP, PLANE)
 }
 
 /// The same, with a block more to the left and right and two rows more above and below in `wide`.
-priv fn load_wide(rgba: [u8], w: u64, h: u64, space: Space, mut wide: Vec<f32>, mut g: Group) {
-    load_pixels(rgba, w, h, space, (g.bx * 8).to_i64() - 8, (g.by * 8).to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
+priv fn load_wide<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut wide: Vec<f32>, mut g: Group) {
+    load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64() - 8, (g.by * 8).to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
     for c in 0..3u64 {
         for y in 0..g.bh * 8 {
             for bx in 0..g.bw {
@@ -98,8 +100,9 @@ priv fn load_wide(rgba: [u8], w: u64, h: u64, space: Space, mut wide: Vec<f32>, 
 
 /// Fills `rows` rows of `blocks` times 8 pixels of `px` with those of the image from `x0`, `y0` on, as X,
 /// then Y, then B. Outside the image, they are like the nearest ones inside.
-priv fn load_pixels(rgba: [u8], w: u64, h: u64, space: Space, x0: i64, y0: i64, blocks: u64, rows: u64, mut px: [f32], stride: u64, plane: u64) {
+priv fn load_pixels<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, x0: i64, y0: i64, blocks: u64, rows: u64, mut px: [f32], stride: u64, plane: u64) {
     let linear = space.linear
+    let levels = linear.len() / 3
     let mix = space.mix
     for y in 0..rows {
         let row = std.num.clamp(y0 + y.to_i64(), 0, h.to_i64() - 1).to_u64() * w
@@ -109,9 +112,9 @@ priv fn load_pixels(rgba: [u8], w: u64, h: u64, space: Space, x0: i64, y0: i64, 
             let b = [0.0f32; 8]
             for i in 0..8 {
                 let at = (row + std.num.clamp(x0 + (bx * 8 + i).to_i64(), 0, w.to_i64() - 1).to_u64()) * 4
-                r[i] = linear[rgba[at]]
-                gr[i] = linear[256 + rgba[at + 1].to_u64()]
-                b[i] = linear[512 + rgba[at + 2].to_u64()]
+                r[i] = linear[Sample.level<T>(rgba[at])]
+                gr[i] = linear[levels + Sample.level<T>(rgba[at + 1])]
+                b[i] = linear[2 * levels + Sample.level<T>(rgba[at + 2])]
             }
             let out = to_xyb(mix, std.simd.f32x8.from_array(r), std.simd.f32x8.from_array(gr), std.simd.f32x8.from_array(b))
             for c in 0..3u64 { std.simd.f32x8.store_slice(out[c], mut px, c * plane + y * stride + bx * 8) }
@@ -179,13 +182,13 @@ priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
 priv struct Contrast { priv all: f32, priv hard: f32 }
 
 /// Goes by every other row of blocks. `px` is room for a group.
-priv fn contrast_of(rgba: [u8], w: u64, h: u64, space: Space, mut px: Vec<f32>) -> Contrast {
+priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut px: Vec<f32>) -> Contrast {
     let sum = Contrast { all: 0.0, hard: 0.0 }
     let bw = (w + 7) / 8
     for row in 0..(h + 15) / 16 {
         for first in 0..(bw + SIDE - 1) / SIDE {
             let blocks = std.num.min(SIDE, bw - first * SIDE)
-            load_pixels(rgba, w, h, space, (first * GROUP).to_i64(), (row * 16).to_i64(), blocks, 8, mut px, GROUP, PLANE)
+            load_pixels<T>(rgba, w, h, space, (first * GROUP).to_i64(), (row * 16).to_i64(), blocks, 8, mut px, GROUP, PLANE)
             for col in 0..blocks {
                 let (is_hard, squares) = hard_edge(px, PLANE + col * 8)
                 sum.all += squares

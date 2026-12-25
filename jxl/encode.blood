@@ -32,17 +32,33 @@ pub fn distance_for_quality(quality: f32) -> f32 {
 /// pixels on a side, a partly loaded lossy file without alpha shows the whole picture: blurred,
 /// then coarse, then final.
 pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
+    encode_any<u8>(rgba, width, height, distance, icc)?
+}
+
+/// The same as [[encode]] for samples of 16 bits, where 65,535 is white. Exact files and those with alpha
+/// come in a container, which the format wants for so many bits. Pixels that fit in 8 bits get a file of 8.
+pub fn encode16(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
+    for v in rgba {
+        if v % 257 != 0 { return encode_any<u16>(rgba, width, height, distance, icc)? }
+    }
+    let bytes = Vec.with_capacity<u8>(rgba.len())
+    for v in rgba { bytes.push((v / 257).to_u8()) }
+    encode(bytes, width, height, distance, icc)?
+}
+
+priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
     let w = width.to_u64()
     let h = height.to_u64()
     if w == 0 || h == 0 || w > 65_535 || h > 65_535 || rgba.len() != w * h * 4 { fail Error.BadSize }
     if !(distance == 0.0 || distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
+    let opaque = Sample.level<T>(Sample.of<T>(1.0))
     let alpha = for i in 0..w * h {
-        if rgba[i * 4 + 3] != 255 { break true }
+        if Sample.level<T>(rgba[i * 4 + 3]) != opaque { break true }
     } else { false }
-    let out = encode_as(rgba, w, h, distance, icc, alpha, std.u64.MAX)
-    if distance > 0.0 && has_few_colors(rgba) && !is_smaller(rgba, w, h, distance, alpha) {
+    let out = encode_as<T>(rgba, w, h, distance, icc, alpha, std.u64.MAX)
+    if distance > 0.0 && has_few_colors<T>(rgba) && !is_smaller<T>(rgba, w, h, distance, alpha) {
         // Screenshots and drawings are often smaller when they are exact.
-        let exact = encode_as(rgba, w, h, 0.0, icc, alpha, out.len())
+        let exact = encode_as<T>(rgba, w, h, 0.0, icc, alpha, out.len())
         if exact.len() <= out.len() { return exact }
     }
     out
@@ -55,40 +71,58 @@ priv const SAMPLE_STEP: u64 = 8
 /// Whether a large picture is almost sure to take fewer bytes at `distance` than exactly, going by an
 /// eighth of it. On 20 pictures, exact files that were smaller took up to 1.07 times the lossy bytes in the
 /// sample. Only patterns that repeat too far apart for it to see them went past the 1.4 it takes here.
-priv fn is_smaller(rgba: [u8], w: u64, h: u64, distance: f32, alpha: bool) -> bool {
+priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, alpha: bool) -> bool {
     if h < EXACT_GROUP || w * h < EXACT_GROUP * EXACT_GROUP { return false }
-    let sample: Vec<u8> = []
+    let sample: Vec<T> = []
     for y in 0..h {
         if y / SAMPLE_ROWS % SAMPLE_STEP != SAMPLE_STEP / 2 { continue }
-        for v in rgba[y * w * 4..(y + 1) * w * 4] { sample.push(v) }
+        for v in rgba[y * w * 4..(y + 1) * w * 4] { sample.push(v.clone()) }
     }
     let rows = sample.len() / (w * 4)
-    let limit = encode_as(sample, w, rows, distance, [], alpha, std.u64.MAX).len() * 7 / 5
-    encode_as(sample, w, rows, 0.0, [], alpha, limit).len() > limit
+    let limit = encode_as<T>(sample, w, rows, distance, [], alpha, std.u64.MAX).len() * 7 / 5
+    encode_as<T>(sample, w, rows, 0.0, [], alpha, limit).len() > limit
 }
 
 /// A file with a frame that is exact if `distance` is 0. An exact one that takes more than `limit` bytes
 /// can be cut short, but not to fewer than that.
-priv fn encode_as(rgba: [u8], w: u64, h: u64, distance: f32, icc: [u8], alpha: bool, limit: u64) -> Vec<u8> {
+priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], alpha: bool, limit: u64) -> Vec<u8> {
     let (space, colors) = colors_of(icc, distance == 0.0)
+    let deep = is_deep<T>()
+    if deep && distance > 0.0 { space = deepened(icc, colors, 65_536) }
     let out = BitWriter.new()
-    write_image_header(w.to_u32(), h.to_u32(), distance > 0.0, alpha, colors, mut out)
+    write_image_header(w.to_u32(), h.to_u32(), distance > 0.0, alpha, deep, colors, mut out)
     if colors == .Profile { write_profile(icc, mut out) }
     out.align()
     if distance > 0.0 {
-        encode_lossy(rgba, w, h, distance, space, alpha, mut out)
+        encode_lossy<T>(rgba, w, h, distance, space, alpha, mut out)
     } else {
-        encode_lossless(rgba, w, h, alpha, limit, mut out)
+        encode_lossless<T>(rgba, w, h, alpha, limit, mut out)
     }
-    out.finish()
+    let stream = out.finish()
+    if needs_wide(distance > 0.0, alpha, deep) { boxed(stream) } else { stream }
+}
+
+/// Whether samples have 16 bits.
+priv fn is_deep<T: Sample + Copy>() -> bool { Sample.level<T>(Sample.of<T>(1.0)) > 255 }
+
+/// Whether decoders need more than 16 bits for each number.
+priv fn needs_wide(lossy: bool, alpha: bool, deep: bool) -> bool { deep && (alpha || !lossy) }
+
+/// A container that says that decoding `stream` takes level 10 of the format, not the usual 5.
+priv fn boxed(stream: [u8]) -> Vec<u8> {
+    let out = b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl \x00\x00\x00\x09jxll\x0a".to_vec()
+    push_big_endian(stream.len().to_u32() + 8, 4, mut out)
+    out.append_copy(b"jxlc")
+    out.append_copy(stream.to_vec())
+    out
 }
 
 /// Whether a picture has at most `MAX_COLORS` colors, as few photos do.
-priv fn has_few_colors(rgba: [u8]) -> bool {
-    let seen = Map.new<u32, bool>()
-    let last = std.u32.MAX
+priv fn has_few_colors<T: Sample + Copy>(rgba: [T]) -> bool {
+    let seen = Map.new<u64, bool>()
+    let last = std.u64.MAX
     for i in 0..rgba.len() / 4 {
-        let color = rgb_at(rgba, i)
+        let color = Sample.level<T>(rgba[i * 4]) | Sample.level<T>(rgba[i * 4 + 1]) << 16 | Sample.level<T>(rgba[i * 4 + 2]) << 32
         if color == last { continue }
         last = color
         seen.insert(color, true)
@@ -98,7 +132,7 @@ priv fn has_few_colors(rgba: [u8]) -> bool {
 }
 
 /// Appends a frame of exact pixels: one sub-image per group, after sections that stay empty.
-priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, limit: u64, mut out: BitWriter) {
+priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool, limit: u64, mut out: BitWriter) {
     out.write(1, 0) // frame header with explicit fields
     out.write(2, 0) // regular frame
     out.write(1, 1) // modular
@@ -110,12 +144,13 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, limit: u64, mut
     out.write(2, 0) // one pass
     write_frame_end(0, false, alpha, mut out)
 
+    let deep = is_deep<T>()
     let global = BitWriter.new()
     global.write(1, 1) // default DC weights
     let sections: Vec<BitWriter> = []
     if w <= EXACT_GROUP && h <= EXACT_GROUP {
         global.write(1, 0) // no shared tree
-        write_picture(group_planes(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), true, limit, mut global)
+        write_picture(group_planes<T>(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), true, deep, limit, mut global)
         sections.push(move global)
     } else {
         // A shared tree of one leaf, which only the empty sub-image refers to.
@@ -134,7 +169,7 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, limit: u64, mut
         let left = limit
         for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) {
             let s = BitWriter.new()
-            write_picture(group_planes(rgba, w, h, EXACT_GROUP, i % across, i / across, 0, if alpha { 4 } else { 3 }), true, left, mut s)
+            write_picture(group_planes<T>(rgba, w, h, EXACT_GROUP, i % across, i / across, 0, if alpha { 4 } else { 3 }), true, deep, left, mut s)
             let size = s.bytes.len()
             sections.push(move s)
             if size > left { break }
@@ -145,7 +180,7 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, limit: u64, mut
 }
 
 /// Channels `c0..c1` of the pixels in one group.
-priv fn group_planes(rgba: [u8], w: u64, h: u64, side: u64, gx: u64, gy: u64, c0: u64, c1: u64) -> Vec<Plane> {
+priv fn group_planes<T: Sample + Copy>(rgba: [T], w: u64, h: u64, side: u64, gx: u64, gy: u64, c0: u64, c1: u64) -> Vec<Plane> {
     let x0 = gx * side
     let y0 = gy * side
     let pw = std.num.min(side, w - x0)
@@ -154,25 +189,32 @@ priv fn group_planes(rgba: [u8], w: u64, h: u64, side: u64, gx: u64, gy: u64, c0
     for c in c0..c1 {
         let px = Vec.with_capacity<i32>(pw * ph)
         for y in y0..y0 + ph {
-            for x in x0..x0 + pw { px.push(rgba[(y * w + x) * 4 + c].to_i32()) }
+            for x in x0..x0 + pw { px.push(Sample.level<T>(rgba[(y * w + x) * 4 + c]).to_i32()) }
         }
         planes.push(Plane { w: pw, h: ph, px: move px })
     }
     planes
 }
 
+/// Writes how opaque the pixels of a group of a lossy frame are.
+priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u64, mut out: BitWriter) {
+    let planes = group_planes<T>(rgba, w, h, GROUP, gx, gy, 3, 4)
+    let shift = if is_deep<T>() { best_shift(planes, false).0 } else { 0 }
+    write_planes(move planes, false, shift, std.u64.MAX, mut out)
+}
+
 /// Appends a frame of quantized DCT coefficients.
-priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, alpha: bool, mut out: BitWriter) {
+priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, mut out: BitWriter) {
     let weights = weights()
     let plan = new_plan(w, h)
     let g = new_group()
     let orders = new_orders()
     let trial = new_trial()
-    let parts = find_parts(rgba, w, h, space, distance)
+    let parts = find_parts<T>(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
     // Blur would only hurt the sharp edges of drawn pages.
-    let drawn = parts is .None && is_hard_edged(contrast_of(rgba, w, h, space, mut g.px))
+    let drawn = parts is .None && is_hard_edged(contrast_of<T>(rgba, w, h, space, mut g.px))
     let p = params(distance, parts is .None && !drawn, drawn)
     let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
@@ -184,7 +226,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     if grouped && !alpha { ac.push([]) }
     for i in 0..group_count(plan) {
         move_to(plan, i, mut g)
-        if p.blur { load_wide(rgba, w, h, space, mut wide, mut g) } else { load_group(rgba, w, h, space, mut g) }
+        if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
         if parts is .Some(found) { found.take_out(i, mut g) }
         measure(mut g, distance)
         if p.blur { sharpen(wide, mut g) }
@@ -211,7 +253,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     if parts is .Some(found) { found.write_places(alpha, mut global) }
     write_dc_global(p, dc.len(), dc_codes, mut global)
     if alpha {
-        if grouped { write_empty(mut global) } else { write_planes(group_planes(rgba, w, h, GROUP, 0, 0, 3, 4), false, std.u64.MAX, mut global) }
+        if grouped { write_empty(mut global) } else { write_alpha<T>(rgba, w, h, 0, 0, mut global) }
     }
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
@@ -222,7 +264,7 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
             write_ans(ac[n][k], ac_codes[n].codes, identity(256), mut s)
             if alpha && grouped {
                 let across = (w + GROUP - 1) / GROUP
-                write_planes(group_planes(rgba, w, h, GROUP, k % across, k / across, 3, 4), false, std.u64.MAX, mut s)
+                write_alpha<T>(rgba, w, h, k % across, k / across, mut s)
             }
             sections.push(move s)
         }
@@ -287,26 +329,41 @@ priv fn write_side(n: u32, mut w: BitWriter) {
     }
 }
 
-priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, colors: Colors, mut w: BitWriter) {
+priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, deep: bool, colors: Colors, mut w: BitWriter) {
     w.write(16, 0x0aff) // signature
     w.write(1, 0) // sides aren't both small multiples of 8
     write_side(height, mut w)
     w.write(3, 0) // no fixed aspect ratio
     write_side(width, mut w)
-    if lossy && !alpha && colors == .Srgb {
+    if lossy && !alpha && !deep && colors == .Srgb {
         w.write(1, 1) // default metadata: 8-bit sRGB, coded as XYB
     } else {
         w.write(1, 0) // metadata with explicit fields
         w.write(1, 0) // no orientation, preview or animation
-        w.write(3, 0) // 8-bit whole numbers
-        w.write(1, 1) // 16 bits are enough to decode with
+        write_depth(deep, mut w)
+        w.write(1, if needs_wide(lossy, alpha, deep) { 0 } else { 1 }) // whether 16 bits are enough to decode with
         w.write(2, if alpha { 1 } else { 0 }) // extra channels
-        if alpha { w.write(1, 1) } // 8-bit alpha, not premultiplied
+        if alpha && !deep { w.write(1, 1) } // 8-bit alpha, not premultiplied
+        if alpha && deep {
+            w.write(1, 0) // explicit fields
+            w.write(2, 0) // alpha
+            write_depth(true, mut w)
+            w.write(2, 0) // not halved
+            w.write(2, 0) // no name
+            w.write(1, 0) // not premultiplied
+        }
         w.write(1, if lossy { 1 } else { 0 }) // coded as XYB
         write_colors(colors, mut w)
         w.write(2, 0) // no extensions
     }
     w.write(1, 1) // default color transform
+}
+
+/// Samples are whole numbers of 8 or 16 bits.
+priv fn write_depth(deep: bool, mut w: BitWriter) {
+    w.write(1, 0)
+    w.write(2, if deep { 3 } else { 0 })
+    if deep { w.write(6, 15) }
 }
 
 priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, mut w: BitWriter) {

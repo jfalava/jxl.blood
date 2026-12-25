@@ -60,19 +60,20 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxBytes = 32
 
 /**
  * Encodes pixels as JPEG XL, such as those of a canvas's `getImageData`. They are red, green, blue and
- * alpha, in sRGB.
+ * alpha, in sRGB. In a `Uint16Array`, 65,535 is white.
  *
  * @param {WebAssembly.Module} module
- * @param {Uint8Array | Uint8ClampedArray} rgba
+ * @param {Uint8Array | Uint8ClampedArray | Uint16Array} rgba
  * @param {number} width
  * @param {number} height
  * @param {{ quality?: number, maxBytes?: number }} [options] As for `convert`.
  * @returns {Uint8Array}
  */
 export function encode(module, rgba, width, height, { quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
-  const { wasm, alloc, input } = start(module, rgba);
+  const { wasm, alloc, input } = start(module, new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength));
+  const run = rgba instanceof Uint16Array ? wasm.jxl_encode16 : wasm.jxl_encode;
   const output = alloc(maxBytes);
-  const size = checked(wasm.jxl_encode(input, rgba.length, width, height, quality, output, maxBytes), ENCODE_FAILURES);
+  const size = checked(run(input, rgba.length, width, height, quality, output, maxBytes), ENCODE_FAILURES);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 

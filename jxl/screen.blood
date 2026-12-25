@@ -69,7 +69,7 @@ priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
     let numbers: Vec<f32> = []
     let rise = [1.0f32; 3]
     let scene: Option<([f32; 3], f32)> = .None
-    let found: Option<(Space, Colors)> = if m.stored && space_of(icc) is .Some(_) { .Some(colors_of(icc, false)) } else { .None }
+    let found: Option<(Space, Colors)> = if m.stored && space_of(icc, 256) is .Some(_) { .Some(colors_of(icc, false)) } else { .None }
     let own = false
     if found is .Some((space, .Profile)) {
         if invert_profile(icc, space, mut numbers, mut rise) {
