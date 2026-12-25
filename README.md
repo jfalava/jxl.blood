@@ -205,7 +205,9 @@ exactly if that is smaller, and then it has no such preview.
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Lossless 16-bit photos take about as much as from `cjxl`: 0 to 2% less over 4 of them.
 - Animated GIF, PNG and WebP files stay animated, with 8 bits per sample. Frames that ask for up to 10 ms get 100,
-  as in browsers. Every frame is drawn in full first, so many large frames take long.
+  as in browsers. Every frame is drawn in full first, so many large frames take long:
+  about 4 s per 16 megapixels. All frames together can draw 268 megapixels, and 256 more pixels per byte of
+  the file, up to 4,295 megapixels.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.
@@ -238,9 +240,9 @@ exactly if that is smaller, and then it has no such preview.
   file. Over 116 files they were 0.2% larger in all, and under 2 KB about 100 bytes larger each. Metadata
   isn't compressed, which `cjxl` does, so files with a lot of it gain less. Every result is restored once before
   it is returned. JPEG files with four inks, 12 bits or arithmetic coding can't be repacked.
-- The layers of a picture, or of one frame of an animation, can have about 537 million pixels in all.
-  Each counts as at least the whole picture. A small file made to reach that can keep the decoder busy
-  for a minute. Repeated parts and splines have limits of their own, far above what real files need.
+- The layers of a picture, or of one frame of an animation, can have 67 million pixels in all and
+  128 times the picture's size, up to 537 million. Each counts as at least the whole picture. A file made to
+  reach that keeps the decoder busy for 17 s with a picture of 1 megapixel, and up to a minute with a larger one. Repeated parts and splines have limits of their own, far above what real files need.
 - Decoded samples have 8 or 16 bits, and get rounded if the file has more. Gray becomes RGB.
 
 ## Test

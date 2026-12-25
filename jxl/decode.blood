@@ -162,7 +162,8 @@ pub fn Frames.next16(mut f: Frames) -> Option<Shown16> fails { DecodeError } {
 priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails { DecodeError } {
     if f.done { return .None }
     let drawn: u64 = 0
-    while drawn < MOST_DRAWN {
+    let most = std.num.min(SMALL_DRAWN + f.header.width * f.header.height * MOST_LAYERS, MOST_DRAWN)
+    while drawn < most {
         let frame = read_frame_header(f.header, f.max_pixels, mut f.r)?
         drawn += FRAME_COST + std.num.max(frame.shown.0 * frame.shown.1, f.header.width * f.header.height)
         let ends = frame.role is .Picture && (frame.last || frame.ticks > 0)
@@ -237,8 +238,11 @@ priv fn clear<T: Sample + Copy>(gaps: Vec<(u64, u64)>, side: u64, w: u64, h: u64
 }
 
 /// How many pixels the frames that make up one picture can have in all before the last one, and what each
-/// counts for besides. The limit is for files that would only take time.
+/// counts for besides. Smaller pictures can have fewer: some, and so many times their own. The limits are for
+/// files that would only take time.
 priv const MOST_DRAWN: u64 = 536_870_912
+priv const SMALL_DRAWN: u64 = 67_108_864
+priv const MOST_LAYERS: u64 = 128
 priv const FRAME_COST: u64 = 65_536
 
 /// Does all to a frame that comes before its colors become red, green and blue. Leaves it in the size to

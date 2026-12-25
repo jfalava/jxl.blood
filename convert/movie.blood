@@ -251,8 +251,13 @@ priv fn over(below: [u8; 4], above: [u8; 4]) -> [u8; 4] {
     out
 }
 
-/// The most pixels that all frames together can have.
-priv const MAX_MOVIE: u64 = 1 << 32
+/// The most pixels that all frames together can draw in a file of `size` bytes, so that a small file can't take
+/// long. Flat frames of 1920x1080 take about 10 KB each, or a byte per 200 pixels.
+priv fn most_drawn(size: u64) -> u64 { std.num.min(MOVIE_DRAWN + size * 256, 1 << 32) }
+
+priv const MOVIE_DRAWN: u64 = 1 << 28
+/// How many pixels of the whole picture take as long as drawing one, in each frame.
+priv const CANVAS_SHARE: u64 = 32
 
 priv fn convert_movie(file: [u8], m: Movie, caps: image.Caps, max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
     let turned = orientation(file)
@@ -263,8 +268,8 @@ priv fn convert_movie(file: [u8], m: Movie, caps: image.Caps, max_side: u32, dis
     let total: u64 = 0
     let scout = projector(m)
     while project(m, caps, mut scout)? is .Some(_) {
-        total += m.w.to_u64() * m.h.to_u64()
-        if total > MAX_MOVIE { fail .PixelLimit { w: m.w, h: m.h } }
+        total += scout.last.2 * scout.last.3 + m.w.to_u64() * m.h.to_u64() / CANVAS_SHARE
+        if total > most_drawn(file.len()) { fail .PixelLimit { w: m.w, h: m.h } }
         let px = scout.canvas.pixels
         if !clear {
             clear = for i in 0..px.len() / 4 {
