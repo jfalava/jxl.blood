@@ -77,14 +77,14 @@ priv fn enlarge(kernel: Vec<f32>, times: u64, px: [f32], from: u64, stride: u64,
             let most = around[0]
             for k in 1..25u64 {
                 least = std.simd.f32x8.min(least, around[k])
-                most = std.simd.f32x8.max(most, around[k])
+                most = larger(most, around[k])
             }
             for line in 0..lines {
                 for column in 0..times {
                     let sum = splat(0.0)
                     let of = (line * times + column) * 25
                     for k in 0..25u64 { sum = sum + around[k] * splat(kernel[of + k]) }
-                    let v = std.simd.f32x8.max(std.simd.f32x8.min(sum, most), least).to_array()
+                    let v = larger(std.simd.f32x8.min(sum, most), least).to_array()
                     let start = to + (y * times + line) * wide
                     for x in 0..std.num.min(8u64, w - i * 8) {
                         let at = (i * 8 + x) * times + column

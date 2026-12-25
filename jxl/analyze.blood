@@ -52,9 +52,9 @@ priv const BIAS_ROOT: f32 = 0.1559542
 priv fn to_xyb(mix: [f32; 9], red: simd<f32, 8>, green: simd<f32, 8>, blue: simd<f32, 8>) -> [simd<f32, 8>; 3] {
     // Colors far outside sRGB can come out below zero. `cube_root` needs more than zero.
     let least = splat(1.0e-30)
-    let l = std.simd.f32x8.max(red * splat(mix[0]) + green * splat(mix[1]) + blue * splat(mix[2]) + splat(BIAS), least)
-    let m = std.simd.f32x8.max(red * splat(mix[3]) + green * splat(mix[4]) + blue * splat(mix[5]) + splat(BIAS), least)
-    let s = std.simd.f32x8.max(red * splat(mix[6]) + green * splat(mix[7]) + blue * splat(mix[8]) + splat(BIAS), least)
+    let l = larger(red * splat(mix[0]) + green * splat(mix[1]) + blue * splat(mix[2]) + splat(BIAS), least)
+    let m = larger(red * splat(mix[3]) + green * splat(mix[4]) + blue * splat(mix[5]) + splat(BIAS), least)
+    let s = larger(red * splat(mix[6]) + green * splat(mix[7]) + blue * splat(mix[8]) + splat(BIAS), least)
     let lr = cube_root(l) - splat(BIAS_ROOT)
     let mr = cube_root(m) - splat(BIAS_ROOT)
     [(lr - mr) * splat(0.5), (lr + mr) * splat(0.5), cube_root(s) - splat(BIAS_ROOT)]
@@ -172,7 +172,7 @@ priv const GAMMA_OFFSET: f32 = 4.963732
 /// Slope between JPEG XL's cube-root space and the log-gamma space the eye model uses.
 @inline(always)
 priv fn gamma_slope(v: simd<f32, 8>) -> simd<f32, 8> {
-    let p = std.simd.f32x8.max(v, splat(0.0))
+    let p = larger(v, splat(0.0))
     let sq = p * p
     (sq * p * splat(GAMMA_DEN) + splat(GAMMA_OFFSET)) / (sq * splat(GAMMA_NUM) + splat(0.01))
 }
@@ -301,8 +301,8 @@ priv fn modulation(px: [f32], at: u64, calm: f32, distance: f32) -> f32 {
         let right = std.simd.f32x8.from_array([a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[7]])
         texture = texture + std.simd.f32x8.abs(l - right)
         if y < 7 { texture = texture + std.simd.f32x8.abs(l - std.simd.f32x8.load_slice(px, PLANE + i + GROUP)) }
-        red = red + std.simd.f32x8.min(std.simd.f32x8.max(x - splat(0.0073200141), zero), splat(0.019421556))
-        blue = blue + std.simd.f32x8.min(std.simd.f32x8.max(b - l - splat(0.26973419), zero), splat(0.086890611))
+        red = red + std.simd.f32x8.min(larger(x - splat(0.0073200141), zero), splat(0.019421556))
+        blue = blue + std.simd.f32x8.min(larger(b - l - splat(0.26973419), zero), splat(0.086890611))
         let biased = l + splat(0.16)
         tone = tone + splat(1.0) / gamma_slope(biased - x) + splat(1.0) / gamma_slope(biased + x)
     }
@@ -399,7 +399,7 @@ priv fn hard_edge(px: [f32], at: u64) -> (bool, f32) {
     let turned = transpose(load8(px, at))
     for i in 0..7u64 { steps[7 + i] = std.simd.f32x8.abs(turned[i + 1] - turned[i]) }
     for s in steps {
-        largest = std.simd.f32x8.max(largest, s)
+        largest = larger(largest, s)
         squares = squares + s * s
     }
     let top: f32 = 0.0

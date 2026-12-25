@@ -431,7 +431,7 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut pl
 }
 
 /// How many nonzeros a block should have, going by those to its left and on top.
-@inline
+@inline(always)
 priv fn guess_nonzeros(counts: [u32], here: u64, col: u64, row: u64) -> u32 {
     if row == 0 && col == 0 { return 32 }
     if col == 0 { return counts[here - SIDE] }

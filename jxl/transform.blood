@@ -63,8 +63,13 @@ pub fn Shape.of(code: u8) -> Shape {
     }
 }
 
-@inline
+@inline(always)
 priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// The larger of both in each place. Blood 0.0.23 calls its own function for that instead of inlining it, which
+/// made encoding slower by a tenth together with a few of ours.
+@inline(always)
+priv fn larger(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
 
 @inline(always)
 priv fn dct4(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {

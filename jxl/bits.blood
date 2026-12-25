@@ -45,7 +45,7 @@ pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
 priv fn ceil_log2(n: u64) -> u64 { if n <= 1 { 0 } else { 64 - (n - 1).leading_zeros() } }
 
 /// Position of the highest set bit.
-@inline
+@inline(always)
 priv fn floor_log2(n: u32) -> u32 { 31 - n.leading_zeros() }
 
 /// Folds signed values into 0, 1, 2, 3 for 0, -1, 1, -2.
@@ -54,7 +54,7 @@ priv fn floor_log2(n: u32) -> u32 { 31 - n.leading_zeros() }
 priv fn pack_signed(v: i32) -> u32 { ((v << 1) ^ (v >> 31)).to_u32() }
 
 /// Undoes [[pack_signed]].
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn unpack_signed(v: u32) -> i32 { ((v >> 1) ^ (0 - (v & 1))).to_i32() }
 
@@ -80,20 +80,20 @@ pub fn BitReader.fill(mut r: BitReader) {
 }
 
 /// The next `n` bits, without moving past them.
-@inline
+@inline(always)
 pub fn BitReader.peek(mut r: BitReader, n: u64) -> u64 requires n <= 32 {
     if r.held < n { r.fill() }
     r.pending & ((1u64 << n) - 1)
 }
 
 /// Moves past bits that `peek` returned.
-@inline
+@inline(always)
 pub fn BitReader.skip(mut r: BitReader, n: u64) requires n <= 32 {
     r.pending >>= n
     r.held -= n
 }
 
-@inline
+@inline(always)
 pub fn BitReader.read(mut r: BitReader, n: u64) -> u64 requires n <= 32 {
     let v = r.peek(n)
     r.skip(n)

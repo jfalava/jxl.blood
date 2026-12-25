@@ -193,7 +193,7 @@ priv fn trust(error: u32, limit: u32, reciprocal: [u32; 64]) -> u32 {
     4 + ((limit * reciprocal[error >> shift]) >> shift)
 }
 
-@inline
+@inline(always)
 priv fn further(a: i64, b: i64) -> i64 { if b.abs() > a.abs() { b } else { a } }
 
 /// Constants of the weighted prediction: how much each of four predictors corrects itself by the errors

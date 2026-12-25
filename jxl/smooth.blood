@@ -81,7 +81,7 @@ priv fn smooth_once(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
                     }
                     apart = apart + difference * splat(filters.scales[c])
                 }
-                let weight = std.simd.f32x8.max(apart * strength + splat(1.0), splat(0.0))
+                let weight = larger(apart * strength + splat(1.0), splat(0.0))
                 total = total + weight
                 for c in 0..3u64 {
                     sums[c] = sums[c] + weight * std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + at[compared.len() + n])
