@@ -300,8 +300,10 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
+    // Later frames of an animation replace one that is already there to see.
+    let soon = if turn is .Some(t) { t.first } else { true }
     let grouped = w > GROUP || h > GROUP
-    let shades: Option<Shades> = if alpha && turn is .None && w * h > SOON_LOADED && std.num.min(w, h) >= LEAST_HALVED { .Some(new_shades<T>(rgba, w, h)) } else { .None }
+    let shades: Option<Shades> = if alpha && soon && w * h > SOON_LOADED && std.num.min(w, h) >= LEAST_HALVED { .Some(new_shades<T>(rgba, w, h)) } else { .None }
     let ac: Vec<Vec<Vec<u32>>> = [[]]
     if shades is .Some(_) || grouped && !alpha { ac.push([]) }
     for i in 0..group_count(plan) {

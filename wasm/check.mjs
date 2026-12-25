@@ -304,6 +304,18 @@ for (const [w, h] of [[800, 600], [2100, 300]]) {
   check(`${name} of 16 bits`, back.some((v, i) => i % 4 === 3 && v !== deep[i]) && "alpha changed");
 }
 
+// So does the first frame of a transparent animation. The second one is all of the picture, too.
+{
+  const [w, h] = [800, 600];
+  const source = picture(w, h, { clear: true, texture: 40 });
+  const later = picture(w, h, { clear: true, texture: 20 });
+  const frames = [source, later].map(({ pixels }) => ({ rgba: pixels, milliseconds: 100 }));
+  const file = encodeFrames(module, frames, w, h);
+  const { decoded, problem } = djxl(file.subarray(0, file.length * 0.35), source, "--allow_partial_files");
+  const score = decoded ? psnr(source, decoded, { c0: 3, c1: 4 }) : 0;
+  check("35% of a transparent animation", problem ?? (score < 30 && `alpha scores ${score.toFixed(1)} dB, expected 30`));
+}
+
 // Rings of pure blue on black. They score 32.5 dB. With blue hardly predicted from the brightness they score
 // 26.6 dB, and with their edges in transforms of several blocks 25.0.
 {

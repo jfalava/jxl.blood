@@ -5,10 +5,10 @@ namespace jxl
 @derive(Copy)
 priv struct Area { priv x: u64, priv y: u64, priv w: u64, priv h: u64 }
 
-/// When a frame of an animation is shown, which part of the picture it changes, if not all, and whether its
-/// samples add to those of the last frame.
+/// When a frame of an animation is shown, which part of the picture it changes, if not all, whether it is the first
+/// one, and whether its samples add to those of the last frame.
 @derive(Copy)
-priv struct Turn { priv ticks: u64, priv last: bool, priv area: Option<Area>, priv added: bool }
+priv struct Turn { priv ticks: u64, priv last: bool, priv area: Option<Area>, priv first: bool, priv added: bool }
 
 /// Encodes an animation from its frames, one by one with [[Animation.add]]. Has two frames in memory at a time.
 pub struct Animation {
@@ -77,7 +77,7 @@ priv fn Animation.write_next(mut a: Animation, last: bool) {
     let area = if first { Area { x: 0, y: 0, w, h } } else { changed(a.before, a.next, w, h) }
     // Rounded so that errors don't add up.
     let ticks = std.num.max(std.f64.round(a.end).to_u64() - std.f64.round(a.start).to_u64(), 1)
-    let turn = Turn { ticks, last, area: if area.w == w && area.h == h { .None } else { .Some(area) }, added: false }
+    let turn = Turn { ticks, last, area: if area.w == w && area.h == h { .None } else { .Some(area) }, first, added: false }
     let px = cut_out(a.next, w, area)
     a.few_colors = a.few_colors && has_few_colors<u8>(px)
     if a.distance > 0.0 {

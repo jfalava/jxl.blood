@@ -248,7 +248,7 @@ priv fn piled(shown: u64, below: u64) -> Vec<u8> {
     out.align()
     for n in 0..shown * (below + 1) {
         let ends = n % (below + 1) == below
-        let turn = Turn { ticks: if ends { 10 } else { 0 }, last: n + 1 == shown * (below + 1), area: .None, added: false }
+        let turn = Turn { ticks: if ends { 10 } else { 0 }, last: n + 1 == shown * (below + 1), area: .None, first: n == 0, added: false }
         encode_lossless<u8>(px, 16, 16, false, std.u64.MAX, .Some(turn), mut out)
         out.align()
     }

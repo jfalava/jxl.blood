@@ -196,8 +196,8 @@ Images with transparency do the same above 262,144 pixels, the size of 512x512, 
 stays exact. Ten drawings and renders appeared after 13 to 24% of the file at quality 90, and took 3 to 12%
 more bytes than without a preview. In smaller ones the preview would cost about as much and save little time.
 
-A drawing with few colors gets stored exactly if that is smaller, and then it has no preview. Animations
-with transparency have none either.
+A drawing with few colors gets stored exactly if that is smaller, and then it has no preview. The first
+frame of an animation has one, with transparency or without.
 
 ## Packages
 
@@ -223,6 +223,7 @@ with transparency have none either.
   CMYK, or is made of lookup tables.
 - At the same visual quality, photos come out about as large as from libjxl's `cjxl` 0.13 at its default
   effort. Over 15 photos they were the same size by SSIMULACRA2 and 4% smaller by Butteraugli.
+- Smooth gradients take 5 to 16% more bytes than from `cjxl` with the same SSIMULACRA2 score, over 4 of them.
 - Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
   that was 60% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
   44%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at
@@ -237,8 +238,8 @@ with transparency have none either.
   transparent drawings and renders 0.4 to 41% less, and 19 screenshots and pages of text 2 to 85% less. Against
   lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
 - That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 5 s
-  to store exactly, where `cjxl` takes 4 s, and 1.7 s to open. Drawings with transparency take up to three times
-  as long as in `cjxl`.
+  to store exactly, where `cjxl` takes 4 s, and 1.5 s to open, where `djxl` takes 1.3 s. Drawings with
+  transparency take up to three times as long as in `cjxl`.
 - Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
   smaller.
 - The decoder reads all 27 pictures of libjxl's conformance suite. In 26 of them, every sample is
@@ -252,12 +253,12 @@ with transparency have none either.
   pictures whose profile has no curve are shown as sRGB.
 - Repacked JPEG files come out about as large as from `cjxl`, which is a fifth smaller than the JPEG
   file. Over 381 files they were 0.3% larger in all, and under 2 KB about 100 bytes larger each. Every result
-  is restored once before it is returned. JPEG files with four inks, 12 bits or arithmetic coding can't be
-  repacked.
+  is restored once before it is returned. The format has no place for JPEG files with four inks, 12 bits or
+  arithmetic coding, so those can't be repacked.
 - The layers of a JPEG XL file can have 34 million pixels in all, plus 4 times the picture's size and 128 per byte
   of the file, up to 537 million. Each shown frame adds twice the picture's size, and each layer counts as at
   least the whole picture. Files with more are refused before those layers are drawn. A small file made to stay just
-  below that takes 4 s with a picture of 1 megapixel, and 13 s with 16. Repeated parts and splines have limits of
+  below that takes 2 s with a picture of 1 megapixel, and 8 s with 16. Repeated parts and splines have limits of
   their own, far above what real files need.
 - Decoded samples have 8 or 16 bits, and get rounded if the file has more. Gray becomes RGB.
 
