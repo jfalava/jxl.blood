@@ -8,6 +8,8 @@ priv const TRIES: u64 = 32
 /// Copies up to this long are also considered at every shorter length, and longer ones at lengths up to
 /// this that are the longest of a symbol.
 priv const SHORT: u64 = 32
+/// Copies above this length are only considered where they start.
+priv const LONG: u32 = 256
 /// How many of the nearest places above and to the left to compare as well.
 priv const NEAR_TRIED: u64 = 8
 
@@ -185,6 +187,8 @@ priv fn cheapest(tokens: [u32], near: [Copyable], far: [Copyable], prices: [f32]
             total[i + 1] = one
             steps[i + 1] = Copyable { length: 1, code: 0 }
         }
+        // Nothing is gained by starting inside a long copy instead of where it starts.
+        if i > 0 && near[i].length > LONG && near[i - 1].length > near[i].length && near[i - 1].code == near[i].code { continue }
         let row = (tokens[i] >> 24).to_u64() * SHORT
         let nearest = if near[i].length.to_u64() < MIN_COPY { std.f64.MAX } else { price(prices, contexts, near[i].code).to_f64() }
         for c in [near[i], far[i]] {

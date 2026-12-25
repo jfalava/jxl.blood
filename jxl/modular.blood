@@ -104,12 +104,17 @@ priv fn write_planes(move planes: Vec<Plane>, color: bool, shift: u32, limit: u6
     write_values(tokens, leaves.to_u64(), planes[0].w, is_repetitive(tokens), limit, mut w)
 }
 
+/// How many bytes values have to take for copies to be worth a search.
+priv const LEAST_COPIED: f64 = 64.0
+
 /// Writes the values of a sub-image after their codes. With `repeats`, puts copies in place of runs that
 /// repeat earlier ones if that is smaller. More than `limit` bytes needn't be as few as possible.
 priv fn write_values(tokens: Vec<u32>, contexts: u64, width: u64, repeats: bool, limit: u64, mut w: BitWriter) {
-    if repeats {
+    let size = size_of(tokens, contexts)
+    // Values that nearly always follow from their context take no room, as in a picture of one color.
+    if repeats && size > LEAST_COPIED {
         let copied = with_copies(tokens, width, contexts, limit)
-        if size_of(copied, contexts + 1) < size_of(tokens, contexts) {
+        if size_of(copied, contexts + 1) < size {
             write_copy_header(mut w)
             write_coded(copied, contexts + 1, mut w)
             return
