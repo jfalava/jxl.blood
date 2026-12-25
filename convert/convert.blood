@@ -13,7 +13,9 @@ pub fn convert(file: [u8], max_side: u32, distance: f32) -> Vec<u8> fails { imag
         let turned = orientation(file)
         let (w, h) = (deep.w.to_u32(), deep.h.to_u32())
         let rgba = jxl.turn<u16>(move deep.rgba, w, h, turned)
-        return jxl.encode16(rgba, if turned >= 5 { h } else { w }, if turned >= 5 { w } else { h }, distance, profile(file))?
+        if turned >= 5 { std.mem.swap<u32>(mut w, mut h) }
+        if meaning(file) is .Some(m) { return jxl.encode16_meant(rgba, w, h, distance, m)? }
+        return jxl.encode16(rgba, w, h, distance, profile(file))?
     }
     let picture = image.decode(file, caps)?
     let long = std.num.max(picture.w, picture.h)
@@ -21,6 +23,7 @@ pub fn convert(file: [u8], max_side: u32, distance: f32) -> Vec<u8> fails { imag
         picture = image.resample(picture, fit(picture.w, max_side, long), fit(picture.h, max_side, long), .Lanczos)?
     }
     let out = upright(move picture, orientation(file))
+    if meaning(file) is .Some(m) { return jxl.encode_meant(out.pixels, out.w, out.h, distance, m)? }
     jxl.encode(out.pixels, out.w, out.h, distance, profile(file))?
 }
 

@@ -79,15 +79,16 @@ function profile(curve) {
   return Buffer.concat([header, table, ...Object.values(tags)]);
 }
 
+function chunk(name, data) {
+  const body = Buffer.concat([Buffer.from(name), data]);
+  const out = Buffer.alloc(body.length + 8);
+  out.writeUInt32BE(data.length);
+  body.copy(out, 4);
+  out.writeUInt32BE(crc32(body), body.length + 4);
+  return out;
+}
+
 function png(w, h, channels, pixels, icc) {
-  const chunk = (name, data) => {
-    const body = Buffer.concat([Buffer.from(name), data]);
-    const out = Buffer.alloc(body.length + 8);
-    out.writeUInt32BE(data.length);
-    body.copy(out, 4);
-    out.writeUInt32BE(crc32(body), body.length + 4);
-    return out;
-  };
   const header = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 8, { 1: 0, 3: 2, 4: 6 }[channels], 0, 0, 0]);
   header.writeUInt32BE(w);
   header.writeUInt32BE(h, 4);
@@ -519,6 +520,39 @@ function cjxl(file, ...options) {
       checkDecoder(name, file, source, decoded, distance === "0" ? 0 : space.endsWith("PeQ") ? 2 : 1);
       const code = Buffer.from(decodeInWasm(module, file).icc).indexOf("cicp\0\0\0\0");
       check(`${name}, profile`, code < 0 !== !/PeQ|HLG/.test(space) && "names the wrong kind of colors");
+    }
+  }
+
+  // The same colors from chunks of a PNG file. The first chunk that says anything counts, whatever their order.
+  const numbers = (...values) => Buffer.concat(values.map((v) => Buffer.from([v >>> 24, v >>> 16, v >>> 8, v])));
+  const [gamma, code] = [["gAMA", numbers(55556)], (...values) => ["cICP", Buffer.from(values)]];
+  const p3 = ["cHRM", numbers(31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000)];
+  const profileOf = (file) => {
+    writeFileSync(join(dir, "i.jxl"), file);
+    const run = spawnSync("djxl", [join(dir, "i.jxl"), join(dir, "i.ppm"), `--icc_out=${join(dir, "i.icc")}`], { encoding: "utf8" });
+    if (run.status !== 0) throw new Error(`djxl --icc_out: ${run.stderr}`);
+    return readFileSync(join(dir, "i.icc"));
+  };
+  for (const [space, ...chunks] of [
+    ["RGB_D65_202_Rel_PeQ", code(9, 16, 0, 1)],
+    ["RGB_D65_202_Rel_HLG", gamma, code(9, 18, 0, 1)],
+    ["RGB_D65_DCI_Rel_SRG", p3],
+    ["RGB_D65_DCI_Rel_g0.55556", gamma, p3],
+    ["RGB_D65_202_Rel_709", code(9, 1, 0, 1), gamma, p3],
+    ["RGB_D65_SRG_Rel_g0.55556", code(9, 16, 1, 1), gamma],
+    ["RGB_D65_SRG_Rel_SRG", gamma, p3, ["sRGB", Buffer.from([1])]],
+  ]) {
+    const file = Buffer.concat([source.file.subarray(0, 33), ...chunks.map(([name, data]) => chunk(name, data)), source.file.subarray(33)]);
+    const name = `PNG file with ${chunks.map(([name]) => name).join(", ")} for ${space}`;
+    for (const quality of [100, 90]) {
+      const ours = convert(module, file, { quality });
+      const theirs = cjxl(ppm, "-d", quality === 100 ? "0" : "1", "-x", `color_space=${space}`);
+      const [{ decoded, problem }, usual] = [decode(ours, source), djxl(theirs, source).decoded];
+      // Colors that the encoder takes for others come out darker or brighter on the whole.
+      const shift = (pixels, c) => pixels.reduce((sum, v, i) => (i % 3 === c ? sum + v - source.pixels[i] : sum), 0) / (300 * 280);
+      const off = problem ? 0 : Math.max(...[0, 1, 2].map((c) => Math.abs(shift(decoded, c)) - Math.abs(shift(usual, c))));
+      check(`${name}, quality ${quality}`, problem ?? (quality === 100 ? !decoded.equals(source.pixels) && "changed pixels" : off > 1 && `colors ${off.toFixed(1)} further off than cjxl's`));
+      check(`${name}, quality ${quality}, profile`, !profileOf(ours).equals(profileOf(theirs)) && "means other colors");
     }
   }
 

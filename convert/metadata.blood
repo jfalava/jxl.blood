@@ -33,6 +33,37 @@ priv fn profile(file: [u8]) -> Vec<u8> {
     out
 }
 
+/// What the pixels of a PNG file mean if it says so without a profile, by the first of these it has: `cICP`,
+/// or `gAMA` and `cHRM`. The latter only count without `iCCP` and `sRGB`.
+priv fn meaning(file: [u8]) -> Option<jxl.Meaning> {
+    if !starts(file, 0, b"\x89PNG") { return .None }
+    let code = png_chunk(file, b"cICP")
+    // Only for red, green and blue in their full range.
+    if code.len() == 4 && code[2] == 0 && code[3] == 1 {
+        if jxl.Meaning.from_code(code[0], code[1]) is .Some(m) {
+            // How bright the brightest pixel is, in ten-thousandths of a nit.
+            let light = png_chunk(file, b"cLLi")
+            if code[1] != 16 || light.len() != 8 { return .Some(m) }
+            return .Some(m.with_brightness(number(light, 0, 4, true).to_f64() / 10_000.0) ?? m)
+        }
+    }
+    if png_chunk(file, b"iCCP").len() > 0 || png_chunk(file, b"sRGB").len() > 0 { return .None }
+    let (gamma, places) = (png_chunk(file, b"gAMA"), png_chunk(file, b"cHRM"))
+    let out: Option<jxl.Meaning> = .None
+    if gamma.len() == 4 && number(gamma, 0, 4, true) > 0 {
+        out = jxl.Meaning.srgb().with_power(100_000.0 / number(gamma, 0, 4, true).to_f64())
+    }
+    if places.len() == 32 {
+        let v = [0.0f64; 8]
+        for i in 0..8u64 { v[i] = number(places, i * 4, 4, true).to_f64() / 100_000.0 }
+        let found = (out ?? jxl.Meaning.srgb()).with_primaries([v[0], v[1]], [v[2], v[3], v[4], v[5], v[6], v[7]])
+        if found is .Some(_) { out = found }
+    }
+    out
+}
+
+priv fn png_chunk(file: [u8], name: [u8]) -> [u8] { block(file, 0, b"", name, b"") }
+
 /// The first block of metadata with the given name: a JPEG segment, by marker and first bytes, or
 /// a PNG or WebP chunk. Empty when there is none, and short when the file ends inside it.
 priv fn block(file: [u8], marker: u8, prefix: [u8], png: [u8], webp: [u8]) -> [u8] {

@@ -93,6 +93,16 @@ fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
 }
 ```
 
+`jxl.encode_meant` takes colors by name or number instead of a profile, such as those of HDR pictures.
+
+```blood
+/// Samples in BT.2100's colors on the PQ curve, which are numbers 9 and 16 in ITU-T H.273.
+fn save_hdr(rgba: [u16], width: u32, height: u32) -> Option<Vec<u8>> {
+    let meaning = jxl.Meaning.from_code(9, 16)?
+    match try jxl.encode16_meant(rgba, width, height, 1.0, meaning) { .Ok(file) => .Some(file), .Err(_) => .None }
+}
+```
+
 `jxl.decode` is the way back, and `jxl.probe` only reads the size and the profile.
 
 ```blood
@@ -115,7 +125,8 @@ fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
 }
 ```
 
-`jxl.encode`, `jxl.encode16`, `jxl.distance_for_quality`, `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
+`jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.distance_for_quality`,
+`jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
 `jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
 API. Blood 0.0.22 can't hide the other public names, which can change at any time.
 
@@ -147,9 +158,9 @@ exactly if that is smaller, and then it has no such preview.
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Lossless 16-bit photos take about as much as from `cjxl`: 0 to 2% less over 4 of them.
-- Color profiles come from ICC data in JPEG, PNG and WebP files. PNG's `gAMA`, `cHRM` and `cICP`
-  chunks are ignored. Lossy files read pixels as sRGB when the profile is for gray or CMYK, or is
-  made of lookup tables.
+- Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
+  That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
+  CMYK, or is made of lookup tables.
 - At the same visual quality, photos come out about as large as from libjxl's `cjxl` 0.13 at its default
   effort. Over 15 photos they were 1% larger by SSIMULACRA2 and 3% smaller by Butteraugli.
 - Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them

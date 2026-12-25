@@ -22,3 +22,20 @@ test "finds the color profile in JPEG, PNG and WebP files" {
     assert profile(png[..png.len() - 5]).len() == 0
     assert profile(b"\xff\xd8\xff\xda").len() == 0
 }
+
+test "a picture keeps its HDR colors on the way to PNG and back" {
+    for curve in [16u8, 18] {
+        let px: Vec<u8> = []
+        for i in 0..40u64 * 30 { px.append_copy([(i % 40 * 6).to_u8(), (i / 40 * 8).to_u8(), 90, 255]) }
+        let .Some(m) = jxl.Meaning.from_code(9, curve) else { fail image.Error.Malformed }
+        for distance in [0.0f32, 1.0] {
+            let first = to_png(jxl.encode_meant(px, 40, 30, distance, m)?)?
+            assert color_code(profile(first)) == .Some([9, curve, 0, 1])
+            let again = convert(first, 0, 0.0)?
+            assert to_png(again)? == first
+            // Also from the profile alone, as other formats have it.
+            let stored = jxl.encode(jxl.decode(again, 1200)?.rgba, 40, 30, 0.0, profile(first))?
+            assert stored == again
+        }
+    }
+}

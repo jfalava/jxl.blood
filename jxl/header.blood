@@ -19,8 +19,6 @@ priv struct Header {
     priv clock: Option<Clock>,
     /// The size of a smaller picture that comes first, to show while the rest loads.
     priv preview: Option<(u64, u64)>,
-    /// How bright white is, in nits.
-    priv brightness: f32,
     /// How X, Y and B become linear sRGB, if not as usual.
     priv mix: Option<[f32; 9]>,
     priv biases: [f32; 3],
@@ -131,7 +129,7 @@ priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { D
     let usual = Depth { bits: 8, exponent: 0 }
     let out = Header {
         width, height, orientation: 1, lossy: true, gray: false, depth: usual, extras: [], alpha: .None,
-        meaning: srgb_meaning(), icc: [], clock: .None,        preview: .None, brightness: 255.0, mix: .None, biases: [BIAS; 3],
+        meaning: Meaning.srgb(), icc: [], clock: .None, preview: .None, mix: .None, biases: [BIAS; 3],
         restored: [RESTORED_ONE[0], RESTORED_ONE[1], RESTORED_ONE[2], 0.145], enlarging: [[], [], []],
     }
     if r.read(1) == 0 { // else default metadata
@@ -152,8 +150,8 @@ priv fn read_image_header(max_pixels: u64, mut r: BitReader) -> Header fails { D
         out.lossy = r.read(1) == 1
         out.meaning = read_colors(out.lossy, mut r)?
         if more && r.read(1) == 0 {
-            out.brightness = read_half(mut r)?
-            if out.brightness <= 0.0 { fail .Malformed }
+            out.meaning.brightness = read_half(mut r)?
+            if out.meaning.brightness <= 0.0 { fail .Malformed }
             let _ = r.read(32) // how dark black is, and hints for dimmer screens
             let _ = r.read(1)
         }

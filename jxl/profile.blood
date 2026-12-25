@@ -4,29 +4,22 @@ namespace jxl
 
 /// How to read the pixels: linear light for each value of red, then green, then blue, and how much
 /// of each goes into the eye's long, medium and short wavelength responses.
-priv struct Space { priv linear: Vec<f32>, priv mix: [f32; 9] }
+priv struct Space {
+    priv linear: Vec<f32>,
+    priv mix: [f32; 9],
+    /// For HLG: what screens do to the light of the scene, as [[on_scale]] takes it.
+    priv scene: Option<([f32; 3], f32)>,
+}
 
 /// How a file says which colors it holds. Decoders without color management can only show the named
 /// ones properly.
-@derive(Eq, Copy)
-priv enum Colors { Srgb, DisplayP3, AdobeRgb, Profile }
+priv enum Colors { Named(Meaning), Profile }
 
 priv const SRGB_MIX: [f32; 9] = [
     0.3, 0.622, 0.078,
     0.23, 0.692, 0.078,
     0.24342269, 0.20476745, 0.55180986,
 ]
-priv const P3_MIX: [f32; 9] = [
-    0.33979117, 0.57454321, 0.08566562,
-    0.25109802, 0.66323472, 0.08566726,
-    0.27873957, 0.11523394, 0.60602649,
-]
-priv const ADOBE_MIX: [f32; 9] = [
-    0.41950702, 0.49914425, 0.08134873,
-    0.32161838, 0.59703134, 0.08135029,
-    0.34040219, 0.08411043, 0.57548738,
-]
-
 /// Linear sRGB from the XYZ with a D50 white that profiles use.
 priv const XYZ_TO_SRGB: [f32; 9] = [
     3.1338561, -1.6168667, -0.4906146,
@@ -34,38 +27,65 @@ priv const XYZ_TO_SRGB: [f32; 9] = [
     0.0719453, -0.2289914, 1.4052427,
 ]
 
-/// Red, green and blue on the same curve, sRGB's or a plain power, for `levels` values each.
-priv fn space_with(mix: [f32; 9], power: Option<f64>, levels: u64) -> Space {
+/// How to read pixels of `levels` levels. `.None` if the primaries don't span any colors.
+priv fn space_for(m: Meaning, levels: u64) -> Option<Space> {
+    let mix = mix_of(m.white, m.primaries)?
+    // Light counts from the white of usual screens, which is 255 nits here.
+    let white = m.brightness.to_f64() / 255.0
     let one = Vec.with_capacity<f32>(levels)
-    for i in 0..levels {
-        let v = i.to_f64() / (levels - 1).to_f64()
-        one.push((if power is .Some(p) {
-            std.f64.pow(v, p)
-        } else if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32())
+    for i in 0..levels { one.push(light_for(m.curve, i.to_f64() / (levels - 1).to_f64(), m.brightness.to_f64()).to_f32()) }
+    let out = Space { linear: Vec.with_capacity<f32>(3 * levels), mix: [0.0f32; 9], scene: .None }
+    for _ in 0..3 { out.linear.append_copy(one) }
+    for i in 0..9u64 { out.mix[i] = (mix[i] * white).to_f32() }
+    if m.curve is .Hlg { out.scene = scene_of(m, screen_power(m.brightness.to_f64()) - 1.0) }
+    .Some(out)
+}
+
+/// Cone responses of red, green and blue light, by way of linear sRGB.
+priv fn mix_of(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 9]> {
+    let out = [0.0f64; 9]
+    if same_colors(white, primaries, D65, SRGB_PRIMARIES) {
+        for i in 0..9u64 { out[i] = SRGB_MIX[i].to_f64() }
+        return .Some(out)
     }
-    let linear = Vec.with_capacity<f32>(3 * levels)
-    for _ in 0..3 { linear.append_copy(one) }
-    Space { linear, mix }
+    let xyz = adapted(white, primaries)?
+    // Exact, because an error in bright red is a lot of light for the dark blue next to it.
+    let srgb = invert(adapted(D65, SRGB_PRIMARIES)?)?
+    for i in 0..27u64 {
+        let (row, c, k) = (i / 9, i / 3 % 3, i % 3)
+        for j in 0..3u64 { out[row * 3 + c] += SRGB_MIX[row * 3 + k].to_f64() * srgb[j * 3 + k] * xyz[c * 3 + j] }
+    }
+    .Some(out)
 }
 
 /// How to read pixels of 256 levels with this profile, and how to describe them. An unusable profile
 /// means sRGB.
 priv fn colors_of(icc: [u8], lossless: bool) -> (Space, Colors) {
-    let srgb = space_with(SRGB_MIX, .None, 256)
-    if space_of(icc, 256) is .Some(found) {
-        if alike(found, srgb) { return (srgb, .Srgb) }
-        if alike(found, space_with(P3_MIX, .None, 256)) { return (found, .DisplayP3) }
-        if alike(found, space_with(ADOBE_MIX, .Some(563.0 / 256.0), 256)) { return (found, .AdobeRgb) }
-        return (found, .Profile)
-    }
+    if known_colors(icc) is .Some(known) { return known }
+    let srgb = Meaning.srgb()
+    let space = space_for(srgb, 256) ?? Space { linear: Vec.filled<f32>(768, 0.0), mix: SRGB_MIX, scene: .None }
     // Lossless files keep the numbers in the pixels, whatever they mean.
-    (srgb, if lossless && is_profile_for(icc, b"RGB ") { .Profile } else { .Srgb })
+    (space, if lossless && is_profile_for(icc, b"RGB ") { .Profile } else { .Named(srgb) })
 }
 
-/// The same space for pixels of `levels` levels.
-priv fn deepened(icc: [u8], colors: Colors, levels: u64) -> Space {
-    let found: Option<Space> = if colors == .Srgb { .None } else { space_of(icc, levels) }
-    found ?? space_with(SRGB_MIX, .None, levels)
+/// The same for profiles that lossy files can use.
+priv fn known_colors(icc: [u8]) -> Option<(Space, Colors)> {
+    if !is_profile_for(icc, b"RGB ") { return .None }
+    let code = tag(icc, b"cicp")
+    if code.len() >= 12 && code[10] == 0 && code[11] == 1 {
+        // The curves of a profile can't say how bright PQ and HLG get.
+        if Meaning.from_code(code[8], code[9]) is .Some(m) {
+            if (m.curve is .Pq || m.curve is .Hlg) && space_for(m, 256) is .Some(space) { return .Some((space, .Named(m))) }
+        }
+    }
+    let found = space_of(icc, 256)?
+    for (primaries, curve) in [(SRGB_PRIMARIES, Curve.Srgb), (P3_PRIMARIES, Curve.Srgb), (ADOBE_PRIMARIES, Curve.Power(563.0 / 256.0))] {
+        let m = Meaning { gray: false, stored: false, white: D65, primaries, curve, brightness: 255.0 }
+        if space_for(m, 256) is .Some(space) {
+            if alike(found, space) { return .Some((space, .Named(m))) }
+        }
+    }
+    .Some((found, .Profile))
 }
 
 /// Whether the two give nearly the same color for every pixel.
@@ -129,7 +149,7 @@ priv fn space_of(icc: [u8], levels: u64) -> Option<Space> {
     if !is_profile_for(icc, b"RGB ") || !has(icc, 20, b"XYZ ") { return .None }
     let primaries = [tag(icc, b"rXYZ"), tag(icc, b"gXYZ"), tag(icc, b"bXYZ")]
     let curves = [tag(icc, b"rTRC"), tag(icc, b"gTRC"), tag(icc, b"bTRC")]
-    let out = Space { linear: Vec.with_capacity<f32>(3 * levels), mix: [0.0f32; 9] }
+    let out = Space { linear: Vec.with_capacity<f32>(3 * levels), mix: [0.0f32; 9], scene: .None }
     for c in 0..3u64 {
         if !has(primaries[c], 0, b"XYZ ") || primaries[c].len() < 20 { return .None }
         for i in 0..levels {
@@ -250,40 +270,63 @@ priv fn write_profile(icc: [u8], mut w: BitWriter) {
 
 /// The color fields of the image header, up to the profile, which comes after the header.
 priv fn write_colors(colors: Colors, mut w: BitWriter) {
-    if colors == .Srgb {
+    let .Named(m) = colors else {
+        w.write(1, 0) // explicit fields
+        w.write(1, 1) // a profile follows
+        w.write(2, 0) // RGB
+        return
+    }
+    if is_srgb(m) {
         w.write(1, 1) // default
         return
     }
-    w.write(1, 0) // explicit fields
-    w.write(1, if colors == .Profile { 1 } else { 0 }) // a profile follows
-    w.write(2, 0) // RGB
-    if colors == .Profile { return }
-    w.write(2, 1) // D65 white
-    w.write(2, 2) // primaries and curve below: values above 1, in 4 more bits
-    if colors == .DisplayP3 {
-        w.write(4, 11 - 2) // P3 primaries
-        w.write(1, 0) // a named curve
-        w.write(2, 2)
-        w.write(4, 13 - 2) // sRGB's
-    } else {
-        w.write(4, 2 - 2) // red, green and blue as x and y, in millionths
-        for v in [640_000u64, 330_000u64, 210_000u64, 710_000u64, 150_000u64, 60_000u64] {
-            let n = v * 2 // the low bit is the sign
-            if n < 524_288 {
-                w.write(2, 0)
-                w.write(19, n)
-            } else if n < 1_048_576 {
-                w.write(2, 1)
-                w.write(19, n - 524_288)
-            } else {
-                w.write(2, 2)
-                w.write(20, n - 1_048_576)
-            }
-        }
-        w.write(1, 1) // a power curve
-        w.write(24, 4_547_069) // 256 / 563, in ten-millionths
+    w.write(1, 0)
+    w.write(1, 0)
+    w.write(2, 0)
+    let white: u64 = if m.white == D65 { 1 } else if m.white == WHITE_E { 10 } else if m.white == WHITE_DCI { 11 } else { 2 }
+    write_name(white, mut w)
+    if white == 2 { for v in m.white { write_millionths(v, mut w) } }
+    let primaries: u64 = if m.primaries == SRGB_PRIMARIES { 1 } else if m.primaries == BT2100_PRIMARIES { 9 } else if m.primaries == P3_PRIMARIES { 11 } else { 2 }
+    write_name(primaries, mut w)
+    if primaries == 2 { for v in m.primaries { write_millionths(v, mut w) } }
+    let curve: u64 = match m.curve {
+        .Bt709 => 1,
+        .Srgb => 13,
+        .Pq => 16,
+        .Hlg => 18,
+        .Power(p) => if p == 1.0 { 8 } else if p == 2.6 { 17 } else { 0 },
     }
-    w.write(2, 1) // relative rendering intent
+    w.write(1, if curve == 0 { 1 } else { 0 })
+    if curve > 0 { write_name(curve, mut w) }
+    if m.curve is .Power(p) {
+        if curve == 0 { w.write(24, std.f64.round(10_000_000.0 / p).to_u64()) }
+    }
+    write_name(1, mut w) // relative rendering intent
+}
+
+/// A number that stands for one of many things.
+priv fn write_name(n: u64, mut w: BitWriter) {
+    if n < 2 {
+        w.write(2, n)
+    } else if n < 18 {
+        w.write(2, 2)
+        w.write(4, n - 2)
+    } else {
+        w.write(2, 3)
+        w.write(6, n - 18)
+    }
+}
+
+/// Undoes [[read_millionths]].
+priv fn write_millionths(v: f64, mut w: BitWriter) {
+    let n = pack_signed(std.f64.round(v * 1_000_000.0).to_i32()).to_u64()
+    for (kind, bits, first) in [(0u64, 19u64, 0u64), (1, 19, 524_288), (2, 20, 1_048_576), (3, 21, 2_097_152)] {
+        if n < first + (1u64 << bits) {
+            w.write(2, kind)
+            w.write(bits, n - first)
+            return
+        }
+    }
 }
 
 /// Seven bits at a time, lowest first.
@@ -308,8 +351,9 @@ priv fn near_kind(b: u8) -> u32 {
     if kind < 2 { kind } else if b < 16 { 2 } else if b > 240 { 3 } else { 4 }
 }
 
-/// What a file says its pixels mean.
-priv struct Meaning {
+/// What the numbers in pixels mean. Starts out as sRGB.
+@derive(Copy)
+pub struct Meaning {
     priv gray: bool,
     /// Whether a profile follows the header and says the rest.
     priv stored: bool,
@@ -317,6 +361,8 @@ priv struct Meaning {
     priv white: [f64; 2],
     priv primaries: [f64; 6],
     priv curve: Curve,
+    /// How many nits white has. HDR pictures have a white that few or no pixels reach.
+    priv brightness: f32,
 }
 
 /// How light grows with the numbers.
@@ -324,16 +370,95 @@ priv struct Meaning {
 priv enum Curve { Srgb, Bt709, Power(f64), Pq, Hlg }
 
 priv const D65: [f64; 2] = [0.3127, 0.329]
+priv const WHITE_E: [f64; 2] = [0.3333333333333333, 0.3333333333333333]
+priv const WHITE_DCI: [f64; 2] = [0.314, 0.351]
+/// The white of old American television and of film.
+priv const WHITE_C: [f64; 2] = [0.31, 0.316]
 priv const SRGB_PRIMARIES: [f64; 6] = [0.639998686, 0.330010138, 0.300003784, 0.600003357, 0.150002046, 0.059997204]
 priv const P3_PRIMARIES: [f64; 6] = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06]
 priv const ADOBE_PRIMARIES: [f64; 6] = [0.64, 0.33, 0.21, 0.71, 0.15, 0.06]
 priv const BT2100_PRIMARIES: [f64; 6] = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046]
 
-priv fn srgb_meaning() -> Meaning { Meaning { gray: false, stored: false, white: D65, primaries: SRGB_PRIMARIES, curve: .Srgb } }
+pub fn Meaning.srgb() -> Meaning {
+    Meaning { gray: false, stored: false, white: D65, primaries: SRGB_PRIMARIES, curve: .Srgb, brightness: 255.0 }
+}
+
+priv fn is_srgb(m: Meaning) -> bool { m.curve is .Srgb && same_colors(m.white, m.primaries, D65, SRGB_PRIMARIES) }
+
+/// Primaries and a curve by their numbers in ITU-T H.273, as in PNG's `cICP` and in video files. `.None`
+/// for those that JPEG XL can't express. White has 10,000 nits for PQ and 1,000 for HLG.
+pub fn Meaning.from_code(primaries: u8, curve: u8) -> Option<Meaning> {
+    let out = Meaning.srgb()
+    let (white, colors): ([f64; 2], [f64; 6]) = match primaries {
+        1 => (D65, SRGB_PRIMARIES),
+        4 => (WHITE_C, [0.67, 0.33, 0.21, 0.71, 0.14, 0.08]),
+        5 => (D65, [0.64, 0.33, 0.29, 0.6, 0.15, 0.06]),
+        6 | 7 => (D65, [0.63, 0.34, 0.31, 0.595, 0.155, 0.07]),
+        8 => (WHITE_C, [0.681, 0.319, 0.243, 0.692, 0.145, 0.049]),
+        9 => (D65, BT2100_PRIMARIES),
+        10 => (WHITE_E, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        11 => (WHITE_DCI, P3_PRIMARIES),
+        12 => (D65, P3_PRIMARIES),
+        22 => (D65, [0.63, 0.34, 0.295, 0.605, 0.155, 0.077]),
+        _ => return .None,
+    }
+    out.white = white
+    out.primaries = colors
+    out.curve = match curve {
+        1 | 6 | 14 | 15 => .Bt709,
+        4 => .Power(2.2),
+        5 => .Power(2.8),
+        8 => .Power(1.0),
+        13 => .Srgb,
+        16 => .Pq,
+        17 => .Power(2.6),
+        18 => .Hlg,
+        _ => return .None,
+    }
+    if out.curve is .Pq { out.brightness = 10_000.0 }
+    if out.curve is .Hlg { out.brightness = 1000.0 }
+    .Some(out)
+}
+
+/// The same with this x and y of white, and of red, green and blue. `.None` if they don't span any colors.
+pub fn Meaning.with_primaries(m: Meaning, white: [f64; 2], primaries: [f64; 6]) -> Option<Meaning> {
+    let out = m
+    out.white = white
+    out.primaries = primaries
+    // Close enough to a named one is that one, which more decoders can show.
+    for named in [D65, WHITE_E, WHITE_DCI] { if nearly(white, named) { out.white = named } }
+    for named in [SRGB_PRIMARIES, P3_PRIMARIES, BT2100_PRIMARIES] { if nearly(primaries, named) { out.primaries = named } }
+    for v in white { if !(v.abs() <= 2.0) { return .None } }
+    for v in primaries { if !(v.abs() <= 2.0) { return .None } }
+    for v in mix_of(out.white, out.primaries)? { if !(v.abs() <= 2.0) { return .None } }
+    .Some(out)
+}
+
+/// The same with light that is the numbers to this power. `.None` below 1, or far above.
+pub fn Meaning.with_power(m: Meaning, power: f64) -> Option<Meaning> {
+    if !(power > 0.99999 && power < 8192.0) { return .None }
+    let out = m
+    out.curve = .Power(std.num.max(power, 1.0))
+    .Some(out)
+}
+
+/// The same with a white of so many nits, rounded to 11 bits as files store it. `.None` unless it is 1 to
+/// 10,000.
+pub fn Meaning.with_brightness(m: Meaning, nits: f64) -> Option<Meaning> {
+    if !(nits >= 1.0 && nits <= 10_000.0) { return .None }
+    let out = m
+    out.brightness = as_half(nits.to_f32())
+    .Some(out)
+}
+
+priv fn nearly(a: [f64], b: [f64]) -> bool {
+    for i in 0..a.len() { if !((a[i] - b[i]).abs() <= 0.001) { return false } }
+    true
+}
 
 /// Undoes [[write_colors]], and reads what else a file can say.
 priv fn read_colors(lossy: bool, mut r: BitReader) -> Meaning fails { DecodeError } {
-    let out = srgb_meaning()
+    let out = Meaning.srgb()
     if r.read(1) == 1 { return out }
     let name: [(u64, u64); 4] = [(0, 0), (0, 1), (4, 2), (6, 18)]
     out.stored = r.read(1) == 1
@@ -351,8 +476,8 @@ priv fn read_colors(lossy: bool, mut r: BitReader) -> Meaning fails { DecodeErro
     match r.pick(name) {
         1 => (),
         2 => { for i in 0..2u64 { out.white[i] = read_millionths(mut r) } },
-        10 => { out.white = [1.0 / 3.0, 1.0 / 3.0] },
-        11 => { out.white = [0.314, 0.351] },
+        10 => { out.white = WHITE_E },
+        11 => { out.white = WHITE_DCI },
         _ => fail .Unsupported,
     }
     if !out.gray {
@@ -398,7 +523,7 @@ priv fn profile_for(m: Meaning, mut r: BitReader) -> Vec<u8> fails { DecodeError
         if curve.len() < 12 { fail .Unsupported }
         return make_profile(D65, SRGB_PRIMARIES, curve, .None) ?? fail .Unsupported
     }
-    if m.curve is .Srgb && same_colors(m.white, m.primaries, D65, SRGB_PRIMARIES) { return [] }
+    if is_srgb(m) { return [] }
     make_profile(m.white, m.primaries, curve_tag(m.curve), code_of(m)) ?? fail .Malformed
 }
 
@@ -439,7 +564,8 @@ priv const XYZ_TO_CONES: [f64; 9] = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0
 /// The white of all profiles.
 priv const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
 
-priv fn xyz_of(x: f64, y: f64) -> [f64; 3] { [x / y, 1.0, (1.0 - x - y) / y] }
+/// The XYZ of a color of any brightness. A y of 0 is no light, which only red or blue can have.
+priv fn xyz_of(x: f64, y: f64) -> [f64; 3] { [x, y, 1.0 - x - y] }
 
 priv fn times(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
     let out = [0.0f64; 3]
@@ -447,31 +573,28 @@ priv fn times(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
     out
 }
 
-/// How much red, green and blue add to the brightness of white.
-priv fn brightness_of(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 3]> {
-    let columns = [0.0f64; 9]
+/// The XYZ of red, green and blue, in columns, when all of each make a white with a Y of 1.
+priv fn lights_of(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 9]> {
+    let out = [0.0f64; 9]
     for c in 0..3u64 {
         let xyz = xyz_of(primaries[c * 2], primaries[c * 2 + 1])
-        for i in 0..3u64 { columns[i * 3 + c] = xyz[i] }
+        for i in 0..3u64 { out[i * 3 + c] = xyz[i] }
     }
-    .Some(times(invert(columns)?, xyz_of(white[0], white[1])))
+    let amounts = times(invert(out)?, xyz_of(white[0], white[1]))
+    for i in 0..9u64 { out[i] *= amounts[i % 3] / white[1] }
+    .Some(out)
 }
 
 /// The primaries as XYZ with a D50 white, one after the other. `.None` if they don't span any colors.
 priv fn adapted(white: [f64; 2], primaries: [f64; 6]) -> Option<[f64; 9]> {
-    let columns = [0.0f64; 9]
-    for c in 0..3u64 {
-        let xyz = xyz_of(primaries[c * 2], primaries[c * 2 + 1])
-        for i in 0..3u64 { columns[i * 3 + c] = xyz[i] }
-    }
+    let columns = lights_of(white, primaries)?
     let from = xyz_of(white[0], white[1])
-    let amounts = brightness_of(white, primaries)?
     let (seen, wanted) = (times(XYZ_TO_CONES, from), times(XYZ_TO_CONES, D50))
     let back = invert(XYZ_TO_CONES)?
     let out = [0.0f64; 9]
     for c in 0..3u64 {
-        let cones = times(XYZ_TO_CONES, [columns[c] * amounts[c], columns[3 + c] * amounts[c], columns[6 + c] * amounts[c]])
-        for i in 0..3u64 { cones[i] *= wanted[i] / seen[i] }
+        let cones = times(XYZ_TO_CONES, [columns[c], columns[3 + c], columns[6 + c]])
+        for i in 0..3u64 { cones[i] *= wanted[i] * white[1] / seen[i] }
         let xyz = times(back, cones)
         for i in 0..3u64 {
             if !(xyz[i].abs() < 100.0) { return .None }

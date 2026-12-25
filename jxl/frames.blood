@@ -270,7 +270,7 @@ priv fn skip_preview(header: Header, max_pixels: u64, mut r: BitReader) fails { 
     let .Some((width, height)) = header.preview else { return }
     let small = Header {
         width, height, orientation: 1, lossy: header.lossy, gray: header.gray, depth: header.depth, extras: header.extras.clone(),
-        alpha: header.alpha, meaning: srgb_meaning(), icc: [], clock: header.clock, preview: .None, brightness: header.brightness, mix: header.mix,
+        alpha: header.alpha, meaning: Meaning.srgb(), icc: [], clock: header.clock, preview: .None, mix: header.mix,
         biases: header.biases, restored: header.restored, enlarging: [[], [], []],
     }
     let _ = read_sections(section_count(read_frame_header(small, max_pixels, mut r)?), mut r)?

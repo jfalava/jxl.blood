@@ -32,21 +32,35 @@ pub fn distance_for_quality(quality: f32) -> f32 {
 /// pixels on a side, a partly loaded lossy file without alpha shows the whole picture: blurred,
 /// then coarse, then final.
 pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
-    encode_any<u8>(rgba, width, height, distance, icc)?
+    encode_any<u8>(rgba, width, height, distance, icc, .None)?
+}
+
+/// The same as [[encode]] for pixels in any colors that have a name or numbers, such as HDR ones.
+pub fn encode_meant(rgba: [u8], width: u32, height: u32, distance: f32, meaning: Meaning) -> Vec<u8> fails { Error } {
+    encode_any<u8>(rgba, width, height, distance, [], .Some(meaning))?
 }
 
 /// The same as [[encode]] for samples of 16 bits, where 65,535 is white. Exact files and those with alpha
 /// come in a container, which the format wants for so many bits. Pixels that fit in 8 bits get a file of 8.
 pub fn encode16(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
+    encode_deep(rgba, width, height, distance, icc, .None)?
+}
+
+/// Both [[encode16]] and [[encode_meant]].
+pub fn encode16_meant(rgba: [u16], width: u32, height: u32, distance: f32, meaning: Meaning) -> Vec<u8> fails { Error } {
+    encode_deep(rgba, width, height, distance, [], .Some(meaning))?
+}
+
+priv fn encode_deep(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u8], meaning: Option<Meaning>) -> Vec<u8> fails { Error } {
     for v in rgba {
-        if v % 257 != 0 { return encode_any<u16>(rgba, width, height, distance, icc)? }
+        if v % 257 != 0 { return encode_any<u16>(rgba, width, height, distance, icc, meaning)? }
     }
     let bytes = Vec.with_capacity<u8>(rgba.len())
     for v in rgba { bytes.push((v / 257).to_u8()) }
-    encode(bytes, width, height, distance, icc)?
+    encode_any<u8>(bytes, width, height, distance, icc, meaning)?
 }
 
-priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
+priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distance: f32, icc: [u8], meaning: Option<Meaning>) -> Vec<u8> fails { Error } {
     let w = width.to_u64()
     let h = height.to_u64()
     if w == 0 || h == 0 || w > 65_535 || h > 65_535 || rgba.len() != w * h * 4 { fail Error.BadSize }
@@ -55,10 +69,10 @@ priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distanc
     let alpha = for i in 0..w * h {
         if Sample.level<T>(rgba[i * 4 + 3]) != opaque { break true }
     } else { false }
-    let out = encode_as<T>(rgba, w, h, distance, icc, alpha, std.u64.MAX)
-    if distance > 0.0 && has_few_colors<T>(rgba) && !is_smaller<T>(rgba, w, h, distance, alpha) {
+    let out = encode_as<T>(rgba, w, h, distance, icc, meaning, alpha, std.u64.MAX)
+    if distance > 0.0 && has_few_colors<T>(rgba) && !is_smaller<T>(rgba, w, h, distance, meaning, alpha) {
         // Screenshots and drawings are often smaller when they are exact.
-        let exact = encode_as<T>(rgba, w, h, 0.0, icc, alpha, out.len())
+        let exact = encode_as<T>(rgba, w, h, 0.0, icc, meaning, alpha, out.len())
         if exact.len() <= out.len() { return exact }
     }
     out
@@ -71,7 +85,7 @@ priv const SAMPLE_STEP: u64 = 8
 /// Whether a large picture is almost sure to take fewer bytes at `distance` than exactly, going by an
 /// eighth of it. On 20 pictures, exact files that were smaller took up to 1.07 times the lossy bytes in the
 /// sample. Only patterns that repeat too far apart for it to see them went past the 1.4 it takes here.
-priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, alpha: bool) -> bool {
+priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, meaning: Option<Meaning>, alpha: bool) -> bool {
     if h < EXACT_GROUP || w * h < EXACT_GROUP * EXACT_GROUP { return false }
     let sample: Vec<T> = []
     for y in 0..h {
@@ -79,19 +93,23 @@ priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, a
         for v in rgba[y * w * 4..(y + 1) * w * 4] { sample.push(v.clone()) }
     }
     let rows = sample.len() / (w * 4)
-    let limit = encode_as<T>(sample, w, rows, distance, [], alpha, std.u64.MAX).len() * 7 / 5
-    encode_as<T>(sample, w, rows, 0.0, [], alpha, limit).len() > limit
+    let limit = encode_as<T>(sample, w, rows, distance, [], meaning, alpha, std.u64.MAX).len() * 7 / 5
+    encode_as<T>(sample, w, rows, 0.0, [], meaning, alpha, limit).len() > limit
 }
 
 /// A file with a frame that is exact if `distance` is 0. An exact one that takes more than `limit` bytes
 /// can be cut short, but not to fewer than that.
-priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], alpha: bool, limit: u64) -> Vec<u8> {
-    let (space, colors) = colors_of(icc, distance == 0.0)
+priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], meaning: Option<Meaning>, alpha: bool, limit: u64) -> Vec<u8> {
     let deep = is_deep<T>()
-    if deep && distance > 0.0 { space = deepened(icc, colors, 65_536) }
+    let (space, colors) = colors_of(icc, distance == 0.0)
+    if meaning is .Some(m) { colors = .Named(m) }
+    if distance > 0.0 && (deep || meaning is .Some(_)) {
+        let levels: u64 = if deep { 65_536 } else { 256 }
+        space = (if colors is .Named(m) { space_for(m, levels) } else { space_of(icc, levels) }) ?? space
+    }
     let out = BitWriter.new()
     write_image_header(w.to_u32(), h.to_u32(), distance > 0.0, alpha, deep, colors, mut out)
-    if colors == .Profile { write_profile(icc, mut out) }
+    if colors is .Profile { write_profile(icc, mut out) }
     out.align()
     if distance > 0.0 {
         encode_lossy<T>(rgba, w, h, distance, space, alpha, mut out)
@@ -335,11 +353,13 @@ priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, de
     write_side(height, mut w)
     w.write(3, 0) // no fixed aspect ratio
     write_side(width, mut w)
-    if lossy && !alpha && !deep && colors == .Srgb {
+    let brightness: f32 = if colors is .Named(m) { m.brightness } else { 255.0 }
+    if lossy && !alpha && !deep && brightness == 255.0 && (if colors is .Named(m) { is_srgb(m) } else { false }) {
         w.write(1, 1) // default metadata: 8-bit sRGB, coded as XYB
     } else {
         w.write(1, 0) // metadata with explicit fields
-        w.write(1, 0) // no orientation, preview or animation
+        w.write(1, if brightness == 255.0 { 0 } else { 1 })
+        if brightness != 255.0 { w.write(6, 0) } // no orientation, preview or animation
         write_depth(deep, mut w)
         w.write(1, if needs_wide(lossy, alpha, deep) { 0 } else { 1 }) // whether 16 bits are enough to decode with
         w.write(2, if alpha { 1 } else { 0 }) // extra channels
@@ -354,6 +374,11 @@ priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, de
         }
         w.write(1, if lossy { 1 } else { 0 }) // coded as XYB
         write_colors(colors, mut w)
+        if brightness != 255.0 {
+            w.write(1, 0) // white has its own brightness
+            w.write(16, half_bits(brightness))
+            w.write(33, 0) // black is black, and no hints for dimmer screens
+        }
         w.write(2, 0) // no extensions
     }
     w.write(1, 1) // default color transform

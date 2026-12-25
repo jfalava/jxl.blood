@@ -53,12 +53,25 @@ pub fn Unspace.sample<T: Sample + Copy>(s: Unspace, c: u64, light: f32) -> T {
 /// What a pixel's amounts of light have to be before [[Unspace.value]].
 @inline
 pub fn Unspace.for_screen(s: Unspace, light: [f32; 3]) -> [f32; 3] {
-    if s.scene is .Some((shares, power)) {
-        let bright = shares[0] * light[0] + shares[1] * light[1] + shares[2] * light[2]
-        let by = if bright > 0.0 { std.num.min(std.f32.pow(bright, power), 1.0e9) } else { 0.0 }
-        return [light[0] * by, light[1] * by, light[2] * by]
-    }
-    light
+    if s.scene is .Some((shares, power)) { on_scale(shares, power, light) } else { light }
+}
+
+/// Scales light by a power of how bright it is, of which `shares` says how much each color adds.
+@inline
+priv fn on_scale(shares: [f32; 3], power: f32, light: [f32; 3]) -> [f32; 3] {
+    let bright = shares[0] * light[0] + shares[1] * light[1] + shares[2] * light[2]
+    let by = if bright > 0.0 { std.num.min(std.f32.pow(bright, power), 1.0e9) } else { 0.0 }
+    [light[0] * by, light[1] * by, light[2] * by]
+}
+
+/// The power that HLG screens of so many nits put on the light of a scene.
+priv fn screen_power(nits: f64) -> f64 { 1.2 * std.f64.pow(1.111, std.f64.ln(nits / 1000.0) / 0.6931471805599453) }
+
+/// What [[on_scale]] needs, or nothing if it would hardly change any light.
+priv fn scene_of(m: Meaning, power: f64) -> Option<([f32; 3], f32)> {
+    if power.abs() <= 0.01 { return .None }
+    let lights = lights_of(m.white, m.primaries)?
+    .Some(([lights[3].to_f32(), lights[4].to_f32(), lights[5].to_f32()], power.to_f32()))
 }
 
 /// What a decoded lossy picture's colors become. Empties `icc` if it can't be used, which leaves sRGB.
@@ -69,7 +82,7 @@ priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
     let numbers: Vec<f32> = []
     let rise = [1.0f32; 3]
     let scene: Option<([f32; 3], f32)> = .None
-    let found: Option<(Space, Colors)> = if m.stored && space_of(icc, 256) is .Some(_) { .Some(colors_of(icc, false)) } else { .None }
+    let found: Option<(Space, Colors)> = if m.stored { known_colors(icc) } else { .None }
     let own = false
     if found is .Some((space, .Profile)) {
         if invert_profile(icc, space, mut numbers, mut rise) {
@@ -78,33 +91,18 @@ priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
         }
     }
     if !own {
-        let (white, primaries, curve) = if found is .Some((_, name)) {
+        if m.stored {
+            if found is .None { icc = [] }
             // Profiles hold rounded numbers, which is off by up to 1 in dark colors.
-            match name {
-                .DisplayP3 => (D65, P3_PRIMARIES, Curve.Srgb),
-                .AdobeRgb => (D65, ADOBE_PRIMARIES, Curve.Power(563.0 / 256.0)),
-                _ => (D65, SRGB_PRIMARIES, Curve.Srgb),
-            }
-        } else if m.stored { (D65, SRGB_PRIMARIES, Curve.Srgb) } else { (m.white, m.primaries, m.curve) }
-        if m.stored && found is .None { icc = [] }
-        numbers = named_numbers(curve, header.brightness.to_f64())
+            let named = if found is .Some((_, .Named(n))) { n } else { Meaning.srgb() }
+            named.brightness = m.brightness
+            m = named
+        }
+        let brightness = m.brightness.to_f64()
+        numbers = named_numbers(m.curve, brightness)
         rise = [steepness(numbers); 3]
-        let xyz = adapted(white, primaries)?
-        // Exact, because an error in bright red is a lot of light for the dark blue next to it.
-        let srgb = invert(adapted(D65, SRGB_PRIMARIES)?)?
-        for i in 0..27u64 {
-            // Cone responses of each primary, by way of linear sRGB.
-            let (row, c, k) = (i / 9, i / 3 % 3, i % 3)
-            for j in 0..3u64 { from_sum[row * 3 + c] += SRGB_MIX[row * 3 + k].to_f64() * srgb[j * 3 + k] * xyz[c * 3 + j] }
-        }
-        if same_colors(white, primaries, D65, SRGB_PRIMARIES) {
-            for i in 0..9u64 { from_sum[i] = SRGB_MIX[i].to_f64() }
-        }
-        if curve is .Hlg {
-            let power = std.f64.pow(1.111, -std.f64.ln(header.brightness.to_f64() / 1000.0) / 0.6931471805599453) / 1.2 - 1.0
-            let shares = brightness_of(white, primaries)?
-            if power.abs() > 0.01 { scene = .Some(([shares[0].to_f32(), shares[1].to_f32(), shares[2].to_f32()], power.to_f32())) }
-        }
+        from_sum = mix_of(m.white, m.primaries)?
+        if m.curve is .Hlg { scene = scene_of(m, 1.0 / screen_power(brightness) - 1.0) }
     }
     let mix = invert(from_sum)?
     if header.mix is .Some(named) {
@@ -121,7 +119,7 @@ priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
     for i in 0..9u64 {
         // Gray is as bright as the color would be.
         let v = if header.gray { mix[i % 3] * 0.2126 + mix[3 + i % 3] * 0.7152 + mix[6 + i % 3] * 0.0722 } else { mix[i] }
-        out.mix[i] = (v * 255.0 / header.brightness.to_f64()).to_f32()
+        out.mix[i] = (v * 255.0 / m.brightness.to_f64()).to_f32()
     }
     .Some(out)
 }
@@ -170,6 +168,17 @@ priv fn number_for(curve: Curve, light: f64, brightness: f64) -> f64 {
     }
 }
 
+/// Undoes [[number_for]].
+priv fn light_for(curve: Curve, number: f64, brightness: f64) -> f64 {
+    match curve {
+        .Srgb => if number <= 0.04045 { number / 12.92 } else { std.f64.pow((number + 0.055) / 1.055, 2.4) },
+        .Bt709 => if number <= 0.081 { number / 4.5 } else { std.f64.pow((number + 0.099) / 1.099, 1.0 / 0.45) },
+        .Power(p) => std.f64.pow(number, p),
+        .Pq => pq_nits(number) / brightness,
+        .Hlg => if number <= 0.5 { number * number / 3.0 } else { (std.f64.exp((number - HLG_C) / HLG_A) + 1.0 - 4.0 * HLG_A) / 12.0 },
+    }
+}
+
 priv const HLG_A: f64 = 0.17883277
 priv const HLG_C: f64 = 0.5599107295
 priv const PQ_M1: f64 = 0.1593017578125
@@ -198,7 +207,7 @@ priv fn dimmed_curve(curve: Curve) -> Vec<u8> {
     for i in 0..1024u64 {
         let v = i.to_f64() / 1023.0
         let light = if curve is .Hlg {
-            if v <= 0.5 { v * v / 3.0 } else { (std.f64.exp((v - HLG_C) / HLG_A) + 1.0 - 4.0 * HLG_A) / 12.0 }
+            light_for(curve, v, 1000.0)
         } else {
             let t = (v - bend) / (1.0 - bend)
             pq_nits(if t <= 0.0 { v } else {

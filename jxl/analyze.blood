@@ -67,7 +67,8 @@ priv fn xyb_of(space: Space, color: u32) -> [f32; 3] {
     let red = space.linear[(color & 255).to_u64() * step]
     let green = space.linear[levels + (color >> 8 & 255).to_u64() * step]
     let blue = space.linear[2 * levels + (color >> 16 & 255).to_u64() * step]
-    let out = to_xyb(space.mix, splat(red), splat(green), splat(blue))
+    let light = if space.scene is .Some((shares, power)) { on_scale(shares, power, [red, green, blue]) } else { [red, green, blue] }
+    let out = to_xyb(space.mix, splat(light[0]), splat(light[1]), splat(light[2]))
     [out[0].to_array()[0], out[1].to_array()[0], out[2].to_array()[0]]
 }
 
@@ -115,6 +116,14 @@ priv fn load_pixels<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, x
                 r[i] = linear[Sample.level<T>(rgba[at])]
                 gr[i] = linear[levels + Sample.level<T>(rgba[at + 1])]
                 b[i] = linear[2 * levels + Sample.level<T>(rgba[at + 2])]
+            }
+            if space.scene is .Some((shares, power)) {
+                for i in 0..8 {
+                    let light = on_scale(shares, power, [r[i], gr[i], b[i]])
+                    r[i] = light[0]
+                    gr[i] = light[1]
+                    b[i] = light[2]
+                }
             }
             let out = to_xyb(mix, std.simd.f32x8.from_array(r), std.simd.f32x8.from_array(gr), std.simd.f32x8.from_array(b))
             for c in 0..3u64 { std.simd.f32x8.store_slice(out[c], mut px, c * plane + y * stride + bx * 8) }
