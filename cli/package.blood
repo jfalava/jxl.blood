@@ -1,7 +1,7 @@
 /// `bjxl INPUT OUTPUT.jxl [QUALITY] [MAX_SIDE]`, or `bjxl INPUT.jxl OUTPUT.png`, or `OUTPUT.jpg` for the JPEG file it was made from
 Package {
     name: "bjxl"
-    version: "0.23.0"
+    version: "0.24.0"
     src: "."
     entry: "bjxl.main"
     deps: [Dep { name: "jxl" }, Dep { name: "jxl.convert" }, Dep { name: "image", source: .Blood }]
