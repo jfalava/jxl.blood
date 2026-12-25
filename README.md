@@ -51,8 +51,8 @@ const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.
 const file = encode(module, data, width, height, { quality: 90 });
 ```
 
-Each [release](https://github.com/jfalava/jxl.blood/releases) has the built `jxl.wasm`, and the `convert.mjs`
-that goes with it.
+Each [release](https://github.com/jfalava/jxl.blood/releases) has the built `jxl.wasm`, the `convert.mjs` that
+goes with it, and both as an npm package, `@jfalava/jxl`. [Its README](wasm/README.md) shows how to load it.
 
 For files you don't trust, pass `maxPixels` to `convert`, the most pixels the image can have, or all frames of an
 animation together. A 1 megapixel animation frame takes about a quarter of a second natively, and more in WebAssembly.
@@ -117,7 +117,7 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 `jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.20.0 --path jxl
+blood pkg add github:jfalava/jxl.blood@v0.21.0 --path jxl
 ```
 
 ```blood
@@ -182,7 +182,7 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance, max_pixels)`.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.20.0 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.21.0 --path convert --name jxl.convert
 ```
 
 ## Progressive loading

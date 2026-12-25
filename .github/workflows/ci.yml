@@ -40,6 +40,14 @@ jobs:
       - run: blood build bjxl.main -o out/bjxl
       - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
       - run: node wasm/check.mjs out/jxl.wasm out/bjxl
+      - name: Pack the npm package
+        run: |
+          cp out/jxl.wasm LICENSE jxl/NOTICE wasm/
+          npx -y -p typescript@7.1.2 tsc wasm/convert.mjs --allowJs --declaration --emitDeclarationOnly --target esnext --outDir wasm
+          npm pack ./wasm --pack-destination out
+      - name: Tag matches the package version
+        if: github.ref_type == 'tag'
+        run: test "${GITHUB_REF_NAME#v}" = "$(jq -r .version wasm/package.json)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:
@@ -47,6 +55,7 @@ jobs:
           path: |
             out/jxl.wasm
             wasm/convert.mjs
+            out/*.tgz
           if-no-files-found: error
 
   release:
@@ -61,7 +70,39 @@ jobs:
         with:
           name: module
           path: module
-      - run: gh release create "$TAG" module/out/jxl.wasm module/wasm/convert.mjs --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "The built WebAssembly module, and its JavaScript loader."
+      - run: gh release create "$TAG" module/out/jxl.wasm module/wasm/convert.mjs module/out/*.tgz --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "The built WebAssembly module, its JavaScript loader, and both as an npm package."
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+
+  # Trusted publishing, as in jfalava/ts-standard: npm exchanges this job's OIDC token for a one-off publish token.
+  # The trusted publisher on npmjs.com names this file, ci.yml.
+  publish:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: module
+          path: module
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install --global npm@11.15.0
+      # npm attaches a trusted publisher only to an existing package, so the first version is published by hand.
+      - name: Publish, unless this version is there or the package isn't yet
+        run: |
+          status() { curl -s -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@jfalava%2fjxl$1"; }
+          if [ "$(status)" = 404 ]; then
+            echo "::warning::@jfalava/jxl isn't on npm yet. Publish the release's .tgz by hand once."
+          elif [ "$(status "/${GITHUB_REF_NAME#v}")" != 200 ]; then
+            npm publish ./module/out/*.tgz --provenance --access public --ignore-scripts
+          fi
