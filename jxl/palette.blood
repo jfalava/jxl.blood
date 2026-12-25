@@ -12,8 +12,11 @@ priv const CLASSES: u64 = 7
 /// Writes three colors and any alpha as one sub-image, with a palette when that is smaller. `color` is as
 /// for `write_planes`, `limit` as for `write_values`, and `deep` says that samples have 16 bits.
 priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u64, mut w: BitWriter) {
-    // Colors aren't negative, but other values can be.
-    let least: i32 = if color { 0 } else { -32_768 }
+    // Colors aren't negative, but differences and other values can be.
+    let least: i32 = 0
+    for p in planes {
+        for v in p.px { if v < 0 { least = -32_768 } }
+    }
     let .Some(palette) = find_palette(planes, least) else {
         let shift = if deep { best_shift(planes, color).0 } else { 0 }
         write_planes(move planes, color, shift, limit, mut w)

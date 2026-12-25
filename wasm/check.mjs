@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames, encode } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, encode, encodeFrames } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -809,6 +809,78 @@ for (const [name, w, h, base64] of [
   const { frames: only } = decodeFrames(module, still);
   const same = only.length === 1 && Buffer.from(only[0].rgba).equals(Buffer.from(decodeInWasm(module, still).rgba));
   check("the frames of a still picture in wasm", !same && "aren't just that picture");
+}
+
+// Animations from this repository's encoder: a disc that moves over a still background, and one that leaves
+// clear pixels behind. The third frame is like the second. jxl-oxide draws each frame.
+{
+  const [w, h] = [300, 170];
+  const scene = (x, clear) => {
+    const { pixels } = picture(w, h, { texture: clear ? 0 : 6 });
+    const rgba = new Uint8Array(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const inside = Math.hypot((i % w) - x, Math.floor(i / w) - 90) < 40;
+      if (inside) rgba.set([250, 180, 20, clear ? 200 : 255], i * 4);
+      else if (!clear) rgba.set([...pixels.subarray(i * 3, i * 3 + 3), 255], i * 4);
+    }
+    return rgba;
+  };
+  const [stops, times, shown] = [[60, 90, 90, 240], [40, 33.4, 33.4, 1000], [40, 67, 1000]];
+  for (const clear of [false, true]) {
+    const frames = stops.map((x, i) => ({ rgba: scene(x, clear), milliseconds: times[i] }));
+    const wanted = [frames[0], frames[1], frames[3]];
+    for (const quality of [100, 90]) {
+      const name = `an animation${clear ? " with clear pixels" : ""} at quality ${quality}`;
+      const file = encodeFrames(module, frames, w, h, { quality, loops: 5 });
+      const image = new JxlImage();
+      image.feedBytes(file);
+      image.tryInit();
+      const found = [image.numLoadedKeyframes, image.numLoops].join();
+      check(name, found !== "3,5" && `jxl-oxide finds ${found} frames and loops`);
+      const ours = decodeFrames(module, file);
+      check(`${name} in wasm`, [ours.loops, ours.frames.length].join() !== "5,3" && "other frames or loops");
+      for (let i = 0; i < Math.min(image.numLoadedKeyframes, 3); i++) {
+        const result = image.render(i);
+        // jxl-oxide multiplies by the ticks per second, of which there are 1000, where it should divide.
+        const time = result.duration / 1000;
+        // This also frees the result.
+        const pixels = decodeInWasm(module, convert(module, Buffer.from(result.encodeToPng()), { quality: 100 })).rgba;
+        const source = { w, h, channels: 4, pixels: wanted[i].rgba };
+        const lowest = quality === 100 ? Infinity : 28;
+        const scores = [psnr(source, pixels), psnr(source, ours.frames[i].rgba)];
+        check(`${name}, frame ${i}`, time !== shown[i] ? `shown for ${time}` : Math.min(...scores) < lowest && `${scores.map((s) => s.toFixed(1)).join(" and ")} dB, expected ${lowest}`);
+      }
+      image.free();
+      if (clear) continue;
+      // What stays the same must not take much: three files would take three times as much.
+      const alone = encode(module, wanted[0].rgba, w, h, { quality }).length;
+      check(`${name}, size`, file.length > alone * 2 && `${file.length} bytes, but ${alone} for the first frame`);
+    }
+  }
+
+  // The same frames in an APNG file, where each only has the place it changes, and what is below comes back.
+  const u32 = (...values) => Buffer.concat(values.map((v) => Buffer.from([v >>> 24, v >>> 16, v >>> 8, v])));
+  const data = (file) => file.subarray(file.indexOf("IDAT") + 4, file.indexOf("IEND") - 8);
+  const back = picture(60, 50);
+  const spot = Buffer.alloc(10 * 8 * 3, Buffer.from([255, 0, 0]));
+  const control = (number, sides, after) => chunk("fcTL", Buffer.concat([u32(number, ...sides), Buffer.from([0, 1, 0, 20, after, 1])]));
+  const start = back.file.subarray(0, 33);
+  const apng = Buffer.concat([
+    start, chunk("acTL", u32(3, 7)), control(0, [60, 50, 0, 0], 0), chunk("IDAT", data(back.file)),
+    control(1, [10, 8, 5, 6], 2), chunk("fdAT", Buffer.concat([u32(2), data(png(10, 8, 3, spot))])),
+    control(3, [10, 8, 40, 30], 0), chunk("fdAT", Buffer.concat([u32(4), data(png(10, 8, 3, spot))])),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  const { loops, frames } = decodeFrames(module, convert(module, apng, { quality: 100 }));
+  const right = frames.length === 3 && frames.every(({ rgba, milliseconds }, i) => {
+    const [x0, y0] = [[99, 99], [5, 6], [40, 30]][i];
+    return milliseconds === 50 && rgba.every((v, k) => {
+      const [x, y] = [(k >> 2) % 60, Math.floor((k >> 2) / 60)];
+      const inside = x >= x0 && x < x0 + 10 && y >= y0 && y < y0 + 8;
+      return v === (k % 4 === 3 ? 255 : inside ? [255, 0, 0][k % 4] : back.pixels[(k >> 2) * 3 + (k % 4)]);
+    });
+  });
+  check("an animated PNG file", !(loops === 7 && right) && "has other frames");
 }
 
 // Files the module's decoder has to refuse, and why.

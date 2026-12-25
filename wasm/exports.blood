@@ -39,6 +39,28 @@ pub fn c_encode16(rgba: [u16], width: u32, height: u32, quality: f32, mut out: [
     bytes.len().to_i32()
 }
 
+/// `jxl.Animation` for JavaScript, of frames one after another in `rgba`, with how many milliseconds to show
+/// each in `times`. Returns the same as `jxl_encode`.
+@export("jxl_encode_frames")
+pub fn c_encode_frames(rgba: [u8], width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 {
+    let bytes = try {
+        let clear = for i in 0..rgba.len() / 4 {
+            if rgba[i * 4 + 3] != 255 { break true }
+        } else { false }
+        let all = jxl.Animation.new(width, height, jxl.distance_for_quality(quality), b"", clear)?
+        all.loops = loops
+        let size = width.to_u64() * height.to_u64() * 4
+        if times.len() * size != rgba.len() { return -2 }
+        for i in 0..times.len() { all.add(rgba[i * size..(i + 1) * size], times[i])? }
+        all.finish()?
+    } catch {
+        jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
+    }
+    if bytes.len() > out.len() { return -3 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i32()
+}
+
 /// `jxl.probe` for JavaScript. Stores the width, the height, the length of the profile, 1 if the file is
 /// an animation, and the bits per sample before it was encoded in `info`. Returns 0, or -1 when the file is
 /// damaged or no JPEG XL file, -2 when the decoder can't read what is in it, -3 when it has more than

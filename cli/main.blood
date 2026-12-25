@@ -13,7 +13,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         if is_jxl(file) {
             if a.len() > 2 { return complain(USAGE, 2) }
             std.sys.Fs.write(a[1], jxl.convert.to_png(file)?)?
-            if jxl.probe(file, image.MAX_RASTER_PIXELS)?.animated { std.sys.Stdio.eprintln("bjxl: ${a[0]} is an animation, and ${a[1]} only has its first frame") }
             return 0
         }
         let out = jxl.convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()))?

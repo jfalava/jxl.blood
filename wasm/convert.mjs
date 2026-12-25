@@ -78,6 +78,36 @@ export function encode(module, rgba, width, height, { quality = 90, maxBytes = 3
 }
 
 /**
+ * Encodes an animation. All frames need the same size, and are red, green, blue and alpha in sRGB. The
+ * result of `decodeFrames` fits.
+ *
+ * A frame like the one before it makes that one stay longer, so files can have fewer frames.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {{ rgba: Uint8Array | Uint8ClampedArray, milliseconds: number }[]} frames
+ * @param {number} width
+ * @param {number} height
+ * @param {{ loops?: number, quality?: number, maxBytes?: number }} [options] `loops` is how many times to
+ *   play them, or 0 for no end. The rest is as for `convert`.
+ * @returns {Uint8Array}
+ */
+export function encodeFrames(module, frames, width, height, { loops = 0, quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
+  const size = width * height * 4;
+  if (frames.length === 0 || frames.some(({ rgba }) => rgba.length !== size)) checked(-2, ENCODE_FAILURES);
+  const pixels = new Uint8Array(size * frames.length);
+  frames.forEach(({ rgba }, i) => pixels.set(rgba, i * size));
+  const { wasm, alloc, input } = start(module, pixels);
+  const times = alloc(frames.length * 8);
+  const output = alloc(maxBytes);
+  new Float64Array(wasm.memory.buffer, times, frames.length).set(frames.map(({ milliseconds }) => milliseconds));
+  const length = checked(
+    wasm.jxl_encode_frames(input, pixels.length, width, height, times, frames.length, loops, quality, output, maxBytes),
+    ENCODE_FAILURES,
+  );
+  return new Uint8Array(wasm.memory.buffer, output, length).slice();
+}
+
+/**
  * Decodes a JPEG XL file. Of an animation, this is the first frame.
  *
  * `rgba` fits `new ImageData(rgba, width, height)`. It holds colors as the profile in `icc` means

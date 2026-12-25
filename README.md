@@ -31,6 +31,7 @@ out/bjxl photo.jpg photo.jxl          # quality 90
 out/bjxl photo.jpg small.jxl 80 1920  # quality 80, longest side 1920
 out/bjxl logo.png logo.jxl 100        # lossless
 out/bjxl photo.jxl photo.png          # back to PNG, with 16 bits if the source had more than 8
+out/bjxl moving.gif moving.jxl        # animations stay animated, also on the way back to PNG
 ```
 
 ```js
@@ -75,7 +76,13 @@ for (const { rgba, milliseconds } of frames) {
 }
 ```
 
-All of them together can have 64 megapixels, unless you raise `maxPixels`. The module keeps them in
+`encodeFrames` is the way back. `convert` does the same for animated GIF, PNG and WebP files.
+
+```js
+const file = encodeFrames(module, frames, width, height, { loops, quality: 90 });
+```
+
+All frames together can have 64 megapixels in `decodeFrames`, unless you raise `maxPixels`. The module keeps them in
 memory until it is done. From Blood you can take one at a time.
 
 ## Use from Blood
@@ -125,10 +132,22 @@ fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
 }
 ```
 
-`jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.distance_for_quality`,
+`jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.Animation`, `jxl.distance_for_quality`,
 `jxl.Error`, `jxl.decode`, `jxl.Picture`, `jxl.decode16`,
 `jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info` and `jxl.DecodeError` are the
 API. Blood 0.0.22 can't hide the other public names, which can change at any time.
+
+`jxl.Animation` encodes frames one at a time. Later frames only take room for what changes.
+
+```blood
+/// Two pictures in turn, half a second each, without end.
+fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
+    let all = jxl.Animation.new(width, height, jxl.distance_for_quality(90.0), b"", false)?
+    all.add(one, 500.0)?
+    all.add(other, 500.0)?
+    all.finish()?
+}
+```
 
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
 
@@ -158,6 +177,8 @@ exactly if that is smaller, and then it has no such preview.
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Lossless 16-bit photos take about as much as from `cjxl`: 0 to 2% less over 4 of them.
+- Animated GIF, PNG and WebP files stay animated, with 8 bits per sample. Frames that ask for up to 10 ms get 100,
+  as in browsers. Every frame is drawn in full first, so many large frames take long.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.

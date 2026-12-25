@@ -1,0 +1,137 @@
+/// Animations: frames after one another, of which later ones only hold what changed.
+namespace jxl
+
+/// A rectangle in pixels.
+@derive(Copy)
+priv struct Area { priv x: u64, priv y: u64, priv w: u64, priv h: u64 }
+
+/// When a frame of an animation is shown, which part of the picture it changes, if not all, and whether its
+/// samples add to those of the last frame.
+@derive(Copy)
+priv struct Turn { priv ticks: u64, priv last: bool, priv area: Option<Area>, priv added: bool }
+
+/// Encodes an animation from its frames, one by one with [[Animation.add]]. Has two frames in memory at a time.
+pub struct Animation {
+    /// How many times to play it, or 0 for no end. Only counts before the second frame.
+    pub loops: u32,
+    /// What the pixels mean, if not what the profile says. Also only counts before the second frame.
+    pub meaning: Option<Meaning>,
+    priv width: u32,
+    priv height: u32,
+    priv distance: f32,
+    priv icc: Vec<u8>,
+    priv clear: bool,
+    /// The file so far at `distance`, and with exact pixels, unless that is sure to be larger.
+    priv close: BitWriter,
+    priv exact: BitWriter,
+    priv few_colors: bool,
+    /// The last frame so far, which isn't in the file yet, and the one before it, which is.
+    priv next: Vec<u8>,
+    priv before: Vec<u8>,
+    /// When the next frame starts and ends, in milliseconds.
+    priv start: f64,
+    priv end: f64,
+}
+
+/// Starts an animation with frames of this size. `distance` and `icc` are as for [[encode]]. `clear` tells
+/// whether any frame has pixels that aren't opaque. If not, alpha is ignored.
+pub fn Animation.new(width: u32, height: u32, distance: f32, icc: [u8], clear: bool) -> Animation fails { Error } {
+    if width == 0 || height == 0 || width > 65_535 || height > 65_535 { fail Error.BadSize }
+    if !(distance == 0.0 || distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
+    Animation {
+        loops: 0, meaning: .None, width, height, distance, icc: icc.to_vec(), clear, close: BitWriter.new(), exact: BitWriter.new(),
+        few_colors: true, next: [], before: [], start: 0.0, end: 0.0,
+    }
+}
+
+/// Adds a frame of four bytes per pixel, to show for so many milliseconds. A frame like the last one only
+/// makes that stay longer.
+pub fn Animation.add(mut a: Animation, rgba: [u8], milliseconds: f64) fails { Error } {
+    if rgba.len() != a.width.to_u64() * a.height.to_u64() * 4 { fail Error.BadSize }
+    // The format would put a frame that takes no time together with the next one.
+    let time = if milliseconds >= 1.0 { std.num.min(milliseconds, 1.0e9) } else { 1.0 }
+    if a.next.len() > 0 {
+        if a.next == rgba {
+            a.end += time
+            return
+        }
+        a.write_next(false)
+        a.before = std.mem.replace<Vec<u8>>(mut a.next, [])
+        a.start = a.end
+    }
+    a.next = rgba.to_vec()
+    a.end += time
+}
+
+/// The file with all frames. Fails if there are none.
+pub fn Animation.finish(move a: Animation) -> Vec<u8> fails { Error } {
+    if a.next.len() == 0 { fail Error.BadSize }
+    a.write_next(true)
+    if a.distance == 0.0 || a.few_colors && a.exact.bytes.len() <= a.close.bytes.len() { a.exact.bytes.clone() } else { a.close.bytes.clone() }
+}
+
+/// Appends the last frame to the file, which has to start with one that covers the whole picture.
+pub fn Animation.write_next(mut a: Animation, last: bool) {
+    let (w, h) = (a.width.to_u64(), a.height.to_u64())
+    let first = a.before.len() == 0
+    let area = if first { Area { x: 0, y: 0, w, h } } else { changed(a.before, a.next, w, h) }
+    // Rounded so that errors don't add up.
+    let ticks = std.num.max(std.f64.round(a.end).to_u64() - std.f64.round(a.start).to_u64(), 1)
+    let turn = Turn { ticks, last, area: if area.w == w && area.h == h { .None } else { .Some(area) }, added: false }
+    let px = cut_out(a.next, w, area)
+    a.few_colors = a.few_colors && has_few_colors<u8>(px)
+    if a.distance > 0.0 {
+        let (space, _) = looks(a.icc, a.meaning, a.distance, false)
+        if first { a.write_start(true) }
+        encode_lossy<u8>(px, area.w, area.h, a.distance, space, a.clear, .Some(turn), mut a.close)
+    }
+    if a.distance == 0.0 || a.few_colors {
+        if first { a.write_start(false) }
+        let plain = BitWriter.new()
+        encode_lossless<u8>(px, area.w, area.h, a.clear, std.u64.MAX, .Some(turn), mut plain)
+        if !first {
+            // Where little changes, most differences are 0.
+            let change = BitWriter.new()
+            turn.added = true
+            encode_change<u8>(px, cut_out(a.before, w, area), area.w, area.h, a.clear, plain.bytes.len(), .Some(turn), mut change)
+            if change.bytes.len() < plain.bytes.len() { plain = move change }
+        }
+        a.exact.bytes.append_copy(plain.bytes)
+    }
+}
+
+/// The pixels in a rectangle of a picture that is `w` wide.
+priv fn cut_out(rgba: [u8], w: u64, area: Area) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(area.w * area.h * 4)
+    for y in area.y..area.y + area.h { out.append_copy(rgba[(y * w + area.x) * 4..(y * w + area.x + area.w) * 4].to_vec()) }
+    out
+}
+
+/// Writes what comes before the first frame.
+pub fn Animation.write_start(mut a: Animation, lossy: bool) {
+    let (_, colors) = looks(a.icc, a.meaning, if lossy { a.distance } else { 0.0 }, false)
+    let out = BitWriter.new()
+    write_image_header(a.width, a.height, lossy, a.clear, false, colors, .Some(a.loops), mut out)
+    if colors is .Profile { write_profile(a.icc, mut out) }
+    out.align()
+    if lossy { a.close = move out } else { a.exact = move out }
+}
+
+/// The smallest rectangle with all pixels that differ, of which there has to be one.
+priv fn changed(before: [u8], after: [u8], w: u64, h: u64) -> Area {
+    let (left, right, top, bottom) = (w, 0u64, h, 0u64)
+    for y in 0..h {
+        let row = y * w * 4
+        if before[row..row + w * 4] == after[row..row + w * 4] { continue }
+        top = std.num.min(top, y)
+        bottom = y + 1
+        for x in 0..w {
+            let at = row + x * 4
+            if before[at..at + 4] != after[at..at + 4] {
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + 1)
+            }
+        }
+    }
+    Area { x: left, y: top, w: right - left, h: bottom - top }
+}

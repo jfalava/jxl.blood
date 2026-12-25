@@ -2,9 +2,10 @@ namespace jxl.convert
 
 /// Re-encodes a JPEG, PNG, WebP, GIF, BMP, QOI or PPM file as JPEG XL. EXIF orientation is
 /// applied, an RGB color profile is kept, and the image shrinks to fit `max_side` (0 keeps its size).
-/// PNG files keep up to 16 bits per sample.
+/// PNG files keep up to 16 bits per sample. Animated GIF, PNG and WebP files stay animated, with 8.
 pub fn convert(file: [u8], max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
     let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    if movie(file, caps)? is .Some(m) { return convert_movie(file, m, caps, max_side, distance)? }
     if read_deep(file, caps.max_pixels)? is .Some(deep) {
         let long = std.num.max(deep.w, deep.h)
         if max_side != 0 && long > max_side.to_u64() {

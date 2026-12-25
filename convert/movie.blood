@@ -1,0 +1,286 @@
+/// Animated GIF, PNG and WebP files. Their frames are files of their own but for some bytes around them, so the
+/// `image` package can read them one by one.
+namespace jxl.convert
+
+/// What becomes of a frame's place before the next one.
+@derive(Copy, Eq)
+priv enum After { Keep, Clear, Undo }
+
+/// A frame that covers a part of the picture.
+priv struct Scene {
+    /// A still picture in the same format.
+    priv still: Vec<u8>,
+    priv x: u64,
+    priv y: u64,
+    priv milliseconds: f64,
+    /// Whether what is below shows through, or gets replaced.
+    priv over: bool,
+    priv after: After,
+}
+
+priv struct Movie {
+    priv w: u32,
+    priv h: u32,
+    /// How many times to play it, or 0 for no end.
+    priv loops: u32,
+    priv scenes: Vec<Scene>,
+}
+
+/// The frames of a file, or `.None` if it has less than two.
+priv fn movie(file: [u8], caps: image.Caps) -> Option<Movie> fails { image.Error } {
+    let out: Option<Movie> = if starts(file, 0, b"GIF8") {
+        gif_movie(file)
+    } else if starts(file, 0, b"\x89PNG\r\n\x1a\n") {
+        png_movie(file)?
+    } else if starts(file, 0, b"RIFF") && starts(file, 8, b"WEBPVP8X") { webp_movie(file)? } else { .None }
+    let .Some(m) = out else { return .None }
+    if m.scenes.len() < 2 { return .None }
+    if m.w.to_u64() * m.h.to_u64() > caps.max_pixels { fail .PixelLimit { w: m.w, h: m.h } }
+    .Some(m)
+}
+
+/// Gives each frame of a GIF file the file's first bytes. A file that ends too early has the frames before that.
+priv fn gif_movie(file: [u8]) -> Option<Movie> {
+    if file.len() < 13 { return .None }
+    let out = Movie { w: number(file, 6, 2, false), h: number(file, 8, 2, false), loops: 1, scenes: [] }
+    let palette = file[13..std.num.min(13 + palette_size(file[10]), file.len())]
+    let control: [u8] = file[0..0]
+    let at = 13 + palette.len()
+    while at + 10 < file.len() {
+        let start = at
+        if file[at] == 0x21 {
+            // The first block of an extension has its size, as the others do.
+            at = after_blocks(file, at + 2) ?? break
+            if file[start + 1] == 0xf9 && at == start + 8 { control = file[start..at] }
+            // How often to repeat it after the first time, as browsers take it, or 0 for no end.
+            if starts(file, start + 1, b"\xff\x0bNETSCAPE2.0\x03\x01") {
+                let repeats = number(file, start + 16, 2, false)
+                out.loops = if repeats == 0 { 0 } else { repeats + 1 }
+            }
+            continue
+        }
+        if file[at] != 0x2c { break }
+        let (x, y) = (number(file, at + 1, 2, false).to_u64(), number(file, at + 3, 2, false).to_u64())
+        at = after_blocks(file, at + 11 + palette_size(file[at + 9])) ?? break
+        let still = b"GIF89a".to_vec()
+        still.append_copy(file[start + 5..start + 9].to_vec())
+        still.append_copy(file[10..13].to_vec())
+        still.append_copy(palette.to_vec())
+        still.append_copy(control.to_vec())
+        still.append_copy(b"\x2c\0\0\0\0")
+        still.append_copy(file[start + 5..at].to_vec())
+        still.push(0x3b)
+        let how = if control.len() > 0 { control[3] >> 2 & 7 } else { 0 }
+        out.scenes.push(Scene {
+            still: move still, x, y, over: true, after: if how == 2 { .Clear } else if how == 3 { .Undo } else { .Keep },
+            milliseconds: if control.len() > 0 { number(control, 4, 2, false).to_f64() * 10.0 } else { 0.0 },
+        })
+        control = file[0..0]
+    }
+    .Some(out)
+}
+
+/// How many bytes a list of colors takes, by the byte that says whether there is one.
+priv fn palette_size(flags: u8) -> u64 { if flags & 0x80 != 0 { 3u64 << ((flags & 7) + 1) } else { 0 } }
+
+/// Where a row of blocks ends, each after a byte with its size, up to one of size 0. `.None` past the end.
+priv fn after_blocks(file: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < file.len() {
+        let size = file[at].to_u64()
+        at += 1 + size
+        if size == 0 { return .Some(at) }
+    }
+    .None
+}
+
+/// Browsers show frames that ask for less than this for 100 milliseconds.
+priv const SHORTEST: f64 = 11.0
+
+priv fn shown_for(milliseconds: f64) -> f64 { if milliseconds < SHORTEST { 100.0 } else { milliseconds } }
+
+/// Undoes how APNG files put frames in chunks of their own.
+priv fn png_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
+    let control = png_chunk(file, b"acTL")
+    if control.len() != 8 || !starts(file, 12, b"IHDR") || file.len() < 33 { return .None }
+    let (w, h) = (number(file, 16, 4, true), number(file, 20, 4, true))
+    let out = Movie { w, h, loops: number(control, 4, 4, true), scenes: [] }
+    // Colors that all frames share, and the frame so far: how it is shown, and its pixels.
+    let shared: Vec<u8> = []
+    let about: [u8] = file[0..0]
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    loop {
+        let size = number_or_none(file, at)?
+        let body = at + 8
+        if size > file.len() - body || file.len() - body - size < 4 { fail .Malformed }
+        let (data, last) = (file[body..body + size], starts(file, at + 4, b"IEND"))
+        if starts(file, at + 4, b"PLTE") || starts(file, at + 4, b"tRNS") {
+            shared.append_copy(file[at..body + size + 4].to_vec())
+        } else if starts(file, at + 4, b"IDAT") && about.len() > 0 {
+            // Without a control chunk before it, this is a picture for programs that don't know animations.
+            packed.append_copy(data.to_vec())
+        } else if starts(file, at + 4, b"fdAT") {
+            if size < 4 { fail .Malformed }
+            packed.append_copy(data[4..].to_vec())
+        } else if starts(file, at + 4, b"fcTL") || last {
+            if about.len() > 0 {
+                let (scene_w, scene_h) = (number(about, 4, 4, true), number(about, 8, 4, true))
+                let (x, y) = (number(about, 12, 4, true).to_u64(), number(about, 16, 4, true).to_u64())
+                if x + scene_w.to_u64() > w.to_u64() || y + scene_h.to_u64() > h.to_u64() { fail .Malformed }
+                let still = file[..8].to_vec()
+                let start: Vec<u8> = []
+                push_u32(scene_w, mut start)
+                push_u32(scene_h, mut start)
+                start.append_copy(file[24..29].to_vec())
+                add_chunk(b"IHDR", start, mut still)
+                still.append_copy(shared)
+                add_chunk(b"IDAT", packed, mut still)
+                add_chunk(b"IEND", b"", mut still)
+                packed = []
+                let below = number(about, 22, 2, true).to_f64()
+                out.scenes.push(Scene {
+                    still: move still, x, y, over: about[25] == 1,
+                    milliseconds: number(about, 20, 2, true).to_f64() * 1000.0 / (if below == 0.0 { 100.0 } else { below }),
+                    after: if about[24] == 1 || about[24] == 2 && out.scenes.len() == 0 { .Clear } else if about[24] == 2 { .Undo } else { .Keep },
+                })
+            }
+            if last { return .Some(out) }
+            if size != 26 { fail .Malformed }
+            about = data
+        }
+        at = body + size + 4
+    }
+}
+
+/// Turns the frames of an animated WebP file into files.
+priv fn webp_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
+    let control = block(file, 0, b"", b"", b"ANIM")
+    if control.len() < 6 || file.len() < 30 { return .None }
+    let out = Movie { w: number(file, 24, 3, false) + 1, h: number(file, 27, 3, false) + 1, loops: number(control, 4, 2, false), scenes: [] }
+    let at: u64 = 12
+    while at + 8 <= file.len() {
+        let size = number(file, at + 4, 4, false).to_u64()
+        let data = cut(file, at + 8, size)
+        if starts(file, at, b"ANMF") {
+            if data.len() < 24 || data.len() != size { fail .Malformed }
+            let (x, y) = (number(data, 0, 3, false).to_u64() * 2, number(data, 3, 3, false).to_u64() * 2)
+            let (scene_w, scene_h) = (number(data, 6, 3, false) + 1, number(data, 9, 3, false) + 1)
+            if x + scene_w.to_u64() > out.w.to_u64() || y + scene_h.to_u64() > out.h.to_u64() { fail .Malformed }
+            let clear = starts(data, 16, b"ALPH")
+            let still = b"RIFF".to_vec()
+            push_u32_low((data.len() - 16 + 4 + (if clear { 18 } else { 0 })).to_u32(), mut still)
+            still.append_copy(b"WEBP")
+            if clear {
+                still.append_copy(b"VP8X\x0a\0\0\0\x10\0\0\0")
+                still.append_copy(data[6..12].to_vec())
+            }
+            still.append_copy(data[16..].to_vec())
+            out.scenes.push(Scene {
+                still: move still, x, y, milliseconds: number(data, 12, 3, false).to_f64(), over: data[15] & 2 == 0,
+                after: if data[15] & 1 == 1 { .Clear } else { .Keep },
+            })
+        }
+        at += 8 + size + size % 2
+    }
+    .Some(out)
+}
+
+/// Appends a number, lowest byte first.
+priv fn push_u32_low(n: u32, mut out: Vec<u8>) {
+    for shift in [0u32, 8, 16, 24] { out.push((n >> shift).to_u8()) }
+}
+
+/// Goes through the frames as they are shown.
+priv struct Projector {
+    /// The next frame, the picture so far, and where the last one went.
+    priv place: u64,
+    priv canvas: image.Image,
+    priv last: (u64, u64, u64, u64),
+    /// What was below the last frame, for as long as that matters.
+    priv below: Vec<u8>,
+}
+
+priv fn projector(m: Movie) -> Projector {
+    let canvas = image.Image { w: m.w, h: m.h, pixels: Vec.filled<u8>(m.w.to_u64() * m.h.to_u64() * 4, 0) }
+    Projector { place: 0, canvas, last: (0, 0, 0, 0), below: [] }
+}
+
+/// Draws the next frame of `m` onto the canvas, and returns how long to show it. `.None` after the last one.
+priv fn project(m: Movie, caps: image.Caps, mut p: Projector) -> Option<f64> fails { image.Error } {
+    if p.place == m.scenes.len() { return .None }
+    if p.place > 0 {
+        let last = m.scenes[p.place - 1]
+        if last.after == .Undo { p.canvas.pixels = std.mem.replace<Vec<u8>>(mut p.below, []) }
+        if last.after == .Clear { wipe(p.last, mut p.canvas) }
+    }
+    let scene = m.scenes[p.place]
+    if scene.after == .Undo { p.below = p.canvas.pixels.clone() }
+    let part = image.decode(scene.still, caps)?
+    // Frames of GIF files can stick out.
+    let (left, top) = (std.num.min(scene.x, m.w.to_u64()), std.num.min(scene.y, m.h.to_u64()))
+    p.last = (left, top, std.num.min(part.w.to_u64(), m.w.to_u64() - left), std.num.min(part.h.to_u64(), m.h.to_u64() - top))
+    for y in 0..p.last.3 {
+        for x in 0..p.last.2 {
+            let from = (y * part.w.to_u64() + x) * 4
+            let to = ((scene.y + y) * m.w.to_u64() + scene.x + x) * 4
+            let above = [part.pixels[from], part.pixels[from + 1], part.pixels[from + 2], part.pixels[from + 3]]
+            let color = if scene.over { over([p.canvas.pixels[to], p.canvas.pixels[to + 1], p.canvas.pixels[to + 2], p.canvas.pixels[to + 3]], above) } else { above }
+            for c in 0..4u64 { p.canvas.pixels[to + c] = color[c] }
+        }
+    }
+    p.place += 1
+    .Some(shown_for(scene.milliseconds))
+}
+
+/// Makes a rectangle fully clear.
+priv fn wipe(area: (u64, u64, u64, u64), mut canvas: image.Image) {
+    for y in area.1..area.1 + area.3 {
+        let row = y * canvas.w.to_u64()
+        for i in (row + area.0) * 4..(row + area.0 + area.2) * 4 { canvas.pixels[i] = 0 }
+    }
+}
+
+/// A color with another one on top of it, rounded.
+priv fn over(below: [u8; 4], above: [u8; 4]) -> [u8; 4] {
+    if above[3] == 255 { return above }
+    if above[3] == 0 { return below }
+    let (a, rest) = (above[3].to_u32() * 255, below[3].to_u32() * (255 - above[3].to_u32()))
+    let out = [0u8, 0, 0, ((a + rest + 127) / 255).to_u8()]
+    for c in 0..3u64 { out[c] = ((above[c].to_u32() * a + below[c].to_u32() * rest + (a + rest) / 2) / (a + rest)).to_u8() }
+    out
+}
+
+/// The most pixels that all frames together can have.
+priv const MAX_MOVIE: u64 = 1 << 32
+
+priv fn convert_movie(file: [u8], m: Movie, caps: image.Caps, max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
+    let turned = orientation(file)
+    let long = std.num.max(m.w, m.h)
+    let (w, h) = if max_side != 0 && long > max_side { (fit(m.w, max_side, long), fit(m.h, max_side, long)) } else { (m.w, m.h) }
+    // Whether anything is ever clear has to be known before the first frame is encoded.
+    let clear = false
+    let total: u64 = 0
+    let scout = projector(m)
+    while project(m, caps, mut scout)? is .Some(_) {
+        total += m.w.to_u64() * m.h.to_u64()
+        if total > MAX_MOVIE { fail .PixelLimit { w: m.w, h: m.h } }
+        let px = scout.canvas.pixels
+        if !clear {
+            clear = for i in 0..px.len() / 4 {
+                if px[i * 4 + 3] != 255 { break true }
+            } else { false }
+        }
+    }
+    let out = jxl.Animation.new(if turned >= 5 { h } else { w }, if turned >= 5 { w } else { h }, distance, profile(file), clear)?
+    out.loops = m.loops
+    out.meaning = meaning(file)
+    let p = projector(m)
+    loop {
+        let .Some(milliseconds) = project(m, caps, mut p)? else { break }
+        let picture = image.Image { w: m.w, h: m.h, pixels: p.canvas.pixels.clone() }
+        if w != m.w || h != m.h { picture = image.resample(picture, w, h, .Lanczos)? }
+        out.add(upright(move picture, turned).pixels, milliseconds)?
+    }
+    out.finish()?
+}

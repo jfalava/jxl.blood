@@ -1,15 +1,65 @@
 namespace jxl.convert
 
 /// Turns a JPEG XL file that [[jxl.decode]] can read into a PNG file with the same color profile. It has
-/// 16 bits per sample if the pictures that went into the file had more than 8.
+/// 16 bits per sample if the pictures that went into the file had more than 8. An animation becomes an
+/// animated PNG file.
 pub fn to_png(file: [u8]) -> Vec<u8> fails { jxl.DecodeError, image.Error } {
-    if jxl.probe(file, image.MAX_RASTER_PIXELS)?.bits > 8 {
+    let info = jxl.probe(file, image.MAX_RASTER_PIXELS)?
+    if info.animated && jxl.count_frames(file, image.MAX_RASTER_PIXELS)? > 1 { return moving_png(file, info.bits > 8)? }
+    if info.bits > 8 {
         let picture = jxl.decode16(file, image.MAX_RASTER_PIXELS)?
         return with_colors(deep_png(picture.rgba, picture.width, picture.height), picture.icc)
     }
     let picture = jxl.decode(file, image.MAX_RASTER_PIXELS)?
     let png = image.png_encode(image.Image { w: picture.width, h: picture.height, pixels: picture.rgba })?
     with_colors(move png, picture.icc)
+}
+
+/// An animated PNG file with all frames in full, and with alpha, as later ones could need it.
+priv fn moving_png(file: [u8], deep: bool) -> Vec<u8> fails { jxl.DecodeError } {
+    let all = jxl.frames(file, image.MAX_RASTER_PIXELS)?
+    let (w, h) = (all.width, all.height)
+    let out = png_start(w, h, true, deep)
+    let control: Vec<u8> = []
+    push_u32(jxl.count_frames(file, image.MAX_RASTER_PIXELS)?, mut control)
+    push_u32(all.loops, mut control)
+    add_chunk(b"acTL", control, mut out)
+    // Frames and the pixels of all but the first are counted together.
+    let place: u32 = 0
+    loop {
+        let rgba: Vec<u16> = []
+        let milliseconds: f64 = 0.0
+        if deep {
+            let .Some(shown) = all.next16()? else { break }
+            rgba = shown.rgba.clone()
+            milliseconds = shown.milliseconds
+        } else {
+            let .Some(shown) = all.next()? else { break }
+            for v in shown.rgba { rgba.push(v.to_u16() * 257) }
+            milliseconds = shown.milliseconds
+        }
+        let first = place == 0
+        let about: Vec<u8> = []
+        push_u32(place, mut about)
+        push_u32(w, mut about)
+        push_u32(h, mut about)
+        about.append_copy([0u8, 0, 0, 0, 0, 0, 0, 0])
+        // The time is a fraction of two numbers of 16 bits.
+        let (count, below) = if milliseconds < 65_535.0 { (milliseconds, 1000u32) } else { (milliseconds / 1000.0, 1u32) }
+        push_u32(std.num.min(std.f64.round(count), 65_535.0).to_u32() << 16 | below, mut about)
+        about.append_copy([0u8, 0]) // stays, and replaces the last one
+        add_chunk(b"fcTL", about, mut out)
+        place += 1
+        let body: Vec<u8> = []
+        if !first {
+            push_u32(place, mut body)
+            place += 1
+        }
+        body.append_copy(packed_rows(rgba, w.to_u64(), h.to_u64(), true, deep))
+        add_chunk(if first { b"IDAT" } else { b"fdAT" }, body, mut out)
+    }
+    add_chunk(b"IEND", b"", mut out)
+    with_colors(move out, all.icc)
 }
 
 /// Where the first chunk of a PNG file ends, after which those for colors go.
@@ -46,14 +96,27 @@ priv fn deep_png(rgba: [u16], width: u32, height: u32) -> Vec<u8> {
     let clear = for i in 0..w * h {
         if rgba[i * 4 + 3] != 65535 { break true }
     } else { false }
-    let pixel: u64 = if clear { 8 } else { 6 }
+    let out = png_start(width, height, clear, true)
+    add_chunk(b"IDAT", packed_rows(rgba, w, h, clear, true), mut out)
+    add_chunk(b"IEND", b"", mut out)
+    out
+}
+
+/// The signature and the first chunk, for samples of 16 bits or 8.
+priv fn png_start(width: u32, height: u32, clear: bool, deep: bool) -> Vec<u8> {
     let out = b"\x89PNG\r\n\x1a\n".to_vec()
     let start: Vec<u8> = []
     push_u32(width, mut start)
     push_u32(height, mut start)
-    start.append_copy([16u8, if clear { 6 } else { 2 }, 0, 0, 0])
+    start.append_copy([if deep { 16u8 } else { 8 }, if clear { 6 } else { 2 }, 0, 0, 0])
     add_chunk(b"IHDR", start, mut out)
+    out
+}
 
+/// The pixels as PNG files hold them.
+priv fn packed_rows(rgba: [u16], w: u64, h: u64, clear: bool, deep: bool) -> Vec<u8> {
+    let (samples, size) = (if clear { 4u64 } else { 3 }, if deep { 2u64 } else { 1 })
+    let pixel = samples * size
     let row = w * pixel
     // The row above and the current one, after a pixel that stands for what is left of the picture.
     let above = Vec.filled<u8>(pixel + row, 0)
@@ -63,10 +126,10 @@ priv fn deep_png(rgba: [u16], width: u32, height: u32) -> Vec<u8> {
     let raw = Vec.with_capacity<u8>((row + 1) * h)
     for y in 0..h {
         for x in 0..w {
-            for c in 0..pixel / 2 {
+            for c in 0..samples {
                 let v = rgba[(y * w + x) * 4 + c]
-                here[pixel + x * pixel + c * 2] = (v >> 8).to_u8()
-                here[pixel + x * pixel + c * 2 + 1] = (v & 0xff).to_u8()
+                here[pixel + x * pixel + c * size] = (v >> 8).to_u8()
+                if deep { here[pixel + x * pixel + c * 2 + 1] = (v & 0xff).to_u8() }
             }
         }
         // The filter whose bytes are closest to 0 mostly packs best.
@@ -83,9 +146,7 @@ priv fn deep_png(rgba: [u16], width: u32, height: u32) -> Vec<u8> {
         raw.append_copy(best)
         std.mem.swap<Vec<u8>>(mut above, mut here)
     }
-    add_chunk(b"IDAT", std.compress.deflate.deflate_zlib(raw), mut out)
-    add_chunk(b"IEND", b"", mut out)
-    out
+    std.compress.deflate.deflate_zlib(raw)
 }
 
 /// Predicts each byte of a row as a PNG filter does. Returns how far all are from 0.

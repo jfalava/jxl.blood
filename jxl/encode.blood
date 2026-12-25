@@ -101,23 +101,29 @@ priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, m
 /// can be cut short, but not to fewer than that.
 priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], meaning: Option<Meaning>, alpha: bool, limit: u64) -> Vec<u8> {
     let deep = is_deep<T>()
+    let (space, colors) = looks(icc, meaning, distance, deep)
+    let out = BitWriter.new()
+    write_image_header(w.to_u32(), h.to_u32(), distance > 0.0, alpha, deep, colors, .None, mut out)
+    if colors is .Profile { write_profile(icc, mut out) }
+    out.align()
+    if distance > 0.0 {
+        encode_lossy<T>(rgba, w, h, distance, space, alpha, .None, mut out)
+    } else {
+        encode_lossless<T>(rgba, w, h, alpha, limit, .None, mut out)
+    }
+    let stream = out.finish()
+    if needs_wide(distance > 0.0, alpha, deep) { boxed(stream) } else { stream }
+}
+
+/// How to read pixels, and how to describe them.
+priv fn looks(icc: [u8], meaning: Option<Meaning>, distance: f32, deep: bool) -> (Space, Colors) {
     let (space, colors) = colors_of(icc, distance == 0.0)
     if meaning is .Some(m) { colors = .Named(m) }
     if distance > 0.0 && (deep || meaning is .Some(_)) {
         let levels: u64 = if deep { 65_536 } else { 256 }
         space = (if colors is .Named(m) { space_for(m, levels) } else { space_of(icc, levels) }) ?? space
     }
-    let out = BitWriter.new()
-    write_image_header(w.to_u32(), h.to_u32(), distance > 0.0, alpha, deep, colors, mut out)
-    if colors is .Profile { write_profile(icc, mut out) }
-    out.align()
-    if distance > 0.0 {
-        encode_lossy<T>(rgba, w, h, distance, space, alpha, mut out)
-    } else {
-        encode_lossless<T>(rgba, w, h, alpha, limit, mut out)
-    }
-    let stream = out.finish()
-    if needs_wide(distance > 0.0, alpha, deep) { boxed(stream) } else { stream }
+    (space, colors)
 }
 
 /// Whether samples have 16 bits.
@@ -150,7 +156,14 @@ priv fn has_few_colors<T: Sample + Copy>(rgba: [T]) -> bool {
 }
 
 /// Appends a frame of exact pixels: one sub-image per group, after sections that stay empty.
-priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool, limit: u64, mut out: BitWriter) {
+priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) {
+    // The frame to add to, or nothing.
+    let below: [T] = rgba[0..0]
+    encode_change<T>(rgba, below, w, h, alpha, limit, turn, mut out)
+}
+
+/// The same for how much more or less there is in each sample than `below`, unless that is empty.
+priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) {
     out.write(1, 0) // frame header with explicit fields
     out.write(2, 0) // regular frame
     out.write(1, 1) // modular
@@ -160,7 +173,7 @@ priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool
     if alpha { out.write(2, 0) } // nor of alpha
     out.write(2, 3) // groups of 1024
     out.write(2, 0) // one pass
-    write_frame_end(0, false, alpha, mut out)
+    write_frame_end(0, false, alpha, turn, mut out)
 
     let deep = is_deep<T>()
     let global = BitWriter.new()
@@ -168,7 +181,7 @@ priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool
     let sections: Vec<BitWriter> = []
     if w <= EXACT_GROUP && h <= EXACT_GROUP {
         global.write(1, 0) // no shared tree
-        write_picture(group_planes<T>(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), true, deep, limit, mut global)
+        write_picture(change_planes<T>(rgba, below, w, h, 0, 0, alpha), true, deep, limit, mut global)
         sections.push(move global)
     } else {
         // A shared tree of one leaf, which only the empty sub-image refers to.
@@ -187,7 +200,7 @@ priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool
         let left = limit
         for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) {
             let s = BitWriter.new()
-            write_picture(group_planes<T>(rgba, w, h, EXACT_GROUP, i % across, i / across, 0, if alpha { 4 } else { 3 }), true, deep, left, mut s)
+            write_picture(change_planes<T>(rgba, below, w, h, i % across, i / across, alpha), true, deep, left, mut s)
             let size = s.bytes.len()
             sections.push(move s)
             if size > left { break }
@@ -214,6 +227,18 @@ priv fn group_planes<T: Sample + Copy>(rgba: [T], w: u64, h: u64, side: u64, gx:
     planes
 }
 
+priv fn change_planes<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, gx: u64, gy: u64, alpha: bool) -> Vec<Plane> {
+    let count: u64 = if alpha { 4 } else { 3 }
+    let planes = group_planes<T>(rgba, w, h, EXACT_GROUP, gx, gy, 0, count)
+    if below.len() > 0 {
+        let old = group_planes<T>(below, w, h, EXACT_GROUP, gx, gy, 0, count)
+        for c in 0..count {
+            for i in 0..planes[c].px.len() { planes[c].px[i] -= old[c].px[i] }
+        }
+    }
+    planes
+}
+
 /// Writes how opaque the pixels of a group of a lossy frame are.
 priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u64, mut out: BitWriter) {
     let planes = group_planes<T>(rgba, w, h, GROUP, gx, gy, 3, 4)
@@ -222,7 +247,7 @@ priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u6
 }
 
 /// Appends a frame of quantized DCT coefficients.
-priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, mut out: BitWriter) {
+priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, mut out: BitWriter) {
     let weights = weights()
     let plan = new_plan(w, h)
     let g = new_group()
@@ -288,7 +313,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         }
     }
 
-    write_lossy_header(p, ac.len(), alpha, parts is .Some(_), mut out)
+    write_lossy_header(p, ac.len(), alpha, parts is .Some(_), turn, mut out)
     write_sections(move sections, mut out)
 }
 
@@ -347,19 +372,34 @@ priv fn write_side(n: u32, mut w: BitWriter) {
     }
 }
 
-priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, deep: bool, colors: Colors, mut w: BitWriter) {
+priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, deep: bool, colors: Colors, loops: Option<u32>, mut w: BitWriter) {
     w.write(16, 0x0aff) // signature
     w.write(1, 0) // sides aren't both small multiples of 8
     write_side(height, mut w)
     w.write(3, 0) // no fixed aspect ratio
     write_side(width, mut w)
     let brightness: f32 = if colors is .Named(m) { m.brightness } else { 255.0 }
-    if lossy && !alpha && !deep && brightness == 255.0 && (if colors is .Named(m) { is_srgb(m) } else { false }) {
+    if lossy && !alpha && !deep && brightness == 255.0 && loops is .None && (if colors is .Named(m) { is_srgb(m) } else { false }) {
         w.write(1, 1) // default metadata: 8-bit sRGB, coded as XYB
     } else {
         w.write(1, 0) // metadata with explicit fields
-        w.write(1, if brightness == 255.0 { 0 } else { 1 })
-        if brightness != 255.0 { w.write(6, 0) } // no orientation, preview or animation
+        let more = brightness != 255.0 || loops is .Some(_)
+        w.write(1, if more { 1 } else { 0 })
+        if more {
+            w.write(5, 0) // no orientation or preview
+            w.write(1, if loops is .Some(_) { 1 } else { 0 })
+        }
+        if loops is .Some(n) {
+            w.write(2, 1) // 1000 ticks
+            w.write(2, 0) // a second
+            if n == 0 {
+                w.write(2, 0)
+            } else {
+                w.write(2, 3)
+                w.write(32, n.to_u64())
+            }
+            w.write(1, 0) // frames don't carry the time
+        }
         write_depth(deep, mut w)
         w.write(1, if needs_wide(lossy, alpha, deep) { 0 } else { 1 }) // whether 16 bits are enough to decode with
         w.write(2, if alpha { 1 } else { 0 }) // extra channels
@@ -374,8 +414,8 @@ priv fn write_image_header(width: u32, height: u32, lossy: bool, alpha: bool, de
         }
         w.write(1, if lossy { 1 } else { 0 }) // coded as XYB
         write_colors(colors, mut w)
+        if more { w.write(1, if brightness == 255.0 { 1 } else { 0 }) } // whether white is as bright as usual
         if brightness != 255.0 {
-            w.write(1, 0) // white has its own brightness
             w.write(16, half_bits(brightness))
             w.write(33, 0) // black is black, and no hints for dimmer screens
         }
@@ -391,7 +431,7 @@ priv fn write_depth(deep: bool, mut w: BitWriter) {
     if deep { w.write(6, 15) }
 }
 
-priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, mut w: BitWriter) {
+priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, turn: Option<Turn>, mut w: BitWriter) {
     w.write(1, 0) // frame header with explicit fields
     w.write(2, 0) // regular frame
     w.write(1, 0) // VarDCT
@@ -406,17 +446,55 @@ priv fn write_lossy_header(p: Params, passes: u64, alpha: bool, parts: bool, mut
         w.write(2, 0) // neither marked as enough for a smaller picture
         w.write(2, LATE_BITS.to_u64())
     }
-    write_frame_end(p.epf_iters, p.blur, alpha, mut w)
+    write_frame_end(p.epf_iters, p.blur, alpha, turn, mut w)
 }
 
 /// The fields after the passes, which both kinds of frame share.
-priv fn write_frame_end(epf_iters: u32, blur: bool, alpha: bool, mut w: BitWriter) {
-    w.write(1, 0) // covers the whole image
-    w.write(2, 0) // replaces what is below
-    if alpha { w.write(2, 0) } // alpha too
-    w.write(1, 1) // last frame
+priv fn write_frame_end(epf_iters: u32, blur: bool, alpha: bool, turn: Option<Turn>, mut w: BitWriter) {
+    let area: Option<Area> = if turn is .Some(t) { t.area } else { .None }
+    w.write(1, if area is .Some(_) { 1 } else { 0 }) // whether it only covers a part of the image
+    if area is .Some(a) {
+        write_place(pack_signed(a.x.to_i32()).to_u64(), mut w)
+        write_place(pack_signed(a.y.to_i32()).to_u64(), mut w)
+        write_place(a.w, mut w)
+        write_place(a.h, mut w)
+    }
+    let added = if turn is .Some(t) { t.added } else { false }
+    for _ in 0..(if alpha { 2u64 } else { 1 }) {
+        w.write(2, if added { 1 } else { 0 }) // adds to what is below, or replaces it, also for alpha
+        if added || area is .Some(_) { w.write(2, SHOWN_PLACE) } // which is the last frame, like all around it
+    }
+    if turn is .Some(t) {
+        if t.ticks < 256 {
+            w.write(2, 2)
+            w.write(8, t.ticks)
+        } else {
+            w.write(2, 3)
+            w.write(32, t.ticks)
+        }
+    }
+    let last = if turn is .Some(t) { t.last } else { true }
+    w.write(1, if last { 1 } else { 0 })
+    if !last {
+        w.write(2, SHOWN_PLACE) // where the next one finds it
+        if area is .None && !added { w.write(1, 0) } // as shown, not as X, Y and B
+    }
     w.write(2, 0) // no name
     write_filters(epf_iters, blur, mut w)
+}
+
+/// Which of the four places for stored frames the last shown one goes to.
+priv const SHOWN_PLACE: u64 = 1
+
+/// A place or side of a frame, up to 2^30.
+priv fn write_place(n: u64, mut w: BitWriter) {
+    for (kind, bits, first) in [(0u64, 8u64, 0u64), (1, 11, 256), (2, 14, 2304), (3, 30, 18_688)] {
+        if n < first + (1u64 << bits) {
+            w.write(2, kind)
+            w.write(bits, n - first)
+            return
+        }
+    }
 }
 
 /// The very last fields.
