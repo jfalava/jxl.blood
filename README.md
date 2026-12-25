@@ -41,6 +41,16 @@ const module = new WebAssembly.Module(readFileSync("out/jxl.wasm"));
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
+`encode` takes pixels instead of a file, such as those of a canvas. In a browser, call it in a worker.
+
+```js
+const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+const file = encode(module, data, width, height, { quality: 90 });
+```
+
+Each [release](https://github.com/jfalava/jxl.blood/releases) has the built `jxl.wasm`, and the `convert.mjs`
+that goes with it.
+
 `decode` shows the result in browsers that can't read JPEG XL. In Chromium, a 6 megapixel photo takes
 about 1 s at quality 90, so call it in a worker.
 

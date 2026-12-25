@@ -5,6 +5,12 @@ const CONVERT_FAILURES = {
   "-3": "the result is larger than maxBytes",
 };
 
+/** Statuses `jxl_encode` returns instead of a length. */
+const ENCODE_FAILURES = {
+  "-2": "rgba needs four bytes per pixel, and sides of 1 to 65,535 pixels",
+  "-3": "the result is larger than maxBytes",
+};
+
 /** Statuses the decoder's functions return instead of a length. */
 const DECODE_FAILURES = {
   "-1": "the file is damaged, or isn't a JPEG XL file",
@@ -13,7 +19,7 @@ const DECODE_FAILURES = {
 };
 
 /**
- * A fresh instance with `file` in its memory. Each call needs one, because WebAssembly memory never
+ * A fresh instance with `file` or pixels in its memory. Each call needs one, because WebAssembly memory never
  * shrinks.
  */
 function start(module, file) {
@@ -49,6 +55,24 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxBytes = 32
   const { wasm, alloc, input } = start(module, file);
   const output = alloc(maxBytes);
   const size = checked(wasm.jxl_convert(input, file.length, maxSide, quality, output, maxBytes), CONVERT_FAILURES);
+  return new Uint8Array(wasm.memory.buffer, output, size).slice();
+}
+
+/**
+ * Encodes pixels as JPEG XL, such as those of a canvas's `getImageData`. They are red, green, blue and
+ * alpha, in sRGB.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Uint8Array | Uint8ClampedArray} rgba
+ * @param {number} width
+ * @param {number} height
+ * @param {{ quality?: number, maxBytes?: number }} [options] As for `convert`.
+ * @returns {Uint8Array}
+ */
+export function encode(module, rgba, width, height, { quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
+  const { wasm, alloc, input } = start(module, rgba);
+  const output = alloc(maxBytes);
+  const size = checked(wasm.jxl_encode(input, rgba.length, width, height, quality, output, maxBytes), ENCODE_FAILURES);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 

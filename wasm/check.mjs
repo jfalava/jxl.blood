@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, encode } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -314,6 +314,26 @@ for (const [colors, channels, h, limit] of [[2, 3, 300, 30_000], [300, 4, 300, 8
   checkDecoder(`${colors} colors`, file, source, decoded, true);
   // Asked for less, it still makes the exact file, because that is smaller.
   check(`${colors} colors at quality 80`, Buffer.compare(file, convert(module, png(w, h, channels, pixels), { quality: 80 })) && "a different file");
+}
+
+// Pixels, as a canvas has them, make the same file as a PNG of them. Sizes that don't fit fail.
+for (const quality of [100, 80]) {
+  const { w, h, pixels, file } = picture(300, 170, { clear: true });
+  const rgba = new Uint8ClampedArray(pixels);
+  check(`pixels at quality ${quality}`, Buffer.compare(encode(module, rgba, w, h, { quality }), convert(module, file, { quality })) && "a different file");
+}
+for (const [name, message, ...rest] of [
+  ["too few pixels", /four bytes per pixel/, 10, 11],
+  ["no pixels", /four bytes per pixel/, 0, 10],
+  ["too little room", /larger than maxBytes/, 10, 10, { maxBytes: 8 }],
+]) {
+  let problem = "didn't fail";
+  try {
+    encode(module, new Uint8Array(400), ...rest);
+  } catch (error) {
+    problem = !message.test(error.message) && error.message;
+  }
+  check(name, problem);
 }
 
 // Large and blank but for a band of coarse grain, right where the encoder looks to tell whether an exact file

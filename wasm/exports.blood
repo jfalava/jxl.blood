@@ -16,6 +16,18 @@ pub fn c_convert(file: [u8], max_side: u32, quality: f32, mut out: [u8]) -> i32 
     bytes.len().to_i32()
 }
 
+/// `jxl.encode` for JavaScript, of sRGB pixels. Returns the number of bytes written to `out`, or -2 when
+/// `rgba` doesn't fit the size or a side is 0 or too long, -3 when `out` is too small.
+@export("jxl_encode")
+pub fn c_encode(rgba: [u8], width: u32, height: u32, quality: f32, mut out: [u8]) -> i32 {
+    let bytes = try { jxl.encode(rgba, width, height, jxl.distance_for_quality(quality), b"")? } catch {
+        jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
+    }
+    if bytes.len() > out.len() { return -3 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i32()
+}
+
 /// `jxl.probe` for JavaScript. Stores the width, the height, the length of the profile, and 1 if the file
 /// is an animation in `info`. Returns 0, or -1 when the file is damaged or no JPEG XL file, -2 when the decoder can't read what
 /// is in it, -3 when it has more than `max_pixels` pixels.
