@@ -1,4 +1,4 @@
-/// Unpacks Brotli streams, which hold the metadata in a file. After RFC 7932.
+/// Packs and unpacks Brotli streams, which hold the metadata in a file. After RFC 7932.
 namespace jxl
 
 /// A prefix code, as [[prefix_slots]] makes it.
@@ -299,4 +299,22 @@ priv fn capitalize(i: u64, mut word: Vec<u8>) -> u64 {
     let (at, bit, size) = if word[i] < 224 { (i + 1, 32u8, 2u64) } else { (i + 2, 5u8, 3u64) }
     if at < word.len() { word[at] ^= bit }
     size
+}
+
+/// Appends `bytes` as a stream.
+priv fn pack_brotli(bytes: Vec<u8>, mut w: BitWriter) {
+    w.write(4, 15) // distances up to 2^24
+    let at: u64 = 0
+    while at < bytes.len() {
+        let size = std.num.min(bytes.len() - at, 1 << 16)
+        w.write(1, 0) // not the last part
+        w.write(2, 0) // a size of 16 bits
+        w.write(16, size - 1)
+        w.write(1, 1) // as they are
+        w.align()
+        w.bytes.append_copy(bytes[at..at + size].to_vec())
+        at += size
+    }
+    w.write(2, 3) // the last part, which is empty
+    w.align()
 }

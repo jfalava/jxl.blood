@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames, encodeJpeg } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -912,7 +912,7 @@ for (const [name, w, h, base64] of [
   check("an animated PNG file", !(loops === 7 && right) && "has other frames");
 }
 
-// JPEG files that `cjxl` repacked have to come back byte for byte. `cjpeg` made these from one 50x30 picture.
+// Repacked JPEG files have to come back byte for byte, whether `cjxl` or this encoder made them. `cjpeg` made these from one 50x30 picture.
 {
   const jpegs = {
     "many progressive scans, 4:2:2": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wgARCAAeADIDASEAAhEBAxEB/8QAGQAAAwEBAQAAAAAAAAAAAAAAAgMEAAEF/8QAGAEBAQEBAQAAAAAAAAAAAAAAAwQCAAH/2gAMAwEAAhADEAAAAp3jThzALut5ukDNY5PkHH9aWxEJNVKST0AdCchXczrzmvi2cVnz5//aAAwDAQACAAMAAAAhD+ClwoldCmz/2gAMAwEAAgADAAAAELpxgFGdMC7i/8QAIhAAAgIABgIDAAAAAAAAAAAAAAECIQMQERITMSJBMlFh/9oACAEBAAE/A1l7MT4kc0j2hjs66IXE0QkOCV/RvbFYoJknx0jkYkSeqGtLMO2LxMS2bf0//8QAIxEAAQMDAwUBAAAAAAAAAAAAAgABAwQRExIiURQVMUFhI//aAAgBAgEBFACeK5KOL9RVRFYl0yxar39KCK9idVMWzV7VpOU5kJ6WbyioxiHagF55MR+F2wPqEGORvimBihcuFTA2bJysjcL/xAAUEQEAAAAAAAAAAAAAAAAAAABA/9oACAECARU/AAf/xAAfEQABBAIDAQEAAAAAAAAAAAAAAQIDERIhEzIzFGH/2gAIAQMBAT8Bf0G+6EvQoTcZH6WTeNmbzlVGULGjH6EdyNwU+dBq20k2tkS6yOX8P//EACAQAAICAQUAAwAAAAAAAAAAAAABESFREDFBYXGBkfD/2gAIAQEAAT8yodGBZF2XFakkRyJtzZFi1uVaKSenWJe4su5sNzZaGQMjTuzwJeSR81G/JIv0H6g//8QAIREAAgEDAwUAAAAAAAAAAAAAAAERITFhEEFRgZGhwfD/2gAIAQMBAT8QeZj98eG0tPOyoPKtdPwPE9zIJciUOhWwba1fJlZBY9jScaHUEfUn/8QAIRAAAgICAQQDAAAAAAAAAAAAAAERITFBURBhgfBxscH/2gAIAQEAAT8hWJENchKmwsJr8sWLjQlLXTDqLBraC1aIUklO3JEFhOe4ph2h62JLNDemGJ8ohjl+C6PoWZ8BzU2j5HYMPTwYnFiQ5TGhpdUU+iIHXRP/xAAiEAACAgEDBAMAAAAAAAAAAAABEQAhMUFRcZGh0fCBscH/2gAIAQEAAT8QUPXC/YWzJAV7mM1JtYw6mIhCS/RTQGmYwoBI+7wi9IdkvFm+kdWokMMbTQpYtp9sQycgWMWjOQvwYz8wBSDZxSFwuNOrzOgCID4iFxJwI2BhNOCgEtATHeGXgGmRB9ek3HiC4wGZIKjYQSAhZ+R8xcqOUrNwsulOaCibrMoAsZ3tiAhfTT7zKUbCN6ZhsfTvP//Z",
@@ -942,6 +942,14 @@ for (const [name, w, h, base64] of [
   filled[at - 1] &= 0xfe;
   sources.push(["other filling", filled]);
   for (const [name, source] of sources) {
+    const mine = encodeJpeg(module, source);
+    const again = mine && decodeJpeg(module, mine);
+    check(`a repacked JPEG file, ${name}`, !(again && source.equals(again)) && "came back different");
+    writeFileSync(join(dir, "a.jpg"), source);
+    const packed = spawnSync(process.argv[3], [join(dir, "a.jpg"), join(dir, "m.jxl"), "repack"], { encoding: "utf8" });
+    check(`bjxl repacks ${name}`, packed.status !== 0 ? packed.stderr : !(mine && readFileSync(join(dir, "m.jxl")).equals(mine)) && "differs from wasm");
+    const there = spawnSync("djxl", [join(dir, "m.jxl"), join(dir, "m.jpg")], { encoding: "utf8" });
+    check(`djxl restores ${name}`, there.status !== 0 ? there.stderr : !source.equals(readFileSync(join(dir, "m.jpg"))) && "came back different");
     for (const options of [["-e", "7"], ["-e", "3", "-p", "--compress_boxes=0"]]) {
       const file = cjxl(source, "--lossless_jpeg=1", ...options);
       const back = decodeJpeg(module, file);
@@ -951,6 +959,8 @@ for (const [name, w, h, base64] of [
       check(`the same with bjxl, ${name}`, run.status !== 0 ? run.stderr : !source.equals(readFileSync(join(dir, "b.jpg"))) && "came back different");
     }
   }
+  check("a PNG file to repack", encodeJpeg(module, picture(8, 8).file) !== null && "repacked it");
+  check("half a JPEG file to repack", encodeJpeg(module, plain.subarray(0, plain.length / 2)) !== null && "repacked it");
   check("no JPEG file", decodeJpeg(module, convert(module, plain)) !== null && "restored one from pixels");
 }
 

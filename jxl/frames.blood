@@ -187,11 +187,6 @@ priv fn read_thinning(mut f: Frame, mut r: BitReader) {
     }
 }
 
-/// How many samples of a channel are in each unit, across and down.
-priv fn per_unit(f: Frame, c: u64) -> (u64, u64) {
-    ((f.unit.0 / 8) >> f.thinned[c].0, (f.unit.1 / 8) >> f.thinned[c].1)
-}
-
 /// Undoes how a frame header lists passes.
 priv fn read_passes(mut r: BitReader) -> Vec<Pass> fails { DecodeError } {
     let count = r.pick([(0, 1), (0, 2), (0, 3), (3, 4)])

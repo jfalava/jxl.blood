@@ -125,6 +125,17 @@ pub fn c_decode_jpeg(file: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
     original.len().to_i32()
 }
 
+/// `jxl.encode_jpeg` for JavaScript. Returns how long the result is, which is only in `out` if it fits, or 0
+/// if there is none.
+@export("jxl_encode_jpeg")
+pub fn c_encode_jpeg(file: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
+    let .Some(packed) = jxl.encode_jpeg(file, max_pixels.to_u64()) else { return 0 }
+    if packed.len() <= out.len() {
+        for i in 0..packed.len() { out[i] = packed[i] }
+    }
+    packed.len().to_i32()
+}
+
 /// The same with `jxl.decode16`.
 @export("jxl_decode16")
 pub fn c_decode16(file: [u8], max_pixels: u32, mut rgba: [u16], mut icc: [u8]) -> i32 {

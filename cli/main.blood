@@ -1,11 +1,18 @@
 namespace bjxl
 
-priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jxl OUTPUT.png\n       bjxl INPUT.jxl OUTPUT.jpg, if INPUT.jxl was made from a JPEG file without loss"
+priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jpg OUTPUT.jxl repack, which keeps the whole JPEG file, metadata too\n       bjxl INPUT.jxl OUTPUT.png\n       bjxl INPUT.jxl OUTPUT.jpg, if INPUT.jxl was made from a JPEG file without loss"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let a = std.os.args()
     if a.len() < 2 || a.len() > 4 { return complain(USAGE, 2) }
     try {
+        if a.len() == 3 && a[2] == "repack" {
+            let .Some(packed) = jxl.encode_jpeg(std.sys.Fs.read(a[0])?, image.MAX_RASTER_PIXELS) else {
+                return complain("bjxl: ${a[0]} isn't a JPEG file, or not one that can be repacked", 1)
+            }
+            std.sys.Fs.write(a[1], packed)?
+            return 0
+        }
         let quality = if a.len() > 2 { std.num.parse_f64(a[2])? } else { 90.0 }
         let max_side = if a.len() > 3 { std.num.parse_u64(a[3])? } else { 0 }
         if !(quality >= 0.0 && quality <= 100.0) || max_side > 65_535 { return complain(USAGE, 2) }

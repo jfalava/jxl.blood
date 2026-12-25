@@ -1,0 +1,887 @@
+/// Packs JPEG files without loss: reads their coefficients, codes those as JPEG XL does, and keeps the rest in a
+/// box, so that [[decode_jpeg]] can restore the file. After libjxl's enc_jpeg_data_reader.cc, enc_jpeg_data.cc
+/// and enc_frame.cc.
+namespace jxl
+
+/// A JPEG file, taken apart.
+priv struct Parsed { priv rest: Original, priv grid: Grid, priv blocks: Coefficients }
+
+/// A JPEG XL file with the picture of a JPEG file, which [[decode_jpeg]] restores byte for byte. It is about a
+/// fifth smaller. `.None` for other files, for those with more than `max_pixels` pixels, and for a few kinds of
+/// JPEG files that the format has no room for, such as those with four inks. Each result has been restored once to
+/// be sure.
+pub fn encode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> {
+    match try encode_parsed(file, max_pixels) {
+        .Ok(out) => .Some(out),
+        .Err(_) => .None,
+    }
+}
+
+priv fn encode_parsed(file: [u8], max_pixels: u64) -> Vec<u8> fails { DecodeError } {
+    let j = read_jpeg(file, max_pixels)?
+    let gray = j.rest.components.len() == 1
+    let (kinds, icc) = sort_apps(j.rest.apps, if gray { b"GRAY" } else { b"RGB " })
+    let (exif, xmp): (Vec<u8>, Vec<u8>) = ([], [])
+    for i in 0..kinds.len() {
+        if kinds[i] == .Exif { exif = j.rest.apps[i][3 + EXIF_NAME.len()..].to_vec() }
+        if kinds[i] == .Xmp { xmp = j.rest.apps[i][3 + XMP_NAME.len()..].to_vec() }
+    }
+    let w = BitWriter.new()
+    write_jpeg_image_header(j.grid, gray, icc, exif_orientation(exif), mut w)
+    w.align()
+    encode_blocks(j, mut w)?
+
+    let out = b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl ".to_vec()
+    push_box(b"jbrd", write_original(j.rest, kinds)?, mut out)
+    push_box(b"jxlc", w.finish(), mut out)
+    if kinds.contains(.Exif) {
+        // Where in it the data starts comes first.
+        let body: Vec<u8> = [0, 0, 0, 0]
+        body.append_copy(exif)
+        push_box(b"Exif", body, mut out)
+    }
+    if kinds.contains(.Xmp) { push_box(b"xml ", xmp, mut out) }
+    if decode_jpeg(out, max_pixels)? != .Some(file.to_vec()) { fail .Unsupported }
+    out
+}
+
+priv fn push_box(name: [u8], body: Vec<u8>, mut out: Vec<u8>) {
+    push_big_endian(body.len().to_u32() + 8, 4, mut out)
+    out.append_copy(name.to_vec())
+    out.append_copy(body)
+}
+
+/// Which markers hold what the file gets as its own metadata, and the color profile, if it is one for `pixels`.
+priv fn sort_apps(apps: Vec<Vec<u8>>, pixels: [u8]) -> (Vec<App>, Vec<u8>) {
+    let kinds: Vec<App> = []
+    let icc: Vec<u8> = []
+    let (parts, whole) = (0u64, true)
+    for app in apps {
+        let kind: App = .Unknown
+        if app[0] == 0xe1 && app.len() > 10 && has(app, 3, EXIF_NAME) && !kinds.contains(.Exif) { kind = .Exif }
+        if app[0] == 0xe1 && has(app, 3, XMP_NAME) && !kinds.contains(.Xmp) { kind = .Xmp }
+        if app[0] == 0xe2 && app.len() >= 17 && has(app, 3, PROFILE_NAME) {
+            kind = .Profile
+            parts += 1
+            whole = whole && app[15].to_u64() == parts
+            icc.append_copy(app[17..].to_vec())
+        }
+        kinds.push(kind)
+    }
+    for i in 0..apps.len() { if kinds[i] == .Profile { whole = whole && apps[i][16].to_u64() == parts } }
+    if whole && is_profile_for(icc, pixels) { return (kinds, icc) }
+    for k in mut kinds { if k == .Profile { k = .Unknown } }
+    (kinds, [])
+}
+
+/// How to turn a picture upright, from the start of its Exif data.
+priv fn exif_orientation(exif: Vec<u8>) -> u64 {
+    let little = has(exif, 0, b"II*\0")
+    if !little && !has(exif, 0, b"MM\0*") { return 1 }
+    let at = exif_number(exif, little, 4, 4)
+    for i in 0..exif_number(exif, little, at, 2) {
+        let entry = at + 2 + i * 12
+        if exif_number(exif, little, entry, 2) != 0x112 { continue }
+        let v = exif_number(exif, little, entry + 8, 2)
+        return if v >= 1 && v <= 8 { v } else { 1 }
+    }
+    1
+}
+
+priv fn exif_number(exif: Vec<u8>, little: bool, at: u64, size: u64) -> u64 {
+    if !little { return big_endian(exif, at, size).to_u64() }
+    let n: u64 = 0
+    if at + size <= exif.len() { for i in 0..size { n |= exif[at + i].to_u64() << (8 * i) } }
+    n
+}
+
+/// Reads a whole JPEG file.
+priv fn read_jpeg(file: [u8], max_pixels: u64) -> Parsed fails { DecodeError } {
+    if !has(file, 0, b"\xff\xd8") { fail .Malformed }
+    let o = Original {
+        markers: [], apps: [], comments: [], between: [], tail: [], tables: [], codes: [], components: [], scans: [],
+        restart: 0, filling: .None,
+    }
+    let grid = Grid { width: 0, height: 0, ycc: true, unit: (8, 8), thinned: [(0, 0); 3] }
+    let blocks = Coefficients.empty()
+    let steps: Vec<[i32; 64]> = []
+    let numbers: Vec<u64> = []
+    let firsts: Vec<Vec<u16>> = [[], [], [], []]
+    let others: Vec<Vec<u16>> = [[], [], [], []]
+    let filling: Vec<u8> = []
+    let channels = [1u64, 0, 2]
+    let progressive = false
+    let at: u64 = 2
+    while o.markers.len() == 0 || o.markers[o.markers.len() - 1] != 0xd9 {
+        if o.markers.len() > 16_000 { fail .Unsupported }
+        let start = at
+        while at + 1 < file.len() && !(file[at] == 0xff && is_marker(file[at + 1])) { at += 1 }
+        if at + 1 >= file.len() { fail .Malformed }
+        if at > start {
+            if at - start > 65_535 { fail .Unsupported }
+            o.markers.push(0xff)
+            o.between.push(file[start..at].to_vec())
+        }
+        let m = file[at + 1]
+        o.markers.push(m)
+        at += 2
+        if m >= 0xd0 && m <= 0xd9 { continue }
+        let size = big_endian(file, at, 2).to_u64()
+        if size < 2 || at + size > file.len() { fail .Malformed }
+        let body = file[at + 2..at + size]
+        if m == 0xfe { o.comments.push(file[at - 1..at + size].to_vec()) }
+        if m >= 0xe0 && m <= 0xef { o.apps.push(file[at - 1..at + size].to_vec()) }
+        at += size
+        if m >= 0xc0 && m <= 0xc2 {
+            if grid.width > 0 || body.len() < 6 || body[0] != 8 { fail .Unsupported }
+            progressive = m == 0xc2
+            let count = body[5].to_u64()
+            if count != 1 && count != 3 || body.len() != 6 + 3 * count { fail .Unsupported }
+            if count == 1 { channels = [1, 1, 1] }
+            let samples = [(0u64, 0u64); 3]
+            for i in 0..count {
+                let factors = body[7 + 3 * i]
+                samples[channels[i]] = match factors { 0x11 => (0, 0), 0x21 => (1, 0), 0x12 => (0, 1), 0x22 => (1, 1), _ => fail .Unsupported }
+                o.components.push(Component { id: body[6 + 3 * i].to_u64(), table: body[8 + 3 * i].to_u64() })
+            }
+            if count == 1 { samples = [samples[1]; 3] }
+            grid = Grid.new(big_endian(body, 3, 2).to_u64(), big_endian(body, 1, 2).to_u64(), samples)
+            if grid.width == 0 || grid.height == 0 { fail .Unsupported }
+            if grid.width > max_pixels / grid.height { fail .TooLarge }
+            blocks.stride = count_for(grid.width, grid.unit.0) * grid.unit.0 / 8
+            blocks.count = blocks.stride * count_for(grid.height, grid.unit.1) * grid.unit.1 / 8
+            blocks.values = Vec.filled<i16>(3 * 64 * blocks.count, 0)
+        } else if m == 0xc4 {
+            read_letter_codes(body, mut o.codes, mut firsts, mut others)?
+        } else if m == 0xdb {
+            let i: u64 = 0
+            while i < body.len() {
+                let (wide, number) = (body[i] >> 4 == 1, (body[i] & 15).to_u64())
+                let bytes: u64 = if wide { 2 } else { 1 }
+                i += 1
+                if body[i - 1] > 0x13 || number > 3 || i + 64 * bytes > body.len() { fail .Malformed }
+                let own = [0i32; 64]
+                for k in 0..64u64 {
+                    own[k] = big_endian(body, i + k * bytes, bytes).to_i32()
+                    if own[k] == 0 { fail .Malformed }
+                }
+                i += 64 * bytes
+                steps.push(own)
+                numbers.push(number)
+                o.tables.push(StepTable { wide, number, ends: i == body.len() })
+            }
+            if o.tables.len() > 3 || body.len() == 0 { fail .Unsupported }
+        } else if m == 0xdd {
+            if o.restart > 0 || body.len() != 2 { fail .Unsupported }
+            o.restart = big_endian(body, 0, 2).to_u64()
+        } else if m == 0xda {
+            let count: u64 = if body.len() > 0 { body[0].to_u64() } else { 0 }
+            if count == 0 || count > o.components.len() || body.len() != 4 + 2 * count { fail .Malformed }
+            let last = body[3 + 2 * count]
+            let s = Scan {
+                parts: [], first: body[1 + 2 * count].to_u64(), last: body[2 + 2 * count].to_u64(),
+                low: (last & 15).to_i32(), high: (last >> 4).to_i32(), stops: [], zeros: [],
+            }
+            for i in 0..count {
+                let (id, codes) = (body[1 + 2 * i].to_u64(), body[2 + 2 * i].to_u64())
+                let c = for k in 0..o.components.len() { if o.components[k].id == id { break k } } else { fail .Malformed }
+                if codes >> 4 > 3 || codes & 15 > 3 { fail .Malformed }
+                s.parts.push((c, codes >> 4, codes & 15))
+            }
+            if s.first > s.last || s.last > 63 || s.low > 10 { fail .Malformed }
+            read_blocks_of(file, mut at, grid, channels, progressive, o.restart, firsts, others, mut s, mut blocks, mut filling)?
+            o.scans.push(move s)
+        }
+    }
+    if o.scans.len() == 0 || o.codes.len() < 2 || o.codes.len() > 89 { fail .Unsupported }
+    o.tail = file[at..].to_vec()
+    if o.tail.len() > 4_260_096 { fail .Unsupported }
+    if filling.contains(0) { o.filling = .Some(move filling) }
+    if is_red_green_blue(o) {
+        grid.ycc = false
+        if grid.unit != (8, 8) { fail .Unsupported }
+        // Channels keep the order of the file.
+        for i in 0..64 * blocks.count { blocks.values.swap(i, 64 * blocks.count + i) }
+    }
+    // Components name their steps by number, which the file can use again.
+    for i in 0..o.components.len() {
+        let table = for k in 0..numbers.len() { if numbers[k] == o.components[i].table { break k } } else { fail .Malformed }
+        o.components[i].table = table
+        let c = if grid.ycc { channels[i] } else { i }
+        for k in 0..64u64 { blocks.steps[c * 64 + k] = steps[table][k] }
+        if o.components.len() == 1 { for k in 0..64u64 {
+            blocks.steps[k] = steps[table][k]
+            blocks.steps[128 + k] = steps[table][k]
+        } }
+    }
+    compare_steps(mut blocks, grid.ycc)
+    Parsed { rest: move o, grid, blocks: move blocks }
+}
+
+priv fn is_marker(m: u8) -> bool {
+    m >= 0xc0 && m <= 0xc2 || m == 0xc4 || m >= 0xd0 && m <= 0xd7 || m == 0xd9 || m == 0xda || m == 0xdb || m == 0xdd || m >= 0xe0 && m <= 0xef || m == 0xfe
+}
+
+/// Whether the components of a file are colors as they are. Others are brightness and two differences.
+priv fn is_red_green_blue(o: Original) -> bool {
+    if o.components.len() == 1 { return false }
+    for app in o.apps {
+        if app[0] == 0xe0 { return false }
+        if app[0] == 0xee && app.len() == 15 && has(app, 3, b"Adobe") { return app[14] == 0 }
+    }
+    o.components[0].id == 82 && o.components[1].id == 71 && o.components[2].id == 66
+}
+
+/// Reads the codes of a marker, and for each a table from the next 16 bits to a symbol and in the high byte how
+/// many of them it takes.
+priv fn read_letter_codes(body: [u8], mut codes: Vec<LetterCode>, mut firsts: Vec<Vec<u16>>, mut others: Vec<Vec<u16>>) fails { DecodeError } {
+    if body.len() == 0 {
+        codes.push(LetterCode { slot: 0, ends: true, counts: [0u64; 17], symbols: [] })
+        return
+    }
+    let at: u64 = 0
+    while at < body.len() {
+        // More than the format can hold.
+        if codes.len() == 89 { fail .Unsupported }
+        if at + 17 > body.len() || body[at] & 0xec != 0 { fail .Malformed }
+        let c = LetterCode { slot: body[at].to_u64(), ends: false, counts: [0u64; 17], symbols: [] }
+        let (total, longest) = (0u64, 1u64)
+        for i in 1..17u64 {
+            c.counts[i] = body[at + i].to_u64()
+            total += c.counts[i]
+            if c.counts[i] > 0 { longest = i }
+        }
+        at += 17
+        if total > 256 || at + total > body.len() { fail .Malformed }
+        for i in 0..total { c.symbols.push(body[at + i].to_u64()) }
+        at += total
+        c.counts[longest] += 1
+        c.symbols.push(256)
+        c.ends = at == body.len()
+        let letters = letters_of(c)?
+        let table = Vec.filled<u16>(1 << 16, 0)
+        for s in 0..256u64 {
+            let length = letters.lengths[s].to_u32()
+            if length == 0 { continue }
+            let first = (letters.codes[s] << (16 - length)).to_u64()
+            for i in first..first + (1u64 << (16 - length)) { table[i] = (length << 8).to_u16() | s.to_u16() }
+        }
+        if c.slot >= 16 { others[c.slot - 16] = move table } else { firsts[c.slot] = move table }
+        codes.push(move c)
+    }
+}
+
+/// Reads the bits of a scan up to the next marker, highest first.
+priv struct ScanReader { priv bytes: Vec<u8>, priv at: u64, priv pending: u64, priv held: u64 }
+
+priv fn ScanReader.new(file: [u8], from: u64) -> ScanReader {
+    let out = ScanReader { bytes: [], at: 0, pending: 0, held: 0 }
+    let at = from
+    while at < file.len() {
+        if file[at] == 0xff {
+            if at + 1 >= file.len() || file[at + 1] != 0 { break }
+            at += 1
+            out.bytes.push(0xff)
+        } else { out.bytes.push(file[at]) }
+        at += 1
+    }
+    out
+}
+
+/// The next `n` bits, up to 16, without moving past them. After the end, there are zeros.
+@inline
+priv fn ScanReader.peek(mut r: ScanReader, n: u64) -> u64 {
+    while r.held < n {
+        r.pending = (r.pending & 0xffff_ffff) << 8 | (if r.at < r.bytes.len() { r.bytes[r.at].to_u64() } else { 0 })
+        r.at += 1
+        r.held += 8
+    }
+    r.pending >> (r.held - n) & ((1u64 << n) - 1)
+}
+
+@inline
+priv fn ScanReader.read(mut r: ScanReader, n: u64) -> u64 {
+    let v = r.peek(n)
+    r.held -= n
+    v
+}
+
+@inline
+priv fn ScanReader.symbol(mut r: ScanReader, table: Vec<u16>) -> u64 fails { DecodeError } {
+    if table.len() == 0 { fail .Malformed }
+    let v = table[r.peek(16)].to_u64()
+    if v == 0 { fail .Malformed }
+    r.held -= v >> 8
+    v & 255
+}
+
+/// Reads a number of `size` bits, whose first bit is 0 if it is negative.
+@inline
+priv fn ScanReader.number(mut r: ScanReader, size: u64) -> i32 {
+    if size == 0 { return 0 }
+    let v = r.read(size).to_i32()
+    if v >> (size - 1).to_i32() == 0 { v - (1i32 << size.to_i32()) + 1 } else { v }
+}
+
+/// Keeps the bits that fill up the last byte, and moves `at` past the bytes that were used. Returns whether that
+/// was all there are.
+priv fn ScanReader.finish(mut r: ScanReader, mut at: u64, mut filling: Vec<u8>) -> bool fails { DecodeError } {
+    let rest = r.held % 8
+    let bits = r.read(rest)
+    for i in 0..rest { filling.push((bits >> (rest - 1 - i) & 1).to_u8()) }
+    let used = r.at - r.held / 8
+    if used > r.bytes.len() { fail .Malformed }
+    // 255 takes two bytes.
+    for i in 0..used { at += if r.bytes[i] == 255 { 2 } else { 1 } }
+    used == r.bytes.len()
+}
+
+/// Reads the coefficients of a scan that starts at `at`. Undoes [[write_scan]].
+priv fn read_blocks_of(file: [u8], mut at: u64, grid: Grid, channels: [u64; 3], progressive: bool, restart: u64, firsts: Vec<Vec<u16>>, others: Vec<Vec<u16>>, mut s: Scan, mut blocks: Coefficients, mut filling: Vec<u8>) fails { DecodeError } {
+    let single = s.parts.len() == 1
+    let (wide, high) = if single { per_unit(grid, channels[s.parts[0].0]) } else { (1u64, 1u64) }
+    let across = count_for(grid.width * wide, grid.unit.0)
+    let down = count_for(grid.height * high, grid.unit.1)
+    let (first, last, low) = if progressive { (s.first, s.last, s.low) } else { (0u64, 63u64, 0i32) }
+    let refined = progressive && s.high > 0
+    let r = ScanReader.new(file, at)
+    let (n, turn, left) = (0u64, 0u8, restart)
+    let means = [0i32; 3]
+    // How many blocks without anything more are to come. 0 right after the last of them, and -1 otherwise.
+    let ended: i32 = -1
+    for unit in 0..across * down {
+        if restart > 0 && left == 0 {
+            if !r.finish(mut at, mut filling)? || ended > 0 || !has(file, at, [0xff, 0xd0 + turn]) { fail .Malformed }
+            at += 2
+            r = ScanReader.new(file, at)
+            turn = (turn + 1) % 8
+            left = restart
+            means = [0; 3]
+            ended = -1
+        }
+        for (c, code, slot) in s.parts {
+            let (per_row, rows) = if single { (1u64, 1u64) } else { per_unit(grid, channels[c]) }
+            for i in 0..per_row * rows {
+                let x = unit % across * per_row + i % per_row
+                let y = unit / across * rows + i / per_row
+                let place = (channels[c] * blocks.count + y * blocks.stride + x) * 64
+                let zeros: u64 = 0
+                let stopped = false
+                if refined {
+                    if first == 0 && r.read(1) == 1 { blocks.values[place] |= 1i16 << low.to_i16() }
+                    if last > 0 { read_refined(others[slot], place, std.num.max(first, 1), last, low, mut ended, mut stopped, mut r, mut blocks.values)? }
+                } else {
+                    if first == 0 {
+                        let size = r.symbol(firsts[code])?
+                        if size > 11 { fail .Unsupported }
+                        means[c] += r.number(size)
+                        if means[c].abs() > 32_767 >> low { fail .Unsupported }
+                        blocks.values[place] = (means[c] << low).to_i16()
+                    }
+                    if last > 0 { zeros = read_block_of(others[slot], place, std.num.max(first, 1), last, low, mut ended, mut stopped, mut r, mut blocks.values)? }
+                }
+                // It could have been counted with those before.
+                if stopped && first > 0 { s.stops.push(n) }
+                if zeros > 0 { s.zeros.push((n, zeros)) }
+                n += 1
+            }
+        }
+        if r.at > r.bytes.len() + 8 { fail .Malformed }
+        if restart > 0 { left -= 1 }
+    }
+    if ended > 0 { fail .Malformed }
+    let _ = r.finish(mut at, mut filling)?
+}
+
+/// Reads the coefficients of the block at `place`. Returns how many times 16 zeros it spells out at its end.
+/// `stopped` is set if the block starts a run of ended ones right after another run.
+@inline
+priv fn read_block_of(table: Vec<u16>, place: u64, first: u64, last: u64, low: i32, mut ended: i32, mut stopped: bool, mut r: ScanReader, mut values: Vec<i16>) -> u64 fails { DecodeError } {
+    if ended > 0 {
+        ended -= 1
+        return 0
+    }
+    let zeros: u64 = 0
+    let k = first
+    while k <= last {
+        let s = r.symbol(table)?
+        let (run, size) = (s >> 4, s & 15)
+        if size > 0 {
+            k += run
+            if k > last || size.to_i32() + low > 12 { fail .Malformed }
+            let v = r.number(size)
+            values[place + k] = (if v < 0 { -(-v << low) } else { v << low }).to_i16()
+            zeros = 0
+        } else if run == 15 {
+            k += 15
+            zeros += 1
+        } else {
+            stopped = k == first && ended == 0
+            ended = (1i32 << run.to_i32()) + r.read(run).to_i32()
+            break
+        }
+        k += 1
+    }
+    ended -= 1
+    zeros
+}
+
+/// Reads one more bit of the coefficients of the block at `place`. Undoes [[refine]].
+priv fn read_refined(table: Vec<u16>, place: u64, first: u64, last: u64, low: i32, mut ended: i32, mut stopped: bool, mut r: ScanReader, mut values: Vec<i16>) fails { DecodeError } {
+    let bit = 1i32 << low
+    let k = first
+    if ended <= 0 {
+        while k <= last {
+            let s = r.symbol(table)?
+            let run = s >> 4
+            let new: i32 = 0
+            if s & 15 == 1 {
+                new = if r.read(1) == 1 { bit } else { -bit }
+            } else if s & 15 > 1 { fail .Malformed } else if run < 15 {
+                stopped = k == first && ended == 0
+                ended = (1i32 << run.to_i32()) + r.read(run).to_i32()
+                break
+            }
+            // Those that aren't 0 yet get their bits on the way.
+            while k <= last {
+                if values[place + k] != 0 { add_bit(bit, place + k, mut r, mut values) } else {
+                    if run == 0 { break }
+                    run -= 1
+                }
+                k += 1
+            }
+            if new != 0 {
+                if k > last { fail .Malformed }
+                values[place + k] = new.to_i16()
+            }
+            k += 1
+        }
+    }
+    if ended > 0 {
+        while k <= last {
+            if values[place + k] != 0 { add_bit(bit, place + k, mut r, mut values) }
+            k += 1
+        }
+    }
+    ended -= 1
+}
+
+@inline
+priv fn add_bit(bit: i32, at: u64, mut r: ScanReader, mut values: Vec<i16>) {
+    if r.read(1) == 0 { return }
+    let v = values[at].to_i32()
+    if v.abs() & bit == 0 { values[at] = (if v < 0 { v - bit } else { v + bit }).to_i16() }
+}
+
+/// Writes a number as one of four ranges. Undoes [[BitReader.pick]].
+priv fn write_pick(ranges: [(u64, u64); 4], n: u64, mut w: BitWriter) fails { DecodeError } {
+    for i in 0..4u64 {
+        let (bits, start) = ranges[i]
+        if n < start || n - start >= 1u64 << bits { continue }
+        w.write(2, i)
+        w.write(bits, n - start)
+        return
+    }
+    fail .Unsupported
+}
+
+/// Writes the box that says how to restore a file. Undoes [[read_original]].
+priv fn write_original(o: Original, kinds: Vec<App>) -> Vec<u8> fails { DecodeError } {
+    let w = BitWriter.new()
+    let rest: Vec<u8> = []
+    w.write(1, if o.components.len() == 1 { 1 } else { 0 })
+    for m in o.markers { w.write(6, m.to_u64() - 0xc0) }
+    for i in 0..kinds.len() {
+        write_pick([(0, 0), (0, 1), (1, 2), (2, 4)], match kinds[i] { .Unknown => 0, .Profile => 1, .Exif => 2, .Xmp => 3 }, mut w)?
+        w.write(16, o.apps[i].len() - 1)
+        if kinds[i] == .Unknown { rest.append_copy(o.apps[i]) }
+    }
+    for c in o.comments {
+        w.write(16, c.len() - 1)
+        rest.append_copy(c)
+    }
+    w.write(2, o.tables.len() - 1)
+    for t in o.tables {
+        w.write(1, if t.wide { 1 } else { 0 })
+        w.write(2, t.number)
+        w.write(1, if t.ends { 1 } else { 0 })
+    }
+    let ids: Vec<u64> = []
+    for c in o.components { ids.push(c.id) }
+    if ids == [1] { w.write(2, 0) } else if ids == [1, 2, 3] { w.write(2, 1) } else if ids == [82, 71, 66] { w.write(2, 2) } else {
+        w.write(2, 3)
+        w.write(2, ids.len() - 1)
+        for id in ids { w.write(8, id) }
+    }
+    for c in o.components { w.write(2, c.table) }
+    write_pick([(0, 4), (3, 2), (4, 10), (6, 26)], o.codes.len(), mut w)?
+    for c in o.codes {
+        w.write(1, c.slot >> 4)
+        w.write(2, c.slot & 3)
+        w.write(1, if c.ends { 1 } else { 0 })
+        for n in c.counts { write_pick([(0, 0), (0, 1), (3, 2), (8, 0)], n, mut w)? }
+        for s in c.symbols { write_pick([(2, 0), (2, 4), (4, 8), (8, 1)], s, mut w)? }
+    }
+    for s in o.scans {
+        w.write(2, s.parts.len() - 1)
+        w.write(6, s.first)
+        w.write(6, s.last)
+        w.write(4, s.low.to_u64())
+        w.write(4, s.high.to_u64())
+        for (c, first, other) in s.parts {
+            w.write(2, c)
+            w.write(2, other)
+            w.write(2, first)
+        }
+        w.write(2, 0) // the first pass is enough
+    }
+    if o.markers.contains(0xdd) { w.write(16, o.restart) }
+    let counts: [(u64, u64); 4] = [(0, 0), (2, 1), (4, 4), (16, 20)]
+    let steps: [(u64, u64); 4] = [(0, 0), (3, 1), (5, 9), (28, 41)]
+    for s in o.scans {
+        write_pick(counts, s.stops.len(), mut w)?
+        let next: u64 = 0
+        for at in s.stops {
+            write_pick(steps, at - next, mut w)?
+            next = at + 1
+        }
+        write_pick(counts, s.zeros.len(), mut w)?
+        next = 0
+        for (at, times) in s.zeros {
+            write_pick([(0, 1), (2, 2), (4, 5), (8, 20)], times, mut w)?
+            write_pick(steps, at - next, mut w)?
+            next = at + 1
+        }
+    }
+    for b in o.between {
+        w.write(16, b.len())
+        rest.append_copy(b)
+    }
+    write_pick([(0, 0), (8, 1), (16, 257), (22, 65_793)], o.tail.len(), mut w)?
+    rest.append_copy(o.tail)
+    if o.filling is .Some(bits) {
+        if bits.len() >= 1 << 24 { fail .Unsupported }
+        w.write(1, 1)
+        w.write(24, bits.len())
+        for bit in bits { w.write(1, bit.to_u64()) }
+    } else { w.write(1, 0) }
+    w.align()
+    pack_brotli(rest, mut w)
+    w.finish()
+}
+
+priv fn write_jpeg_image_header(grid: Grid, gray: bool, icc: Vec<u8>, orientation: u64, mut w: BitWriter) {
+    w.write(16, 0x0aff) // signature
+    w.write(1, 0) // sides aren't both small multiples of 8
+    write_side(grid.height.to_u32(), mut w)
+    w.write(3, 0) // no fixed aspect ratio
+    write_side(grid.width.to_u32(), mut w)
+    w.write(1, 0) // metadata with explicit fields
+    w.write(1, if orientation > 1 { 1 } else { 0 })
+    if orientation > 1 {
+        w.write(3, orientation - 1)
+        w.write(3, 0) // no other size to show it at, preview or animation
+    }
+    write_depth(false, mut w)
+    w.write(1, 1) // 16 bits are enough to decode with
+    w.write(2, 0) // no extra channels
+    w.write(1, 0) // not coded as XYB
+    if icc.len() > 0 {
+        w.write(1, 0) // explicit colors
+        w.write(1, 1) // a profile follows
+        w.write(2, if gray { 1 } else { 0 })
+    } else if gray {
+        w.write(1, 0)
+        w.write(1, 0)
+        w.write(2, 1)
+        write_name(1, mut w) // the white of sRGB
+        w.write(1, 0) // and a curve with a name
+        write_name(13, mut w)
+        write_name(1, mut w) // relative rendering intent
+    } else {
+        w.write(1, 1) // sRGB
+    }
+    if orientation > 1 { w.write(1, 1) } // as bright as usual
+    w.write(2, 0) // no extensions
+    w.write(1, 1) // default color transform
+    if icc.len() > 0 { write_profile(icc, mut w) }
+}
+
+/// Appends a frame with these coefficients.
+priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
+    let gray = j.rest.components.len() == 1
+    let grid = j.grid
+    let count = j.blocks.count
+    let plan = new_plan(j.blocks.stride * 8, count / j.blocks.stride * 8)
+    plan.thinned = grid.thinned
+    for i in 0..3 * count { plan.dc[i] = j.blocks.values[i * 64].to_i32() + j.blocks.raised[i / count] }
+    let values = j.blocks.values.clone()
+    if !gray && grid.unit == (8, 8) { take_out_luma(j.blocks, mut plan, mut values)? }
+
+    // Blocks have contexts by how bright they are, more of them for larger pictures with finer steps.
+    let limits = mean_limits(plan.dc[count..2 * count], grid.thinned[1], plan.bw, j.blocks.steps)
+    let ranges = limits.len() + 1
+    let map: Vec<u8> = []
+    for i in 0..39 * ranges {
+        let range = i % ranges
+        map.push((if i / ranges < 13 { range } else if gray { ranges } else if i / ranges < 26 { ranges + range / 2 } else { ranges + (ranges - 1) / 2 + 1 + range / 2 }).to_u8())
+    }
+    let kinds: u64 = 0
+    for m in map { kinds = std.num.max(kinds, m.to_u64() + 1) }
+
+    // The coefficients in the order of the format, as places in the order of JPEG files.
+    let from = [0u64; 64]
+    for k in 0..64u64 { from[sideways(k)] = k }
+    let usual: Vec<u64> = []
+    for at in natural_order(0) { usual.push(from[at]) }
+    let orders: Vec<Vec<u64>> = []
+    for c in 0..3u64 { orders.push(fit_order(usual, values[c * 64 * count..(c + 1) * 64 * count])) }
+
+    let ac: Vec<Vec<u32>> = []
+    for i in 0..group_count(plan) {
+        let across = count_for(plan.bw, SIDE)
+        let (bx, by) = (i % across * SIDE, i / across * SIDE)
+        let tokens: Vec<u32> = []
+        let nonzeros = [0u32; 3072]
+        for row in 0..std.num.min(SIDE, plan.bh - by) {
+            for col in 0..std.num.min(SIDE, plan.bw - bx) {
+                let luma = plan.dc[count + ((by + row) >> grid.thinned[1].1) * plan.bw + ((bx + col) >> grid.thinned[1].0)]
+                let range: u64 = 0
+                for limit in limits { range += if luma > limit { 1 } else { 0 } }
+                for c in [1u64, 0, 2] {
+                    let (thin, low) = grid.thinned[c]
+                    if col & ((1u64 << thin) - 1) != 0 || row & ((1u64 << low) - 1) != 0 { continue }
+                    let kind = map[((if c == 2 { 26u64 } else { (1 - c) * 13 })) * ranges + range].to_u64()
+                    let (x, y) = (col >> thin, row >> low)
+                    let here = c * 1024 + y * SIDE + x
+                    let at = (c * count + ((by + row) >> low) * plan.bw + ((bx + col) >> thin)) * 64
+                    nonzeros[here] = code_values(orders[c], values[at..at + 64], kind, kinds, guess_nonzeros(nonzeros, here, x, y), mut tokens)
+                }
+            }
+        }
+        ac.push(move tokens)
+    }
+
+    let dc: Vec<Vec<u32>> = []
+    for i in 0..count_for(plan.bw, DC_SIDE) * count_for(plan.bh, DC_SIDE) {
+        let across = count_for(plan.bw, DC_SIDE)
+        dc.push(dc_tokens(plan, i % across * DC_SIDE, i / across * DC_SIDE))
+    }
+    let dc_codes = codes_for(dc, 45)
+    let ac_codes = narrow(mut ac, kinds * ALL_CONTEXTS, VALUE_BITS)
+
+    let sections: Vec<BitWriter> = []
+    let global = BitWriter.new()
+    global.write(1, 0) // own steps for means
+    for c in 0..3u64 { global.write(16, half_bits(j.blocks.steps[c * 64].to_f32() * 128.0 / 2040.0)) }
+    write_scales(65_536, 1, mut global)
+    global.write(1, 0) // own block contexts
+    global.write(4, 0)
+    global.write(4, limits.len())
+    for limit in limits { write_pick([(4, 0), (8, 16), (16, 272), (32, 65_808)], pack_signed(limit).to_u64(), mut global)? }
+    global.write(8, 0)
+    write_context_map(map, mut global)
+    global.write(1, 0) // chroma has nothing of luma but what tiles say, in steps of 1/84
+    global.write(34, 0)
+    global.write(8, 128)
+    global.write(8, 128)
+    write_dc_tree(dc.len(), dc_codes, mut global)
+    sections.push(move global)
+    for tokens in dc { sections.push(coded(tokens, dc_codes)) }
+
+    let shared = BitWriter.new()
+    shared.write(1, 0) // own steps
+    shared.write(3, 7) // all of them listed
+    shared.write(16, half_bits(JPEG_UNIT))
+    let planes: Vec<Plane> = []
+    for c in 0..3u64 {
+        let px = Vec.filled<i32>(64, 0)
+        for k in 0..64u64 { px[sideways(k)] = j.blocks.steps[c * 64 + k] }
+        planes.push(Plane { w: 8, h: 8, px: move px })
+    }
+    write_planes(move planes, false, 0, std.u64.MAX, mut shared)
+    shared.write(48, 0) // the usual ones for 16 other transforms
+    shared.write(ceil_log2(ac.len()), 0) // one set of codes
+    write_orders(usual, orders, mut shared)
+    shared.write(1, 0) // no LZ77
+    write_context_map(ac_codes.cluster, mut shared)
+    describe_codes(ac_codes, mut shared)
+    sections.push(move shared)
+    for tokens in ac {
+        let s = BitWriter.new()
+        write_ans(tokens, ac_codes.codes, identity(256), mut s)
+        sections.push(move s)
+    }
+
+    out.write(1, 0) // frame header with explicit fields
+    out.write(2, 0) // regular frame
+    out.write(1, 0) // VarDCT
+    out.write(2, 2) // flags follow, minus 17
+    out.write(8, 128 - 17) // no smoothing of block means
+    out.write(1, if grid.ycc { 1 } else { 0 })
+    if grid.ycc {
+        for c in 0..3u64 { out.write(2, match per_unit(grid, c) { (1, 1) => 0, (2, 2) => 1, (2, 1) => 2, _ => 3 }) }
+    }
+    out.write(2, 0) // no upsampling
+    out.write(2, 0) // one pass
+    write_frame_end(0, false, false, .None, mut out)
+    write_sections(move sections, mut out)
+}
+
+/// The order `usual`, but with those coefficients first that are the most often not 0.
+priv fn fit_order(usual: Vec<u64>, values: [i16]) -> Vec<u64> {
+    let used = [0u64; 64]
+    for i in 0..values.len() { used[i % 64] += if values[i] != 0 { 1 } else { 0 } }
+    let out = usual.clone()
+    for k in 2..64u64 {
+        let at = k
+        while at > 1 && used[out[at - 1]] < used[out[at]] {
+            out.swap(at - 1, at)
+            at -= 1
+        }
+    }
+    out
+}
+
+/// Writes the orders for blocks of 8 by 8. Undoes [[read_order]].
+priv fn write_orders(usual: Vec<u64>, orders: Vec<Vec<u64>>, mut w: BitWriter) {
+    let tokens: Vec<u32> = []
+    for order in orders {
+        // How many that come later are skipped each time.
+        let skips = [0u32; 64]
+        let end: u64 = 1
+        for i in 1..64u64 {
+            for at in usual {
+                if at == order[i] { break }
+                if !order[..i].to_vec().contains(at) { skips[i] += 1 }
+            }
+            if skips[i] > 0 { end = i + 1 }
+        }
+        tokens.push(word(order_context(64).to_u32(), end.to_u32() - 1))
+        for i in 1..end { tokens.push(word(order_context(skips[i - 1].to_u64()).to_u32(), skips[i])) }
+    }
+    w.write(2, 3) // which orders follow
+    w.write(13, 1)
+    w.write(1, 0) // no LZ77
+    write_coded(tokens, 8, mut w)
+}
+
+/// How many bits of a token hold the value. There can be up to 16 times 495 contexts.
+priv const VALUE_BITS: u32 = 19
+
+/// Appends the tokens of a block, and returns how many of its values aren't 0.
+priv fn code_values(order: Vec<u64>, q: [i16], kind: u64, kinds: u64, guess: u32, mut tokens: Vec<u32>) -> u32 {
+    let count: u64 = 0
+    for k in 1..64u64 { count += if q[k] != 0 { 1 } else { 0 } }
+    tokens.push((count_bucket(guess) * kinds + kind).to_u32() << VALUE_BITS | count.to_u32())
+    let first = kinds * COUNT_CONTEXTS + 458 * kind
+    let previous: u64 = if count > 4 { 0 } else { 1 }
+    let left = count
+    let k: u64 = 1
+    while left > 0 {
+        let v = q[order[k]].to_i32()
+        let near = NONZERO_CONTEXT[left] + FREQUENCY_CONTEXT[k]
+        tokens.push((first + near.to_u64() * 2 + previous).to_u32() << VALUE_BITS | pack_signed(v))
+        previous = if v != 0 { 1 } else { 0 }
+        left -= previous
+        k += 1
+    }
+    count.to_u32()
+}
+
+/// Where to split blocks by their mean brightness, into up to 8 equal parts. `means` has rows of `stride`.
+priv fn mean_limits(means: [i32], thinned: (u64, u64), stride: u64, steps: [i32; 192]) -> Vec<i32> {
+    let counts = Vec.filled<u64>(2048, 0)
+    let total: u64 = 0
+    for i in 0..means.len() {
+        if i % stride >= stride >> thinned.0 || i / stride >= means.len() / stride >> thinned.1 { continue }
+        counts[std.num.clamp(means[i] + 1024, 0, 2047).to_u64()] += 1
+        total += 1
+    }
+    let fineness: u64 = 0
+    for k in 1..6u64 { fineness += steps[k].to_u64() }
+    let parts = std.num.clamp(ceil_log2(total).to_i64() - ceil_log2(fineness).to_i64() - 7, 1, 7).to_u64() + 1
+    let out: Vec<i32> = []
+    let sum: u64 = 0
+    for i in 0..2048u64 {
+        sum += counts[i]
+        if out.len() + 1 < parts && sum > total * (out.len() + 1) / parts { out.push(i.to_i32() - 1025) }
+    }
+    out
+}
+
+/// Finds how much of Y is in the other channels of each tile, and takes it out where that leaves smaller numbers.
+priv fn take_out_luma(b: Coefficients, mut plan: Plan, mut values: Vec<i16>) fails { DecodeError } {
+    // Far apart steps would need larger numbers than decoders have.
+    for f in b.finer { if f > 1 << 16 { return } }
+    let tiles = plan.tw * plan.th
+    for i in 0..2 * tiles {
+        let c = i / tiles * 2
+        let (x0, y0) = (i % tiles % plan.tw * TILE, i % tiles / plan.tw * TILE)
+        // How many zeros start or end with each factor, from -127 on.
+        let changes = [0i32; 257]
+        let (both, square) = (0.0f32, 0.0f32)
+        for y in y0..std.num.min(y0 + TILE, plan.bh) {
+            for x in x0..std.num.min(x0 + TILE, plan.bw) {
+                let at = (y * plan.bw + x) * 64
+                for k in 1..64u64 {
+                    let luma = b.values[b.count * 64 + at + k]
+                    if luma == 0 { continue }
+                    let share = luma.to_f32() * b.finer[c * 64 + k].to_f32() / 2048.0
+                    let v = b.values[c * b.count * 64 + at + k].to_f32()
+                    both += v * share
+                    square += share * share
+                    let middle = 84.0 * v / share + 127.0
+                    let reach = 42.0 / share.abs()
+                    let (low, high) = (std.num.max(middle - reach, 0.0), std.num.min(middle + reach, 255.0))
+                    if low > high { continue }
+                    changes[std.f32.ceil(low).to_u64()] += 1
+                    changes[std.f32.floor(high + 1.0).to_u64()] -= 1
+                }
+            }
+        }
+        if square == 0.0 { continue }
+        // The middle of those that leave the most zeros.
+        let (zeros, first, last, most) = (0i32, 0i32, 0i32, 0i32)
+        for f in 0..255i32 {
+            zeros += changes[f.to_u64()]
+            if zeros > most {
+                most = zeros
+                first = f
+            }
+            if zeros == most { last = f }
+        }
+        let closest = std.num.clamp(std.f32.round(84.0 * both / square), -127.0, 127.0).to_i32()
+        let factor: i32 = 0
+        let least = std.f32.MAX
+        for f in [0i32, (first + last) / 2 - 127, closest] {
+            let bits: f32 = 0.0
+            for y in y0..std.num.min(y0 + TILE, plan.bh) {
+                for x in x0..std.num.min(x0 + TILE, plan.bw) {
+                    let at = (y * plan.bw + x) * 64
+                    for k in 1..64u64 {
+                        let v = b.values[c * b.count * 64 + at + k].to_i32() - share_of(b.values[b.count * 64 + at + k].to_i32(), b.finer[c * 64 + k], f * 2048 / 84)
+                        if v != 0 { bits += 2.0 + 2.0 * std.f32.log2(v.abs().to_f32()) }
+                    }
+                }
+            }
+            if bits < least {
+                least = bits
+                factor = f
+            }
+        }
+        if factor == 0 { continue }
+        plan.chroma[i] = factor
+        for y in y0..std.num.min(y0 + TILE, plan.bh) {
+            for x in x0..std.num.min(x0 + TILE, plan.bw) {
+                let at = (y * plan.bw + x) * 64
+                for k in 1..64u64 {
+                    let place = c * b.count * 64 + at + k
+                    let v = b.values[place].to_i32() - share_of(b.values[b.count * 64 + at + k].to_i32(), b.finer[c * 64 + k], factor * 2048 / 84)
+                    if v.abs() > 32_767 { fail .Unsupported }
+                    values[place] = v.to_i16()
+                }
+            }
+        }
+    }
+}

@@ -47,6 +47,25 @@ priv struct Scan {
     priv zeros: Vec<(u64, u64)>,
 }
 
+/// The size of a picture, and which of its channels are thinned out, as in [[Frame]].
+@derive(Copy)
+priv struct Grid { priv width: u64, priv height: u64, priv ycc: bool, priv unit: (u64, u64), priv thinned: [(u64, u64); 3] }
+
+/// `samples` is how many each channel has in a unit, as powers of 2.
+pub fn Grid.new(width: u64, height: u64, samples: [(u64, u64); 3]) -> Grid {
+    let (across, down) = (0u64, 0u64)
+    for s in samples {
+        across = std.num.max(across, s.0)
+        down = std.num.max(down, s.1)
+    }
+    let out = Grid { width, height, ycc: true, unit: (8 << across, 8 << down), thinned: samples }
+    for t in mut out.thinned { t = (across - t.0, down - t.1) }
+    out
+}
+
+/// How many samples of a channel are in each unit, across and down.
+priv fn per_unit(g: Grid, c: u64) -> (u64, u64) { ((g.unit.0 / 8) >> g.thinned[c].0, (g.unit.1 / 8) >> g.thinned[c].1) }
+
 /// What a marker for applications holds, if that is elsewhere in the file.
 @derive(Copy, Eq)
 priv enum App { Unknown, Profile, Exif, Xmp }
@@ -83,7 +102,7 @@ pub fn decode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> fails { Decod
     if header.lossy || frame.whole || !frame.last || !(frame.role is .Picture) || frame.means_apart { fail .Malformed }
     if frame.width != w || frame.height != h || w > 65_535 || h > 65_535 { fail .Malformed }
     let blocks = read_frame(header, frame, [], [], .Blocks, mut r)?.blocks
-    .Some(write_jpeg(original, header, frame, blocks)?)
+    .Some(write_jpeg(original, Grid { width: w, height: h, ycc: frame.ycc, unit: frame.unit, thinned: frame.thinned }, blocks)?)
 }
 
 /// The contents of the first box of a container with this name, also if they are packed. Those can have up to
@@ -387,10 +406,10 @@ priv fn ScanWriter.align(mut w: ScanWriter, filling: Option<Vec<u8>>, mut at: u6
 }
 
 /// Puts a file together. `blocks` has 64 coefficients per block in the order of the file, for X, then Y, then B.
-priv fn write_jpeg(o: Original, header: Header, frame: Frame, blocks: Coefficients) -> Vec<u8> fails { DecodeError } {
+priv fn write_jpeg(o: Original, grid: Grid, blocks: Coefficients) -> Vec<u8> fails { DecodeError } {
     let gray = o.components.len() == 1
     // Which channel has each component, and its quantization steps.
-    let channels: [u64; 3] = if gray { [1, 1, 1] } else if frame.ycc { [1, 0, 2] } else { [0, 1, 2] }
+    let channels: [u64; 3] = if gray { [1, 1, 1] } else if grid.ycc { [1, 0, 2] } else { [0, 1, 2] }
     let table_of = [3u64; 3]
     for i in 0..o.components.len() { table_of[o.components[i].table] = channels[i] }
     if table_of[0] == 3 { fail .Malformed }
@@ -426,11 +445,11 @@ priv fn write_jpeg(o: Original, header: Header, frame: Frame, blocks: Coefficien
                 if m <= 0xc2 { progressive = m == 0xc2 }
                 push_big_endian(8 + 3 * o.components.len().to_u32(), 2, mut w.out)
                 w.out.push(8)
-                push_big_endian(header.height.to_u32(), 2, mut w.out)
-                push_big_endian(header.width.to_u32(), 2, mut w.out)
+                push_big_endian(grid.height.to_u32(), 2, mut w.out)
+                push_big_endian(grid.width.to_u32(), 2, mut w.out)
                 w.out.push(o.components.len().to_u8())
                 for i in 0..o.components.len() {
-                    let (across, down) = per_unit(frame, channels[i])
+                    let (across, down) = per_unit(grid, channels[i])
                     w.out.push(o.components[i].id.to_u8())
                     w.out.push((across << 4 | down).to_u8())
                     w.out.push(o.tables[o.components[i].table].number.to_u8())
@@ -476,7 +495,7 @@ priv fn write_jpeg(o: Original, header: Header, frame: Frame, blocks: Coefficien
                 w.out.push(s.first.to_u8())
                 w.out.push(s.last.to_u8())
                 w.out.push((s.high << 4 | s.low).to_u8())
-                write_scan(o, s, frame, blocks, channels, progressive, restart, firsts, others, mut coded, mut filled, mut w)?
+                write_scan(o, s, grid, blocks, channels, progressive, restart, firsts, others, mut coded, mut filled, mut w)?
             },
             0xdb => {
                 let body: Vec<u8> = []
@@ -528,12 +547,12 @@ priv fn letters_of(c: LetterCode) -> Letters fails { DecodeError } {
 }
 
 /// Writes the coefficients of a scan. `coded` counts blocks, and `filled` the used bits of `filling`.
-priv fn write_scan(o: Original, s: Scan, frame: Frame, blocks: Coefficients, channels: [u64; 3], progressive: bool, restart: u64, firsts: [Letters; 4], others: [Letters; 4], mut coded: u64, mut filled: u64, mut w: ScanWriter) fails { DecodeError } {
+priv fn write_scan(o: Original, s: Scan, grid: Grid, blocks: Coefficients, channels: [u64; 3], progressive: bool, restart: u64, firsts: [Letters; 4], others: [Letters; 4], mut coded: u64, mut filled: u64, mut w: ScanWriter) fails { DecodeError } {
     let single = s.parts.len() == 1
     // Only a scan of several components goes by whole units. Another has as many blocks as the component needs.
-    let (wide, high) = if single { per_unit(frame, channels[s.parts[0].0]) } else { (1u64, 1u64) }
-    let across = count_for(frame.width * wide, frame.unit.0)
-    let down = count_for(frame.height * high, frame.unit.1)
+    let (wide, high) = if single { per_unit(grid, channels[s.parts[0].0]) } else { (1u64, 1u64) }
+    let across = count_for(grid.width * wide, grid.unit.0)
+    let down = count_for(grid.height * high, grid.unit.1)
     let (first, last, low) = if progressive { (s.first, s.last, s.low) } else { (0u64, 63u64, 0i32) }
     let whole = !progressive || s.high == 0 && low == 0 && first == 0 && last == 63
     let (n, stop, extra, turn, left) = (0u64, 0u64, 0u64, 0u32, restart)
@@ -549,7 +568,7 @@ priv fn write_scan(o: Original, s: Scan, frame: Frame, blocks: Coefficients, cha
             means = [0; 3]
         }
         for (c, code, slot) in s.parts {
-            let (per_row, rows) = if single { (1u64, 1u64) } else { per_unit(frame, channels[c]) }
+            let (per_row, rows) = if single { (1u64, 1u64) } else { per_unit(grid, channels[c]) }
             coded += per_row * rows
             if coded > MOST_CODED { fail .TooLarge }
             for i in 0..per_row * rows {

@@ -445,12 +445,15 @@ pub fn Coefficients.new(f: Field, frame: Frame, steps: Vec<f32>) -> Coefficients
         if whole < 1.0 || whole > 65_535.0 || whole * JPEG_UNIT != step { fail .Malformed }
         out.steps[i] = whole.to_i32()
     }
-    for i in 0..192u64 { out.finer[i] = 2048 * out.steps[64 + i % 64] / out.steps[i] }
-    if !frame.ycc {
-        for c in 0..3u64 { out.raised[c] = 1024 / out.steps[c * 64] }
-    }
+    compare_steps(mut out, frame.ycc)
     out.values = Vec.filled<i16>(3 * 64 * out.count, 0)
     out
+}
+
+/// Fills in what follows from the steps.
+pub fn compare_steps(mut b: Coefficients, ycc: bool) {
+    for i in 0..192u64 { b.finer[i] = 2048 * b.steps[64 + i % 64] / b.steps[i] }
+    for c in 0..3u64 { b.raised[c] = if ycc { 0 } else { 1024 / b.steps[c * 64] } }
 }
 
 /// Where the coefficient `k` of a block in a JPEG file is in blocks here, whose first row holds the vertical ones.

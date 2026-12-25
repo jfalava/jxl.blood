@@ -166,8 +166,22 @@ export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {})
 }
 
 /**
- * Restores the JPEG file that a JPEG XL file was made from, byte for byte. Returns `null` if it wasn't made
- * from one, or only from its pixels, as `convert` does.
+ * Repacks a JPEG file as JPEG XL without loss, which makes it about a fifth smaller. `decodeJpeg` restores it byte
+ * for byte, so its metadata is kept too, such as where a photo was taken. Returns `null` for other files, and for
+ * the few kinds of JPEG files that can't be repacked. `convert` takes most of those.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Uint8Array} file
+ * @param {{ maxPixels?: number }} [options] As for `decode`.
+ * @returns {Uint8Array | null}
+ */
+export function encodeJpeg(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
+  return repacked(module, "jxl_encode_jpeg", file, maxPixels, file.length + 4096);
+}
+
+/**
+ * Restores the JPEG file that `encodeJpeg` or `cjxl` made a JPEG XL file from, byte for byte. Returns `null` if it
+ * wasn't made from one, or only from its pixels, as `convert` does.
  *
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
@@ -176,15 +190,17 @@ export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {})
  */
 export function decodeJpeg(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
   // Nearly always enough, as JPEG files are about a quarter larger.
-  let room = file.length * 2 + 4096;
-  while (true) {
-    const { wasm, alloc, input } = start(module, file);
-    const output = alloc(room);
-    const size = checked(wasm.jxl_decode_jpeg(input, file.length, maxPixels, output, room), DECODE_FAILURES);
-    if (size === 0) return null;
-    if (size <= room) return new Uint8Array(wasm.memory.buffer, output, size).slice();
-    room = size;
-  }
+  return repacked(module, "jxl_decode_jpeg", file, maxPixels, file.length * 2 + 4096);
+}
+
+/** What `name` makes of the file. It starts again with more room if the result has more than `room` bytes. */
+function repacked(module, name, file, maxPixels, room) {
+  const { wasm, alloc, input } = start(module, file);
+  const output = alloc(room);
+  const size = checked(wasm[name](input, file.length, maxPixels, output, room), DECODE_FAILURES);
+  if (size === 0) return null;
+  if (size > room) return repacked(module, name, file, maxPixels, size);
+  return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 
 /**
