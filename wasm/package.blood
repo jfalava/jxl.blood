@@ -1,7 +1,7 @@
 /// The WebAssembly exports. They need no host imports.
 Package {
     name: "jxl.wasm"
-    version: "0.15.0"
+    version: "0.16.0"
     src: "."
     entry: "jxl.wasm.c_convert"
     caps: []
