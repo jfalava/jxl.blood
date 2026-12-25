@@ -1,6 +1,6 @@
 {
   "name": "@jfalava/jxl",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "JPEG XL encoder and decoder in WebAssembly, written in Blood",
   "keywords": ["jpeg-xl", "jxl", "image", "encoder", "decoder", "wasm"],
   "license": "MIT AND BSD-3-Clause",
