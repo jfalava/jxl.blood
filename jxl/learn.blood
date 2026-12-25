@@ -41,6 +41,10 @@ priv struct Cut { priv property: u64, priv bin: u64, priv saved: f64, priv high:
 priv fn weigh(c: Channel) -> Weighed {
     let w = c.w
     let px = c.px
+    // Gray pictures have two channels of nothing but 0.
+    if (for v in px { if v != 0 { break false } } else { true }) {
+        return Weighed { guesses: Vec.filled<i32>(px.len(), 0), recent: Vec.filled<i32>(px.len(), 0) }
+    }
     let out = Weighed { guesses: Vec.with_capacity<i32>(px.len()), recent: Vec.with_capacity<i32>(px.len()) }
     let weighted = Weighted.new(w, USUAL_TUNING)
     for y in 0..c.h {

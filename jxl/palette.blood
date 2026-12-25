@@ -18,7 +18,8 @@ priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u
         for v in p.px { if v < 0 { least = -32_768 } }
     }
     let .Some(palette) = find_palette(planes, least) else {
-        let (mix, shift, _) = best_coding(planes, color, deep, std.f64.MAX)
+        // In a picture of one color, there is nothing to choose by.
+        let (mix, shift, _) = if all_flat(planes) { (0u64, 0u32, 0.0f64) } else { best_coding(planes, color, deep, std.f64.MAX) }
         write_planes(move planes, mix, shift, limit, mut w)
         return
     }

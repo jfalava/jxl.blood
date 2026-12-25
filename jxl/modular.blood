@@ -65,7 +65,7 @@ priv fn write_planes(move planes: Vec<Plane>, mix: u64, shift: u32, limit: u64, 
     }
 
     let n = planes[0].px.len()
-    if n >= LEAST_LEARNED {
+    if n >= LEAST_LEARNED && !all_flat(planes) {
         write_learned(move planes, limit, mut w)
         return
     }
@@ -185,6 +185,11 @@ priv fn write_split(property: u32, above: i32, mut tree: Vec<u32>) {
 priv fn write_tree(tokens: Vec<u32>, mut w: BitWriter) {
     w.write(1, 0) // no LZ77
     write_coded(tokens, identity(6), mut w)
+}
+
+priv fn all_flat(planes: Vec<Plane>) -> bool {
+    for p in planes { if !is_flat(p) { return false } }
+    true
 }
 
 priv fn is_flat(p: Plane) -> bool {
