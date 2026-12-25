@@ -5,8 +5,9 @@ namespace jxl
 priv const WINDOW: u64 = 1_048_576
 /// Earlier places with the same three values to compare at each token.
 priv const TRIES: u64 = 32
-/// How many of the shortest lengths to consider for every copy.
-priv const SHORT: u64 = 30
+/// Copies up to this long are also considered at every shorter length, and longer ones at lengths up to
+/// this that are the longest of a symbol.
+priv const SHORT: u64 = 32
 /// How many of the nearest places above and to the left to compare as well.
 priv const NEAR_TRIED: u64 = 8
 
@@ -27,13 +28,16 @@ priv const NEAR: [i8; 240] = [
 priv struct Copyable { priv length: u32, priv code: u32 }
 
 /// The tokens with copies in place of whatever is cheaper to copy. `width` is that of the widest
-/// plane, or 0 if they aren't pixels, and distances get the context `contexts`.
-priv fn with_copies(tokens: Vec<u32>, width: u64, contexts: u64) -> Vec<u32> {
+/// plane, or 0 if they aren't pixels, and distances get the context `contexts`. Stops looking for better
+/// ones when they are sure to take more than `limit` bytes.
+priv fn with_copies(tokens: Vec<u32>, width: u64, contexts: u64, limit: u64) -> Vec<u32> {
     let (near, far) = find_copies(tokens, width)
     let prices = first_prices(tokens, contexts)
     let out: Vec<u32> = []
     for _ in 0..3 {
         out = cheapest(tokens, near, far, prices, contexts)
+        // Later rounds save a few percent.
+        if size_of(out, contexts + 1) > limit.to_f64() * 1.1 { break }
         prices = prices_of(out, contexts)
     }
     out
@@ -182,19 +186,24 @@ priv fn cheapest(tokens: [u32], near: [Copyable], far: [Copyable], prices: [f32]
             steps[i + 1] = Copyable { length: 1, code: 0 }
         }
         let row = (tokens[i] >> 24).to_u64() * SHORT
+        let nearest = if near[i].length.to_u64() < MIN_COPY { std.f64.MAX } else { price(prices, contexts, near[i].code).to_f64() }
         for c in [near[i], far[i]] {
             let length = c.length.to_u64()
             if length < MIN_COPY { continue }
             let start = price(prices, contexts, c.code).to_f64()
             if start >= plain[i + length] - plain[i] { continue }
+            // The near one is as good at any length.
+            if c.length <= near[i].length && c.code != near[i].code && start >= nearest { continue }
             start += total[i]
             // Any short length, or all of it.
-            for j in 0..std.num.min(length - MIN_COPY + 1, SHORT) {
+            let j: u64 = 0
+            while j < SHORT && j <= length - MIN_COPY {
                 let t = start + short[row + j]
                 if t < total[i + j + MIN_COPY] {
                     total[i + j + MIN_COPY] = t
                     steps[i + j + MIN_COPY] = Copyable { length: (j + MIN_COPY).to_u32(), code: c.code }
                 }
+                j = if length > SHORT { 2 * j + 1 } else { j + 1 }
             }
             let t = start + price(prices, (tokens[i] >> 24).to_u64(), COPY + (length - MIN_COPY).to_u32()).to_f64()
             if t < total[i + length] {

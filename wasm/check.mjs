@@ -292,14 +292,14 @@ for (const clear of [false, true]) {
 
 // Drawings made of the same few shapes over and over, lossless. The color counts are described in
 // different ways. With a palette and copies the files take 26, 68 and 76 kB, without either 599, 1178
-// and 898.
-for (const [colors, channels, limit] of [[2, 3, 30_000], [300, 4, 80_000], [4000, 3, 90_000]]) {
-  const [w, h] = [1100, 300];
+// and 898. The last is large enough for the encoder to look at a part of it first.
+for (const [colors, channels, h, limit] of [[2, 3, 300, 30_000], [300, 4, 300, 80_000], [4000, 3, 300, 90_000], [3, 3, 1100, 150_000]]) {
+  const w = 1100;
   let seed = 1;
   const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
   const palette = Array.from({ length: colors }, () => [random(256), random(256), random(256), random(256)]);
   const shapes = Array.from({ length: 40 }, () => Array.from({ length: 150 }, () => (random(3) ? 0 : random(colors))));
-  const text = Array.from({ length: 110 * 20 }, () => shapes[random(40)]);
+  const text = Array.from({ length: 110 * Math.ceil(h / 15) }, () => shapes[random(40)]);
   const pixels = Buffer.alloc(w * h * channels);
   for (let i = 0; i < w * h; i++) {
     const [x, y] = [i % w, Math.floor(i / w)];
@@ -314,6 +314,34 @@ for (const [colors, channels, limit] of [[2, 3, 30_000], [300, 4, 80_000], [4000
   checkDecoder(`${colors} colors`, file, source, decoded, true);
   // Asked for less, it still makes the exact file, because that is smaller.
   check(`${colors} colors at quality 80`, Buffer.compare(file, convert(module, png(w, h, channels, pixels), { quality: 80 })) && "a different file");
+}
+
+// Large and blank but for a band of coarse grain, right where the encoder looks to tell whether an exact file
+// could be smaller. It is, and it takes 17.9 kB. The lossy one takes 28.0 kB.
+{
+  const [w, h] = [1100, 1100];
+  const pixels = Buffer.alloc(w * h * 3, 255);
+  let seed = 1;
+  for (let i = w * 256; i < w * 320; i++) pixels.fill(60 + 40 * ((seed = (seed * 48271) % 2147483647) % 4), i * 3, i * 3 + 3);
+  const file = png(w, h, 3, pixels);
+  check("one busy band", Buffer.compare(convert(module, file, { quality: 80 }), convert(module, file, { quality: 100 })) && "not the exact file");
+}
+
+// A gray photo on a white page, lossless. It has few colors, but a palette would hide how close they are.
+{
+  const [w, h] = [600, 400];
+  const pixels = Buffer.alloc(w * h * 3, 255);
+  let seed = 1;
+  for (let i = 0; i < w * h; i++) {
+    const [x, y] = [i % w, Math.floor(i / w)];
+    const grain = (seed = (seed * 48271) % 2147483647) % 5;
+    if (x >= 100 && x < 400 && y >= 80 && y < 300) pixels.fill(Math.round(120 + 60 * Math.sin(x / 31) + 40 * Math.cos(y / 23) + grain), i * 3, i * 3 + 3);
+  }
+  const source = { w, h, channels: 3, pixels };
+  const file = convert(module, png(w, h, 3, pixels), { quality: 100 });
+  const { decoded, problem } = decode(file, source);
+  const exact = decoded && psnr(source, decoded) === Infinity;
+  check("gray photo", problem ?? (!exact ? "pixels changed" : file.length > 28_000 && `${file.length} bytes, expected 28000`));
 }
 
 // Display P3, which has a name in the file, and its primaries with a curve that needs the profile

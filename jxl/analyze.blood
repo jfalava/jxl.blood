@@ -69,16 +69,31 @@ priv fn xyb_of(space: Space, color: u32) -> [f32; 3] {
     [out[0].to_array()[0], out[1].to_array()[0], out[2].to_array()[0]]
 }
 
-/// Fills `g` with the pixels of group `index`, repeating the last row and column of the image up
-/// to whole blocks. `parts` are taken out.
-priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, parts: Option<Parts>, plan: Plan, index: u64, mut g: Group) {
+/// Moves `g` to group `index`.
+priv fn move_to(plan: Plan, index: u64, mut g: Group) {
     let across = (plan.bw + SIDE - 1) / SIDE
     g.bx = index % across * SIDE
     g.by = index / across * SIDE
     g.bw = std.num.min(SIDE, plan.bw - g.bx)
     g.bh = std.num.min(SIDE, plan.bh - g.by)
+}
+
+/// Fills `g` with its pixels, repeating the last row and column of the image up to whole blocks.
+priv fn load_group(rgba: [u8], w: u64, h: u64, space: Space, mut g: Group) {
     load_pixels(rgba, w, h, space, (g.bx * 8).to_i64(), (g.by * 8).to_i64(), g.bw, g.bh * 8, mut g.px, GROUP, PLANE)
-    if parts is .Some(p) { p.take_out(index, mut g) }
+}
+
+/// The same, with a block more to the left and right and two rows more above and below in `wide`.
+priv fn load_wide(rgba: [u8], w: u64, h: u64, space: Space, mut wide: Vec<f32>, mut g: Group) {
+    load_pixels(rgba, w, h, space, (g.bx * 8).to_i64() - 8, (g.by * 8).to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
+    for c in 0..3u64 {
+        for y in 0..g.bh * 8 {
+            for bx in 0..g.bw {
+                let v = std.simd.f32x8.load_slice(wide, c * WIDE_PLANE + (y + 2) * WIDE + 8 + bx * 8)
+                std.simd.f32x8.store_slice(v, mut g.px, c * PLANE + y * GROUP + bx * 8)
+            }
+        }
+    }
 }
 
 /// Fills `rows` rows of `blocks` times 8 pixels of `px` with those of the image from `x0`, `y0` on, as X,
@@ -108,10 +123,9 @@ priv fn load_pixels(rgba: [u8], w: u64, h: u64, space: Space, x0: i64, y0: i64, 
 priv const WIDE: u64 = 272
 priv const WIDE_PLANE: u64 = 70_720
 
-/// Sharpens a group, so that the blur the decoder adds against visible block edges restores it. `wide` is
-/// room for the group with what is around it. After libjxl's enc_gaborish.cc.
-priv fn sharpen(rgba: [u8], w: u64, h: u64, space: Space, mut wide: Vec<f32>, mut g: Group) {
-    load_pixels(rgba, w, h, space, (g.bx * 8).to_i64() - 8, (g.by * 8).to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
+/// Sharpens a group from [[load_wide]], so that the blur the decoder adds against visible block edges
+/// restores it. After libjxl's enc_gaborish.cc.
+priv fn sharpen(wide: Vec<f32>, mut g: Group) {
     for c in 0..3u64 {
         for y in 0..g.bh * 8 {
             for bx in 0..g.bw {
@@ -164,18 +178,22 @@ priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
 @derive(Copy)
 priv struct Contrast { priv all: f32, priv hard: f32 }
 
-priv fn add_contrast(g: Group, mut sum: Contrast) {
-    let all: f32 = 0.0
-    let hard: f32 = 0.0
-    for row in 0..g.bh {
-        for col in 0..g.bw {
-            let (is_hard, squares) = hard_edge(g.px, PLANE + row * 8 * GROUP + col * 8)
-            all += squares
-            if is_hard { hard += squares }
+/// Goes by every other row of blocks. `px` is room for a group.
+priv fn contrast_of(rgba: [u8], w: u64, h: u64, space: Space, mut px: Vec<f32>) -> Contrast {
+    let sum = Contrast { all: 0.0, hard: 0.0 }
+    let bw = (w + 7) / 8
+    for row in 0..(h + 15) / 16 {
+        for first in 0..(bw + SIDE - 1) / SIDE {
+            let blocks = std.num.min(SIDE, bw - first * SIDE)
+            load_pixels(rgba, w, h, space, (first * GROUP).to_i64(), (row * 16).to_i64(), blocks, 8, mut px, GROUP, PLANE)
+            for col in 0..blocks {
+                let (is_hard, squares) = hard_edge(px, PLANE + col * 8)
+                sum.all += squares
+                if is_hard { sum.hard += squares }
+            }
         }
     }
-    sum.all += all
-    sum.hard += hard
+    sum
 }
 
 /// Whether most of the contrast is in hard edges. On 15 photos they had up to 0.48 of it, and on 12
@@ -387,9 +405,28 @@ priv struct Trial { priv luma: Vec<f32>, priv coeffs: Vec<f32> }
 
 priv fn new_trial() -> Trial { Trial { luma: Vec.filled<f32>(1024, 0.0), coeffs: Vec.filled<f32>(1024, 0.0) } }
 
+priv const PLAIN_COST: f32 = 136.17096
+
+/// Whether all pixels that a transform covers are alike.
+priv fn is_plain(shape: Shape, px: [f32], at: u64) -> bool {
+    let b = Block.of(shape.code().to_u64())
+    for c in 0..3u64 {
+        let first = splat(px[c * PLANE + at])
+        for y in 0..b.down * 8 {
+            for x in 0..b.across {
+                if (std.simd.f32x8.load_slice(px, c * PLANE + at + y * GROUP + x * 8) == first).bitmask() != 255 { return false }
+            }
+        }
+    }
+    true
+}
+
 /// Estimated bits plus visible loss of coding one block with `shape`. It may stop at any number above
 /// `limit`, once the cost is sure to pass it. `trial` is room for coefficients.
 priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u64, row: u64, fx: f32, fb: f32, limit: f32, mut trial: Trial) -> f32 {
+    let at = row * 8 * GROUP + col * 8
+    // With nothing but zeros to code, only their counts cost something.
+    if is_plain(shape, g.px, at) { return PLAIN_COST }
     let i = row * SIDE + col
     let quant = g.field[i]
     let masking = g.masking[i]
@@ -411,7 +448,6 @@ priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u
         quant = std.f32.pow(eighths / blocks.to_f32(), 0.125)
         masking = (masking + std.f32.sqrt(squares / blocks.to_f32())) * 0.5
     }
-    let at = row * 8 * GROUP + col * 8
     forward(shape, g.px, PLANE + at, mut trial.luma)
     let q = splat(quant)
     let cost_of_1 = 1.0 + std.num.min(1.0, distance / 3.0) * 8.8703248

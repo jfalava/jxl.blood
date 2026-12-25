@@ -72,6 +72,20 @@ priv fn Histogram.price(h: Histogram) -> f64 {
     bits
 }
 
+/// About how many bytes tokens take with codes of their own.
+priv fn size_of(tokens: Vec<u32>, contexts: u64) -> f64 {
+    let histograms = Vec.filled<Histogram>(contexts, no_counts())
+    count_tokens(tokens, mut histograms)
+    let bits: f64 = 0.0
+    for h in histograms {
+        bits += h.price()
+        // Verbatim bits, as in `encode_uint`.
+        for s in 16..FIRST_LENGTH.to_u64() { bits += h.counts[s].to_f64() * (s / 4 - 2).to_f64() }
+        for s in FIRST_LENGTH.to_u64() + 2..ALPHABET { bits += h.counts[s].to_f64() * (s - FIRST_LENGTH.to_u64() - 1).to_f64() }
+    }
+    bits / 8.0
+}
+
 /// The codes for a set of token streams, and which code each histogram uses.
 priv struct Codes { priv cluster: Vec<u8>, priv codes: Vec<Code> }
 
@@ -466,7 +480,7 @@ priv fn write_context_map(map: [u8], mut w: BitWriter) {
             trial.write(1, if by_age { 1 } else { 0 })
             if copies {
                 write_copy_header(mut trial)
-                write_coded(with_copies(tokens, 0, 1), 2, mut trial)
+                write_coded(with_copies(tokens, 0, 1, std.u64.MAX), 2, mut trial)
             } else {
                 trial.write(1, 0) // no LZ77
                 let histograms = Vec.filled<Histogram>(1, no_counts())

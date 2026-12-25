@@ -10,17 +10,54 @@ priv const CLASS_ENDS: [u32; 6] = [0, 1, 2, 3, 7, 15]
 priv const CLASSES: u64 = 7
 
 /// Writes three colors and any alpha as one sub-image, with a palette when that is smaller. `color` is as
-/// for `write_planes`.
-priv fn write_picture(move planes: Vec<Plane>, color: bool, mut w: BitWriter) {
-    let best = BitWriter.new()
-    let size = std.u64.MAX
-    if find_palette(planes) is .Some(palette) {
-        write_indexed(planes, palette, mut best)
-        size = best.bytes.len()
+/// for `write_planes`, and `limit` as for `write_values`.
+priv fn write_picture(move planes: Vec<Plane>, color: bool, limit: u64, mut w: BitWriter) {
+    let .Some(palette) = find_palette(planes) else {
+        write_planes(move planes, color, limit, mut w)
+        return
     }
-    let direct = BitWriter.new()
-    write_planes(move planes, color, size, mut direct)
-    w.append(if direct.bytes.len() < size { direct } else { best })
+    let best = BitWriter.new()
+    write_indexed(planes, palette, limit, mut best)
+    let size = best.bytes.len()
+    if sampled_size(planes, color) < size.to_f64() {
+        let direct = BitWriter.new()
+        write_planes(move planes, color, std.num.min(size, limit), mut direct)
+        if direct.bytes.len() < size { best = move direct }
+    }
+    w.append(best)
+}
+
+/// Rows per band of a sample, and one in how many bands it takes.
+priv const BAND: u64 = 16
+priv const BAND_STEP: u64 = 8
+
+/// About how many bytes the planes take without a palette or copies, going by some of their rows.
+priv fn sampled_size(planes: Vec<Plane>, color: bool) -> f64 {
+    let (w, h) = (planes[0].w, planes[0].h)
+    let sample: Vec<Plane> = []
+    for p in planes {
+        let px: Vec<i32> = []
+        for y in 0..h {
+            if h >= BAND * BAND_STEP && y / BAND % BAND_STEP != BAND_STEP / 2 { continue }
+            for v in p.px[y * w..(y + 1) * w] { px.push(v) }
+        }
+        sample.push(Plane { w, h: px.len() / w, px: move px })
+    }
+    let share = h.to_f64() / sample[0].h.to_f64()
+    if color { split_color(mut sample) }
+    let steps: Vec<i32> = []
+    for i in 0..ERROR_STEPS.len() {
+        if i % 4 == 0 { steps.push(ERROR_STEPS[i]) }
+    }
+    let contexts: Vec<u32> = []
+    for i in 0..steps.len() + 1 { contexts.push(i.to_u32()) }
+    let bytes: f64 = 0.0
+    for p in sample {
+        let tokens: Vec<u32> = []
+        code_weighted(p, steps, contexts, mut tokens)
+        bytes += size_of(tokens, contexts.len())
+    }
+    bytes * share
 }
 
 /// The colors of a picture, the most common first, or `.None` with one color or too many.
@@ -66,7 +103,7 @@ priv fn class_of(index: u32) -> u64 {
 }
 
 /// Writes the palette as a plane with a row per channel, then the plane of indices into it.
-priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, mut w: BitWriter) {
+priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, limit: u64, mut w: BitWriter) {
     let colors = palette.len()
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
@@ -145,5 +182,5 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, mut w: BitWriter) {
         let top = if i >= width { index[i - width] } else { left }
         tokens.push(word(contexts[class_of(left) * CLASSES + class_of(top)], pack_signed(last_index.to_i32())))
     }
-    write_values(tokens, leaves.to_u64(), std.num.max(width, colors), std.u64.MAX, mut w)
+    write_values(tokens, leaves.to_u64(), std.num.max(width, colors), true, limit, mut w)
 }

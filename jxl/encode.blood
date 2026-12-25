@@ -39,17 +39,37 @@ pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> 
     let alpha = for i in 0..w * h {
         if rgba[i * 4 + 3] != 255 { break true }
     } else { false }
-    let out = encode_as(rgba, w, h, distance, icc, alpha)
-    if distance > 0.0 && has_few_colors(rgba) {
+    let out = encode_as(rgba, w, h, distance, icc, alpha, std.u64.MAX)
+    if distance > 0.0 && has_few_colors(rgba) && !is_smaller(rgba, w, h, distance, alpha) {
         // Screenshots and drawings are often smaller when they are exact.
-        let exact = encode_as(rgba, w, h, 0.0, icc, alpha)
+        let exact = encode_as(rgba, w, h, 0.0, icc, alpha, out.len())
         if exact.len() <= out.len() { return exact }
     }
     out
 }
 
-/// A file with a frame that is exact if `distance` is 0.
-priv fn encode_as(rgba: [u8], w: u64, h: u64, distance: f32, icc: [u8], alpha: bool) -> Vec<u8> {
+/// Rows per band of a sample, and one in how many bands is in it.
+priv const SAMPLE_ROWS: u64 = 64
+priv const SAMPLE_STEP: u64 = 8
+
+/// Whether a large picture is almost sure to take fewer bytes at `distance` than exactly, going by an
+/// eighth of it. On 20 pictures, exact files that were smaller took up to 1.07 times the lossy bytes in the
+/// sample. Only patterns that repeat too far apart for it to see them went past the 1.4 it takes here.
+priv fn is_smaller(rgba: [u8], w: u64, h: u64, distance: f32, alpha: bool) -> bool {
+    if h < EXACT_GROUP || w * h < EXACT_GROUP * EXACT_GROUP { return false }
+    let sample: Vec<u8> = []
+    for y in 0..h {
+        if y / SAMPLE_ROWS % SAMPLE_STEP != SAMPLE_STEP / 2 { continue }
+        for v in rgba[y * w * 4..(y + 1) * w * 4] { sample.push(v) }
+    }
+    let rows = sample.len() / (w * 4)
+    let limit = encode_as(sample, w, rows, distance, [], alpha, std.u64.MAX).len() * 7 / 5
+    encode_as(sample, w, rows, 0.0, [], alpha, limit).len() > limit
+}
+
+/// A file with a frame that is exact if `distance` is 0. An exact one that takes more than `limit` bytes
+/// can be cut short, but not to fewer than that.
+priv fn encode_as(rgba: [u8], w: u64, h: u64, distance: f32, icc: [u8], alpha: bool, limit: u64) -> Vec<u8> {
     let (space, colors) = colors_of(icc, distance == 0.0)
     let out = BitWriter.new()
     write_image_header(w.to_u32(), h.to_u32(), distance > 0.0, alpha, colors, mut out)
@@ -58,7 +78,7 @@ priv fn encode_as(rgba: [u8], w: u64, h: u64, distance: f32, icc: [u8], alpha: b
     if distance > 0.0 {
         encode_lossy(rgba, w, h, distance, space, alpha, mut out)
     } else {
-        encode_lossless(rgba, w, h, alpha, mut out)
+        encode_lossless(rgba, w, h, alpha, limit, mut out)
     }
     out.finish()
 }
@@ -78,7 +98,7 @@ priv fn has_few_colors(rgba: [u8]) -> bool {
 }
 
 /// Appends a frame of exact pixels: one sub-image per group, after sections that stay empty.
-priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWriter) {
+priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, limit: u64, mut out: BitWriter) {
     out.write(1, 0) // frame header with explicit fields
     out.write(2, 0) // regular frame
     out.write(1, 1) // modular
@@ -95,7 +115,7 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
     let sections: Vec<BitWriter> = []
     if w <= EXACT_GROUP && h <= EXACT_GROUP {
         global.write(1, 0) // no shared tree
-        write_picture(group_planes(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), true, mut global)
+        write_picture(group_planes(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), true, limit, mut global)
         sections.push(move global)
     } else {
         // A shared tree of one leaf, which only the empty sub-image refers to.
@@ -110,12 +130,15 @@ priv fn encode_lossless(rgba: [u8], w: u64, h: u64, alpha: bool, mut out: BitWri
         // DC groups, then the AC global section.
         let side = EXACT_GROUP * 8
         for _ in 0..((w + side - 1) / side) * ((h + side - 1) / side) + 1 { sections.push(BitWriter.new()) }
-        for gy in 0..(h + EXACT_GROUP - 1) / EXACT_GROUP {
-            for gx in 0..(w + EXACT_GROUP - 1) / EXACT_GROUP {
-                let s = BitWriter.new()
-                write_picture(group_planes(rgba, w, h, EXACT_GROUP, gx, gy, 0, if alpha { 4 } else { 3 }), true, mut s)
-                sections.push(move s)
-            }
+        let across = (w + EXACT_GROUP - 1) / EXACT_GROUP
+        let left = limit
+        for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) {
+            let s = BitWriter.new()
+            write_picture(group_planes(rgba, w, h, EXACT_GROUP, i % across, i / across, 0, if alpha { 4 } else { 3 }), true, left, mut s)
+            let size = s.bytes.len()
+            sections.push(move s)
+            if size > left { break }
+            left -= size
         }
     }
     write_sections(move sections, mut out)
@@ -148,16 +171,8 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let parts = find_parts(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
-    // Some settings are for the whole image, so every group has to be seen before the first is coded.
-    let contrast = Contrast { all: 0.0, hard: 0.0 }
-    if parts is .None {
-        for i in 0..group_count(plan) {
-            load_group(rgba, w, h, space, parts, plan, i, mut g)
-            add_contrast(g, mut contrast)
-        }
-    }
     // Blur would only hurt the sharp edges of drawn pages.
-    let drawn = is_hard_edged(contrast)
+    let drawn = parts is .None && is_hard_edged(contrast_of(rgba, w, h, space, mut g.px))
     let p = params(distance, parts is .None && !drawn, drawn)
     let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
@@ -168,9 +183,11 @@ priv fn encode_lossy(rgba: [u8], w: u64, h: u64, distance: f32, space: Space, al
     let ac: Vec<Vec<Vec<u32>>> = [[]]
     if grouped && !alpha { ac.push([]) }
     for i in 0..group_count(plan) {
-        load_group(rgba, w, h, space, parts, plan, i, mut g)
+        move_to(plan, i, mut g)
+        if p.blur { load_wide(rgba, w, h, space, mut wide, mut g) } else { load_group(rgba, w, h, space, mut g) }
+        if parts is .Some(found) { found.take_out(i, mut g) }
         measure(mut g, distance)
-        if p.blur { sharpen(rgba, w, h, space, mut wide, mut g) }
+        if p.blur { sharpen(wide, mut g) }
         plan_group(g, weights.inverse, p, mut trial, mut plan)
         code_group(g, weights, orders, p, mut plan, mut ac)
     }

@@ -36,8 +36,8 @@ priv fn write_empty(mut w: BitWriter) {
 }
 
 /// Writes planes of equal size as one sub-image. With `color`, the first three are red, green and
-/// blue, and are stored as differences. `rival` is as for `write_values`.
-priv fn write_planes(move planes: Vec<Plane>, color: bool, rival: u64, mut w: BitWriter) {
+/// blue, and are stored as differences. `limit` is as for `write_values`.
+priv fn write_planes(move planes: Vec<Plane>, color: bool, limit: u64, mut w: BitWriter) {
     w.write(1, 0) // own tree
     w.write(1, 1) // default weights
     if color {
@@ -98,26 +98,26 @@ priv fn write_planes(move planes: Vec<Plane>, color: bool, rival: u64, mut w: Bi
             code_weighted(planes[c], steps, of_plane, mut tokens)
         }
     }
-    write_values(tokens, leaves.to_u64(), planes[0].w, if is_repetitive(tokens) { rival } else { 0 }, mut w)
+    write_values(tokens, leaves.to_u64(), planes[0].w, is_repetitive(tokens), limit, mut w)
 }
 
-/// Writes the values of a sub-image after their codes. If they take fewer than `rival` bytes, tries
-/// to make them smaller still, with copies in place of runs that repeat earlier ones.
-priv fn write_values(tokens: Vec<u32>, contexts: u64, width: u64, rival: u64, mut w: BitWriter) {
-    let plain = BitWriter.new()
-    plain.write(1, 0) // no LZ77
-    write_coded(tokens, contexts, mut plain)
-    if plain.bytes.len() < rival {
-        let copied = BitWriter.new()
-        write_copy_header(mut copied)
-        write_coded(with_copies(tokens, width, contexts), contexts + 1, mut copied)
-        if copied.bytes.len() < plain.bytes.len() { plain = move copied }
+/// Writes the values of a sub-image after their codes. With `repeats`, puts copies in place of runs that
+/// repeat earlier ones if that is smaller. More than `limit` bytes needn't be as few as possible.
+priv fn write_values(tokens: Vec<u32>, contexts: u64, width: u64, repeats: bool, limit: u64, mut w: BitWriter) {
+    if repeats {
+        let copied = with_copies(tokens, width, contexts, limit)
+        if size_of(copied, contexts + 1) < size_of(tokens, contexts) {
+            write_copy_header(mut w)
+            write_coded(copied, contexts + 1, mut w)
+            return
+        }
     }
-    w.append(plain)
+    w.write(1, 0) // no LZ77
+    write_coded(tokens, contexts, mut w)
 }
 
-/// Whether two in three values equal the one before. Photos stay under that: copies would make them
-/// up to 2% smaller, but the search takes several times as long as everything else.
+/// Whether two in three values equal the one before. Photos stay under that. Copies made none of 16
+/// photos smaller, and the search takes several times as long as everything else.
 priv fn is_repetitive(tokens: Vec<u32>) -> bool {
     let equal: u64 = 0
     for i in 1..tokens.len() {

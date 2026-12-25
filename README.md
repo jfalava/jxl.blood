@@ -144,11 +144,14 @@ exactly if that is smaller, and then it has no such preview.
   worst.
 - The same quality number gives sharp drawings fewer bytes than in `cjxl`, and less detail. Blue rings on
   black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
-- Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors take longer, because
-  the encoder also tries to store them exactly: 3.3 s for a page of 2600x2200 pixels.
+- Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors can take longer,
+  because the encoder also tries to store them exactly. A 2600x2200 page of text takes 1.0 s at quality 90
+  and 1.7 s at 95. Above about a megapixel it first tries an eighth of the picture, and skips the exact file
+  if that looks much larger. Patterns that repeat hundreds of rows apart can fool it at low quality.
 - Lossless screenshots land close to lossless WebP. Of 11 screenshots and pages of text, 9 came out smaller.
   They ranged from 47% smaller to 10% larger.
-- Lossless photos skip the search for repeats. It would save up to 2% and take five times as long.
+- Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
+  smaller.
 - The decoder fails with `Unsupported` on previews, CMYK, the HDR curves PQ and HLG, premultiplied
   transparency, any extra channel but transparency, floating point, and more than 16 bits.
 - It also refuses lossy files with added noise, splines, blocks above 64x64, a picture stored at a
