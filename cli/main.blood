@@ -2,6 +2,9 @@ namespace bjxl
 
 priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jpg OUTPUT.jxl repack, which keeps the whole JPEG file, metadata too\n       bjxl INPUT.jxl OUTPUT.png\n       bjxl INPUT.jxl OUTPUT.jpg, if INPUT.jxl was made from a JPEG file without loss"
 
+/// How many pixels all frames of an animation can have together.
+priv const MOST_PIXELS: u64 = 1 << 32
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let a = std.os.args()
     if a.len() < 2 || a.len() > 4 { return complain(USAGE, 2) }
@@ -26,10 +29,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 std.sys.Fs.write(a[1], original)?
                 return 0
             }
-            std.sys.Fs.write(a[1], jxl.convert.to_png(file)?)?
+            std.sys.Fs.write(a[1], jxl.convert.to_png(file, MOST_PIXELS)?)?
             return 0
         }
-        let out = jxl.convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()))?
+        let out = jxl.convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()), MOST_PIXELS)?
         std.sys.Fs.write(a[1], out)?
         0
     } catch {
@@ -41,7 +44,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         jxl.Error.BadDistance => complain(USAGE, 2),
         jxl.DecodeError.Malformed | jxl.DecodeError.TooLarge => complain("bjxl: can't decode ${a[0]}", 1),
         image.Error.Malformed | image.Error.Unsupported => complain("bjxl: can't decode ${a[0]}", 1),
-        image.Error.PixelLimit { .. } => complain("bjxl: can't decode ${a[0]}", 1),
+        image.Error.PixelLimit { .. } => complain("bjxl: ${a[0]} has too many pixels, or too many for so small a file", 1),
     }
 }
 

@@ -98,6 +98,9 @@ pub struct Frames {
     priv means: [Vec<f32>; 4],
     /// How many pictures there were so far, and how many other frames since the last one.
     priv count: (u64, u64),
+    /// How many pixels it drew for them, and how many the whole file can take.
+    priv drawn: u64,
+    priv most: u64,
     priv done: bool,
     /// Whether the file can end before its last frame does.
     priv partial: bool,
@@ -128,12 +131,14 @@ priv fn start_frames(file: [u8], max_pixels: u64, partial: bool) -> Frames fails
         inks = inks_of(icc)
         icc = []
     }
+    let area = header.width * header.height
+    let most = std.num.min(SMALL_DRAWN + area * MOST_LAYERS + file.len() * DRAWN_PER_BYTE, MOST_DRAWN)
     let loops = if header.clock is .Some(clock) { clock.loops } else { 1 }
     Frames {
         width, height, icc, loops, header, max_pixels, colors, inks, r,
         stored: [Content.empty(), Content.empty(), Content.empty(), Content.empty()],
         pictures: [Canvas.empty(), Canvas.empty(), Canvas.empty(), Canvas.empty()],
-        means: [[], [], [], []], count: (0, 0), done: false, partial,
+        means: [[], [], [], []], count: (0, 0), drawn: 0, most, done: false, partial,
     }
 }
 
@@ -161,11 +166,9 @@ pub fn Frames.next16(mut f: Frames) -> Option<Shown16> fails { DecodeError } {
 /// The pixels of the next frame to show, and for how many milliseconds.
 priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails { DecodeError } {
     if f.done { return .None }
-    let drawn: u64 = 0
-    let most = std.num.min(SMALL_DRAWN + f.header.width * f.header.height * MOST_LAYERS, MOST_DRAWN)
-    while drawn < most {
+    check_work(mut f)?
+    loop {
         let frame = read_frame_header(f.header, f.max_pixels, mut f.r)?
-        drawn += FRAME_COST + std.num.max(frame.shown.0 * frame.shown.1, f.header.width * f.header.height)
         let ends = frame.role is .Picture && (frame.last || frame.ticks > 0)
         f.count = if ends { (f.count.0 + 1, 0) } else { (f.count.0, f.count.1 + 1) }
         let level: u64 = if frame.role is .Means(n) { n } else { 0 }
@@ -227,7 +230,6 @@ priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails 
             },
         }
     }
-    fail .Unsupported
 }
 
 /// The top left `w` by `h` means of each color. Means are always as many as for the whole picture, also when the
@@ -242,6 +244,36 @@ priv fn corner(means: [f32], across: u64, w: u64, h: u64) -> Vec<f32> fails { De
     out
 }
 
+/// Fails if all that goes into the next picture would take too long, before drawing any of it. Reads only where
+/// the frames start.
+priv fn check_work(mut f: Frames) fails { DecodeError } {
+    let (at, pending, held) = (f.r.at, f.r.pending, f.r.held)
+    let area = f.header.width * f.header.height
+    f.most += area * LAYERS_SHOWN
+    loop {
+        // What is damaged, or not there yet, only matters once the frames before it are drawn.
+        let .Some((cost, ends)) = next_cost(f.header, f.max_pixels, mut f.r) else { break }
+        f.drawn += cost
+        if f.drawn > f.most { fail .Unsupported }
+        if ends { break }
+    }
+    f.r.at = at
+    f.r.pending = pending
+    f.r.held = held
+}
+
+/// What the next frame counts for, and whether it is the last of a picture.
+priv fn next_cost(header: Header, max_pixels: u64, mut r: BitReader) -> Option<(u64, bool)> {
+    try {
+        let frame = read_frame_header(header, max_pixels, mut r)?
+        let _ = read_sections(section_count(frame), false, mut r)?
+        let area = frame.shown.0 * frame.shown.1
+        // Going on top of others takes as long as the whole picture.
+        if frame.role is .Picture { area = std.num.max(area, header.width * header.height) }
+        .Some((FRAME_COST + area, frame.role is .Picture && (frame.last || frame.ticks > 0)))
+    } catch { DecodeError.Malformed | DecodeError.Unsupported | DecodeError.TooLarge => .None }
+}
+
 /// Makes the groups that start at `gaps` fully clear.
 priv fn clear<T: Sample + Copy>(gaps: Vec<(u64, u64)>, side: u64, w: u64, h: u64, mut rgba: Vec<T>) {
     for (x0, y0) in gaps {
@@ -251,12 +283,15 @@ priv fn clear<T: Sample + Copy>(gaps: Vec<(u64, u64)>, side: u64, w: u64, h: u64
     }
 }
 
-/// How many pixels the frames that make up one picture can have in all before the last one, and what each
-/// counts for besides. Smaller pictures can have fewer: some, and so many times their own. The limits are for
-/// files that would only take time.
+/// How many pixels all frames of a file can have: some, so many times the picture's own, and more for each byte,
+/// but only up to the first number. The limits are for files that would only take time.
 priv const MOST_DRAWN: u64 = 536_870_912
-priv const SMALL_DRAWN: u64 = 67_108_864
-priv const MOST_LAYERS: u64 = 128
+priv const SMALL_DRAWN: u64 = 33_554_432
+priv const MOST_LAYERS: u64 = 4
+priv const DRAWN_PER_BYTE: u64 = 128
+/// How many times the picture's pixels each shown one adds to that.
+priv const LAYERS_SHOWN: u64 = 2
+/// What each frame counts for besides its pixels.
 priv const FRAME_COST: u64 = 65_536
 
 /// Does all to a frame that comes before its colors become red, green and blue. Leaves it in the size to

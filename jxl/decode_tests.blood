@@ -237,3 +237,35 @@ test "JPEG files come back byte for byte" {
         if encode_jpeg(damaged, 10_000) is .Some(other) { assert decode_jpeg(other, 10_000)? == .Some(damaged.clone()) }
     }
 }
+
+/// An animation of 16 by 16 pixels where each picture has `below` more frames under it.
+priv fn piled(shown: u64, below: u64) -> Vec<u8> {
+    let px = Vec.filled<u8>(16 * 16 * 4, 255)
+    let out = BitWriter.new()
+    let (_, colors) = looks([], .None, 0.0, false)
+    write_image_header(16, 16, false, false, false, colors, .Some(0), mut out)
+    out.align()
+    for n in 0..shown * (below + 1) {
+        let ends = n % (below + 1) == below
+        let turn = Turn { ticks: if ends { 10 } else { 0 }, last: n + 1 == shown * (below + 1), area: .None, added: false }
+        encode_lossless<u8>(px, 16, 16, false, std.u64.MAX, .Some(turn), mut out)
+        out.align()
+    }
+    out.bytes.clone()
+}
+
+test "files that would take too long are refused" {
+    assert decode(piled(1, 400), 256)?.rgba[0] == 255
+    assert refusal(piled(1, 700), 256) is .Some(.Unsupported)
+    // The frames of all pictures count together.
+    let all = frames(piled(4, 200), 256)?
+    let seen = 0u64
+    let refused = try {
+        while all.next()? is .Some(_) { seen += 1 }
+        false
+    } catch {
+        DecodeError.Unsupported => true,
+        DecodeError.Malformed | DecodeError.TooLarge => false,
+    }
+    assert refused && seen > 0 && seen < 4
+}

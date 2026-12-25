@@ -20,7 +20,7 @@ test "an animation is the same after PNG" {
     for clear in [false, true] {
         let file = moving_square(clear)?
         assert jxl.count_frames(file, 1200)? == 4
-        assert convert(to_png(file)?, 0, 0.0)? == file
+        assert convert(to_png(file, 1_000_000)?, 0, 0.0, 1_000_000)? == file
     }
 }
 
@@ -32,7 +32,7 @@ test "GIF frames go where they belong" {
     file.append_copy(b"\x2c\0\0\0\0\x03\0\x01\0\0\x02\x02\x84\x0b\0")
     file.append_copy(b"\x21\xf9\x04\x08\x05\0\0\0\x2c\x01\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0")
     file.append_copy(b"\x21\xf9\x04\x04\x06\0\0\0\x2c\x02\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b")
-    let all = jxl.frames(convert(file, 0, 0.0)?, 3)?
+    let all = jxl.frames(convert(file, 0, 0.0, 1_000_000)?, 3)?
     assert all.loops == 3
     let (red, blue, none): ([u8; 4], [u8; 4], [u8; 4]) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0])
     for (colors, time) in [([red, red, red], 100.0f64), ([red, blue, red], 50.0), ([red, none, blue], 60.0)] {
@@ -42,11 +42,11 @@ test "GIF frames go where they belong" {
     }
     assert all.next()? is .None
     // What is whole of a file that ends too early.
-    assert jxl.count_frames(convert(file[..file.len() - 9], 0, 0.0)?, 3)? == 2
+    assert jxl.count_frames(convert(file[..file.len() - 9], 0, 0.0, 1_000_000)?, 3)? == 2
 }
 
 test "damaged animations fail instead of trapping" {
-    let good = to_png(moving_square(true)?)?
+    let good = to_png(moving_square(true)?, 1_000_000)?
     let seed: u64 = 88_172_645_463_325_252
     for round in 0..1500u64 {
         seed ^= seed << 13
@@ -56,9 +56,23 @@ test "damaged animations fail instead of trapping" {
         // Most often in what comes before the pixels of the first frame.
         file[33 + (seed >> 20) % (if round % 4 == 0 { file.len() - 33 } else { 70 })] ^= 1u8 << (seed % 8).to_u8()
         if round % 9 == 0 { file.truncate((seed >> 9) % file.len()) }
-        let _ = try { movie(file, image.Caps { max_pixels: 100_000 })? is .Some(_) } catch {
+        let _ = try { movie(file, 100_000)? is .Some(_) } catch {
             image.Error.Malformed | image.Error.Unsupported => false,
             image.Error.PixelLimit { .. } => false,
         }
+    }
+}
+
+test "a small file can't have many large frames" {
+    // Frames of 4000 by 4000, which end before their pixels.
+    for (count, most, fits) in [(4u64, 1u64 << 32, true), (5, 1 << 32, false), (4, 60_000_000, false), (3, 60_000_000, true)] {
+        let file = b"GIF89a\xa0\x0f\xa0\x0f\0\0\0".to_vec()
+        for _ in 0..count { file.append_copy(b"\x2c\0\0\0\0\xa0\x0f\xa0\x0f\0\x02\0") }
+        file.push(0x3b)
+        let found = try { movie(file, most)? is .Some(_) } catch {
+            image.Error.Malformed | image.Error.Unsupported => { fail image.Error.Malformed }
+            image.Error.PixelLimit { .. } => false,
+        }
+        assert found == fits
     }
 }

@@ -2,26 +2,31 @@ namespace jxl.convert
 
 /// Turns a JPEG XL file that [[jxl.decode]] can read into a PNG file with the same color profile. It has
 /// 16 bits per sample if the pictures that went into the file had more than 8. An animation becomes an
-/// animated PNG file.
-pub fn to_png(file: [u8]) -> Vec<u8> fails { jxl.DecodeError, image.Error } {
-    let info = jxl.probe(file, image.MAX_RASTER_PIXELS)?
-    if info.animated && jxl.count_frames(file, image.MAX_RASTER_PIXELS)? > 1 { return moving_png(file, info.bits > 8)? }
+/// animated PNG file, and then `max_pixels` counts all its frames together. One can have up to 67 million.
+pub fn to_png(file: [u8], max_pixels: u64) -> Vec<u8> fails { jxl.DecodeError, image.Error } {
+    let most = std.num.min(max_pixels, image.MAX_RASTER_PIXELS)
+    let info = jxl.probe(file, most)?
+    let count = if info.animated { jxl.count_frames(file, most)? } else { 1 }
+    if count > 1 {
+        if info.width.to_u64() * info.height.to_u64() * count.to_u64() > max_pixels { fail jxl.DecodeError.TooLarge }
+        return moving_png(file, count, info.bits > 8)?
+    }
     if info.bits > 8 {
-        let picture = jxl.decode16(file, image.MAX_RASTER_PIXELS)?
+        let picture = jxl.decode16(file, most)?
         return with_colors(deep_png(picture.rgba, picture.width, picture.height), picture.icc)
     }
-    let picture = jxl.decode(file, image.MAX_RASTER_PIXELS)?
+    let picture = jxl.decode(file, most)?
     let png = image.png_encode(image.Image { w: picture.width, h: picture.height, pixels: picture.rgba })?
     with_colors(move png, picture.icc)
 }
 
 /// An animated PNG file with all frames in full, and with alpha, as later ones could need it.
-priv fn moving_png(file: [u8], deep: bool) -> Vec<u8> fails { jxl.DecodeError } {
+priv fn moving_png(file: [u8], count: u32, deep: bool) -> Vec<u8> fails { jxl.DecodeError } {
     let all = jxl.frames(file, image.MAX_RASTER_PIXELS)?
     let (w, h) = (all.width, all.height)
     let out = png_start(w, h, true, deep)
     let control: Vec<u8> = []
-    push_u32(jxl.count_frames(file, image.MAX_RASTER_PIXELS)?, mut control)
+    push_u32(count, mut control)
     push_u32(all.loops, mut control)
     add_chunk(b"acTL", control, mut out)
     // Frames and the pixels of all but the first are counted together.

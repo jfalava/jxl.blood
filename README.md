@@ -54,6 +54,9 @@ const file = encode(module, data, width, height, { quality: 90 });
 Each [release](https://github.com/jfalava/jxl.blood/releases) has the built `jxl.wasm`, and the `convert.mjs`
 that goes with it.
 
+For files you don't trust, pass `maxPixels` to `convert`, the most pixels the image can have, or all frames of an
+animation together. A 1 megapixel animation frame takes about a quarter of a second natively, and more in WebAssembly.
+
 `decode` shows the result in browsers that can't read JPEG XL. In Chromium, a 6 megapixel photo takes
 about 1 s at quality 90, so call it in a worker.
 
@@ -176,7 +179,7 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl
 }
 ```
 
-`jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance)`.
+`jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance, max_pixels)`.
 
 ```sh
 blood pkg add github:jfalava/jxl.blood@v0.20.0 --path convert --name jxl.convert
@@ -206,8 +209,9 @@ exactly if that is smaller, and then it has no such preview.
 - Lossless 16-bit photos take about as much as from `cjxl`: 0 to 2% less over 4 of them.
 - Animated GIF, PNG and WebP files stay animated, with 8 bits per sample. Frames that ask for up to 10 ms get 100,
   as in browsers. Every frame is drawn in full first, so many large frames take long:
-  about 4 s per 16 megapixels. All frames together can draw 268 megapixels, and 256 more pixels per byte of
-  the file, up to 4,295 megapixels.
+  about 4 s per 16 megapixels. All frames together can draw 67 megapixels, and 256 more pixels per byte of
+  the file, up to `maxPixels`. Files with more are refused before any frame is decoded. That includes long
+  recordings of a nearly blank screen that redraw all of it in every frame.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.
@@ -240,9 +244,11 @@ exactly if that is smaller, and then it has no such preview.
   file. Over 116 files they were 0.2% larger in all, and under 2 KB about 100 bytes larger each. Metadata
   isn't compressed, which `cjxl` does, so files with a lot of it gain less. Every result is restored once before
   it is returned. JPEG files with four inks, 12 bits or arithmetic coding can't be repacked.
-- The layers of a picture, or of one frame of an animation, can have 67 million pixels in all and
-  128 times the picture's size, up to 537 million. Each counts as at least the whole picture. A file made to
-  reach that keeps the decoder busy for 17 s with a picture of 1 megapixel, and up to a minute with a larger one. Repeated parts and splines have limits of their own, far above what real files need.
+- The layers of a JPEG XL file can have 34 million pixels in all, plus 4 times the picture's size and 128 per byte
+  of the file, up to 537 million. Each shown frame adds twice the picture's size, and each layer counts as at
+  least the whole picture. Files with more are refused before those layers are drawn. A small file made to stay just
+  below that takes 4 s with a picture of 1 megapixel, and 13 s with 16. Repeated parts and splines have limits of
+  their own, far above what real files need.
 - Decoded samples have 8 or 16 bits, and get rounded if the file has more. Gray becomes RGB.
 
 ## Test

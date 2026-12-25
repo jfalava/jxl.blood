@@ -3,6 +3,7 @@ const CONVERT_FAILURES = {
   "-1": "the input isn't an image this module can decode",
   "-2": "the image can't be encoded",
   "-3": "the result is larger than maxBytes",
+  "-4": "the image or its frames have more than maxPixels pixels, or too many for so small a file",
 };
 
 /** Statuses `jxl_encode` returns instead of a length. */
@@ -46,15 +47,16 @@ function checked(status, failures) {
  *
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
- * @param {{ quality?: number, maxSide?: number, maxBytes?: number }} [options] `maxSide` 0 keeps
- *   the size. Raise `maxBytes`, the most a result can take, for lossless images above about 30
- *   megapixels.
- * @returns {Uint8Array}
+ * @param {{ quality?: number, maxSide?: number, maxPixels?: number, maxBytes?: number }} [options]
+ *   `maxSide` 0 keeps the size. `maxPixels` is how many pixels the file can have, counting all frames of an
+ *   animation. Lower it for files you don't trust, as time grows with it. Raise `maxBytes`, the most a result
+ *   can take, for lossless images above about 30 megapixels.
+ * @returns {Uint8Array<ArrayBuffer>}
  */
-export function convert(module, file, { quality = 90, maxSide = 0, maxBytes = 32 * 1024 * 1024 } = {}) {
+export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 256 * 1024 * 1024, maxBytes = 32 * 1024 * 1024 } = {}) {
   const { wasm, alloc, input } = start(module, file);
   const output = alloc(maxBytes);
-  const size = checked(wasm.jxl_convert(input, file.length, maxSide, quality, output, maxBytes), CONVERT_FAILURES);
+  const size = checked(wasm.jxl_convert(input, file.length, maxSide, quality, maxPixels, output, maxBytes), CONVERT_FAILURES);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 
@@ -67,7 +69,7 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxBytes = 32
  * @param {number} width
  * @param {number} height
  * @param {{ quality?: number, maxBytes?: number }} [options] As for `convert`.
- * @returns {Uint8Array}
+ * @returns {Uint8Array<ArrayBuffer>}
  */
 export function encode(module, rgba, width, height, { quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
   const { wasm, alloc, input } = start(module, new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength));
@@ -89,7 +91,7 @@ export function encode(module, rgba, width, height, { quality = 90, maxBytes = 3
  * @param {number} height
  * @param {{ loops?: number, quality?: number, maxBytes?: number }} [options] `loops` is how many times to
  *   play them, or 0 for no end. The rest is as for `convert`.
- * @returns {Uint8Array}
+ * @returns {Uint8Array<ArrayBuffer>}
  */
 export function encodeFrames(module, frames, width, height, { loops = 0, quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
   const size = width * height * 4;
@@ -116,11 +118,12 @@ export function encodeFrames(module, frames, width, height, { loops = 0, quality
  * With `bits` 16, `rgba` is a `Uint16Array` where 65,535 is white. `sourceBits` tells whether that shows
  * more: it is how many bits each sample had before it was encoded.
  *
+ * @template {8 | 16} [B=8]
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
- * @param {{ maxPixels?: number, bits?: 8 | 16 }} [options] Decoding takes 20 to 40 bytes of memory per
+ * @param {{ maxPixels?: number, bits?: B }} [options] Decoding takes 20 to 40 bytes of memory per
  *   pixel, and up to about 100 if the file has layers or is an animation.
- * @returns {{ width: number, height: number, rgba: Uint8ClampedArray | Uint16Array, icc: Uint8Array, animated: boolean, sourceBits: number }}
+ * @returns {{ width: number, height: number, rgba: B extends 16 ? Uint16Array<ArrayBuffer> : Uint8ClampedArray<ArrayBuffer>, icc: Uint8Array<ArrayBuffer>, animated: boolean, sourceBits: number }}
  */
 export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
   const { wasm, alloc, input } = start(module, file);
@@ -150,7 +153,7 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } 
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} bytes The first bytes of the file.
  * @param {{ maxPixels?: number }} [options] As for `decode`.
- * @returns {{ width: number, height: number, rgba: Uint8ClampedArray, icc: Uint8Array } | null}
+ * @returns {{ width: number, height: number, rgba: Uint8ClampedArray<ArrayBuffer>, icc: Uint8Array<ArrayBuffer> } | null}
  */
 export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {}) {
   const { wasm, alloc, input } = start(module, bytes);
@@ -173,7 +176,7 @@ export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {})
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
  * @param {{ maxPixels?: number }} [options] As for `decode`.
- * @returns {Uint8Array | null}
+ * @returns {Uint8Array<ArrayBuffer> | null}
  */
 export function encodeJpeg(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
   return repacked(module, "jxl_encode_jpeg", file, maxPixels, file.length + 4096);
@@ -186,7 +189,7 @@ export function encodeJpeg(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) 
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
  * @param {{ maxPixels?: number }} [options] As for `decode`.
- * @returns {Uint8Array | null}
+ * @returns {Uint8Array<ArrayBuffer> | null}
  */
 export function decodeJpeg(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
   // Nearly always enough, as JPEG files are about a quarter larger.
@@ -208,11 +211,12 @@ function repacked(module, name, file, maxPixels, room) {
  *
  * Play the frames `loops` times, or forever if that is 0. The rest is as for `decode`.
  *
+ * @template {8 | 16} [B=8]
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
- * @param {{ maxPixels?: number, bits?: 8 | 16 }} [options] The most pixels of all frames together. Each
+ * @param {{ maxPixels?: number, bits?: B }} [options] The most pixels of all frames together. Each
  *   takes 4 bytes of memory here and 4 in the result, or 8 and 8 with `bits` 16.
- * @returns {{ width: number, height: number, icc: Uint8Array, loops: number, frames: { rgba: Uint8ClampedArray | Uint16Array, milliseconds: number }[] }}
+ * @returns {{ width: number, height: number, icc: Uint8Array<ArrayBuffer>, loops: number, frames: { rgba: B extends 16 ? Uint16Array<ArrayBuffer> : Uint8ClampedArray<ArrayBuffer>, milliseconds: number }[] }}
  */
 export function decodeFrames(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
   const { wasm, alloc, input } = start(module, file);

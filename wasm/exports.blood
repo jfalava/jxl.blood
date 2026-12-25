@@ -1,15 +1,16 @@
 namespace jxl.wasm
 
 /// `jxl.convert.convert` for JavaScript. Returns the number of bytes written to `out`, or
-/// -1 when the input can't be decoded, -2 when it can't be encoded, -3 when `out` is too small.
+/// -1 when the input can't be decoded, -2 when it can't be encoded, -3 when `out` is too small, -4 when it has
+/// more than `max_pixels` pixels, or too many for its size.
 @export("jxl_convert")
-pub fn c_convert(file: [u8], max_side: u32, quality: f32, mut out: [u8]) -> i32 {
+pub fn c_convert(file: [u8], max_side: u32, quality: f32, max_pixels: u32, mut out: [u8]) -> i32 {
     let bytes = try {
-        jxl.convert.convert(file, max_side, jxl.distance_for_quality(quality))?
+        jxl.convert.convert(file, max_side, jxl.distance_for_quality(quality), max_pixels.to_u64())?
     } catch {
         jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
         image.Error.Malformed | image.Error.Unsupported => return -1,
-        image.Error.PixelLimit { .. } => return -1,
+        image.Error.PixelLimit { .. } => return -4,
     }
     if bytes.len() > out.len() { return -3 }
     for i in 0..bytes.len() { out[i] = bytes[i] }

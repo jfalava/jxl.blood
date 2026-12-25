@@ -1001,6 +1001,23 @@ for (const [name, w, h, base64] of [
   }
 }
 
+// Files that would take too long have to fail at once. This one has five GIF frames of 4000x4000, without pixels.
+{
+  const frame = Buffer.from("2c00000000a00fa00f00020000", "hex").subarray(0, 12);
+  const bomb = Buffer.concat([Buffer.from("474946383961a00fa00f000000", "hex"), ...Array(5).fill(frame), Buffer.from(";")]);
+  const still = picture(64, 48).file;
+  for (const [name, file, options] of [["a small file with large frames", bomb, {}], ["an image above maxPixels", still, { maxPixels: 64 * 48 - 1 }]]) {
+    let message = "converted";
+    try {
+      convert(module, file, options);
+    } catch (error) {
+      message = error.message;
+    }
+    check(name, !/maxPixels/.test(message) && message);
+  }
+  check("an image of maxPixels", convert(module, still, { maxPixels: 64 * 48 }).length === 0 && "nothing");
+}
+
 rmSync(dir, { recursive: true });
 console.log(`${checks - failures} of ${checks} passed`);
 process.exitCode = failures ? 1 : 0;

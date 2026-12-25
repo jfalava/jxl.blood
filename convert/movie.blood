@@ -12,6 +12,8 @@ priv struct Scene {
     priv still: Vec<u8>,
     priv x: u64,
     priv y: u64,
+    priv w: u64,
+    priv h: u64,
     priv milliseconds: f64,
     /// Whether what is below shows through, or gets replaced.
     priv over: bool,
@@ -26,8 +28,9 @@ priv struct Movie {
     priv scenes: Vec<Scene>,
 }
 
-/// The frames of a file, or `.None` if it has less than two.
-priv fn movie(file: [u8], caps: image.Caps) -> Option<Movie> fails { image.Error } {
+/// The frames of a file, or `.None` if it has less than two. Fails before decoding any if they have more than
+/// `max_pixels` pixels in all, or too many for the size of the file.
+priv fn movie(file: [u8], max_pixels: u64) -> Option<Movie> fails { image.Error } {
     let out: Option<Movie> = if starts(file, 0, b"GIF8") {
         gif_movie(file)
     } else if starts(file, 0, b"\x89PNG\r\n\x1a\n") {
@@ -35,9 +38,22 @@ priv fn movie(file: [u8], caps: image.Caps) -> Option<Movie> fails { image.Error
     } else if starts(file, 0, b"RIFF") && starts(file, 8, b"WEBPVP8X") { webp_movie(file)? } else { .None }
     let .Some(m) = out else { return .None }
     if m.scenes.len() < 2 { return .None }
-    if m.w.to_u64() * m.h.to_u64() > caps.max_pixels { fail .PixelLimit { w: m.w, h: m.h } }
+    let canvas = m.w.to_u64() * m.h.to_u64()
+    if canvas > image.MAX_RASTER_PIXELS { fail .PixelLimit { w: m.w, h: m.h } }
+    let (drawn, most) = (0u64, std.num.min(MOVIE_DRAWN + file.len() * DRAWN_PER_BYTE, max_pixels))
+    for scene in m.scenes {
+        drawn += scene.w * scene.h + canvas / CANVAS_SHARE
+        if drawn > most { fail .PixelLimit { w: m.w, h: m.h } }
+    }
     .Some(m)
 }
+
+/// How many pixels all frames together can draw, and how many more for each byte of the file, so that a small file
+/// can't take long. Flat frames of 1920x1080 take about 10 KB each, or a byte per 200 pixels.
+priv const MOVIE_DRAWN: u64 = image.MAX_RASTER_PIXELS
+priv const DRAWN_PER_BYTE: u64 = 256
+/// How many pixels of the whole picture take as long as drawing one, in each frame.
+priv const CANVAS_SHARE: u64 = 32
 
 /// Gives each frame of a GIF file the file's first bytes. A file that ends too early has the frames before that.
 priv fn gif_movie(file: [u8]) -> Option<Movie> {
@@ -72,7 +88,7 @@ priv fn gif_movie(file: [u8]) -> Option<Movie> {
         still.push(0x3b)
         let how = if control.len() > 0 { control[3] >> 2 & 7 } else { 0 }
         out.scenes.push(Scene {
-            still: move still, x, y, over: true, after: if how == 2 { .Clear } else if how == 3 { .Undo } else { .Keep },
+            still: move still, x, y, w: number(file, start + 5, 2, false).to_u64(), h: number(file, start + 7, 2, false).to_u64(), over: true, after: if how == 2 { .Clear } else if how == 3 { .Undo } else { .Keep },
             milliseconds: if control.len() > 0 { number(control, 4, 2, false).to_f64() * 10.0 } else { 0.0 },
         })
         control = file[0..0]
@@ -140,7 +156,7 @@ priv fn png_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
                 packed = []
                 let below = number(about, 22, 2, true).to_f64()
                 out.scenes.push(Scene {
-                    still: move still, x, y, over: about[25] == 1,
+                    still: move still, x, y, w: scene_w.to_u64(), h: scene_h.to_u64(), over: about[25] == 1,
                     milliseconds: number(about, 20, 2, true).to_f64() * 1000.0 / (if below == 0.0 { 100.0 } else { below }),
                     after: if about[24] == 1 || about[24] == 2 && out.scenes.len() == 0 { .Clear } else if about[24] == 2 { .Undo } else { .Keep },
                 })
@@ -177,7 +193,7 @@ priv fn webp_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
             }
             still.append_copy(data[16..].to_vec())
             out.scenes.push(Scene {
-                still: move still, x, y, milliseconds: number(data, 12, 3, false).to_f64(), over: data[15] & 2 == 0,
+                still: move still, x, y, w: scene_w.to_u64(), h: scene_h.to_u64(), milliseconds: number(data, 12, 3, false).to_f64(), over: data[15] & 2 == 0,
                 after: if data[15] & 1 == 1 { .Clear } else { .Keep },
             })
         }
@@ -207,7 +223,7 @@ priv fn projector(m: Movie) -> Projector {
 }
 
 /// Draws the next frame of `m` onto the canvas, and returns how long to show it. `.None` after the last one.
-priv fn project(m: Movie, caps: image.Caps, mut p: Projector) -> Option<f64> fails { image.Error } {
+priv fn project(m: Movie, mut p: Projector) -> Option<f64> fails { image.Error } {
     if p.place == m.scenes.len() { return .None }
     if p.place > 0 {
         let last = m.scenes[p.place - 1]
@@ -216,7 +232,9 @@ priv fn project(m: Movie, caps: image.Caps, mut p: Projector) -> Option<f64> fai
     }
     let scene = m.scenes[p.place]
     if scene.after == .Undo { p.below = p.canvas.pixels.clone() }
-    let part = image.decode(scene.still, caps)?
+    let part = image.decode(scene.still, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?
+    // The pixels of a WebP frame have a size of their own.
+    if part.w.to_u64() != scene.w || part.h.to_u64() != scene.h { fail .Malformed }
     // Frames of GIF files can stick out.
     let (left, top) = (std.num.min(scene.x, m.w.to_u64()), std.num.min(scene.y, m.h.to_u64()))
     p.last = (left, top, std.num.min(part.w.to_u64(), m.w.to_u64() - left), std.num.min(part.h.to_u64(), m.h.to_u64() - top))
@@ -251,25 +269,14 @@ priv fn over(below: [u8; 4], above: [u8; 4]) -> [u8; 4] {
     out
 }
 
-/// The most pixels that all frames together can draw in a file of `size` bytes, so that a small file can't take
-/// long. Flat frames of 1920x1080 take about 10 KB each, or a byte per 200 pixels.
-priv fn most_drawn(size: u64) -> u64 { std.num.min(MOVIE_DRAWN + size * 256, 1 << 32) }
-
-priv const MOVIE_DRAWN: u64 = 1 << 28
-/// How many pixels of the whole picture take as long as drawing one, in each frame.
-priv const CANVAS_SHARE: u64 = 32
-
-priv fn convert_movie(file: [u8], m: Movie, caps: image.Caps, max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
+priv fn convert_movie(file: [u8], m: Movie, max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
     let turned = orientation(file)
     let long = std.num.max(m.w, m.h)
     let (w, h) = if max_side != 0 && long > max_side { (fit(m.w, max_side, long), fit(m.h, max_side, long)) } else { (m.w, m.h) }
     // Whether anything is ever clear has to be known before the first frame is encoded.
     let clear = false
-    let total: u64 = 0
     let scout = projector(m)
-    while project(m, caps, mut scout)? is .Some(_) {
-        total += scout.last.2 * scout.last.3 + m.w.to_u64() * m.h.to_u64() / CANVAS_SHARE
-        if total > most_drawn(file.len()) { fail .PixelLimit { w: m.w, h: m.h } }
+    while project(m, mut scout)? is .Some(_) {
         let px = scout.canvas.pixels
         if !clear {
             clear = for i in 0..px.len() / 4 {
@@ -282,7 +289,7 @@ priv fn convert_movie(file: [u8], m: Movie, caps: image.Caps, max_side: u32, dis
     out.meaning = meaning(file)
     let p = projector(m)
     loop {
-        let .Some(milliseconds) = project(m, caps, mut p)? else { break }
+        let .Some(milliseconds) = project(m, mut p)? else { break }
         let picture = image.Image { w: m.w, h: m.h, pixels: p.canvas.pixels.clone() }
         if w != m.w || h != m.h { picture = image.resample(picture, w, h, .Lanczos)? }
         out.add(upright(move picture, turned).pixels, milliseconds)?
