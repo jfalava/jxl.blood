@@ -2,7 +2,7 @@
 /// and back. No I/O, no host calls.
 Package {
     name: "jxl"
-    version: "0.13.0"
+    version: "0.14.0"
     src: "."
     caps: []
 }
