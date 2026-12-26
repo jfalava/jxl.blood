@@ -1,6 +1,6 @@
 # @jfalava/jxl
 
-A JPEG XL encoder and decoder in one WebAssembly module of 0.8 MB after gzip, without dependencies. It runs in browsers,
+A JPEG XL encoder and decoder in one WebAssembly module of 0.9 MB after gzip, without dependencies. It runs in browsers,
 workers, Node and Bun, on one thread, so it needs no `SharedArrayBuffer`. It is written in
 [Blood](https://blood-lang.org), which is pre-alpha, and so is this.
 

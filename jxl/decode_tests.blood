@@ -287,3 +287,24 @@ test "files that would take too long are refused" {
         assert refused && seen > 0 && seen < 4
     }
 }
+
+/// Encodes and decodes on one thread. That this has no `needs` shows that callers can do without `Tasks`.
+priv fn both_ways_on_one_thread(px: [u8], w: u64, h: u64, distance: f32) -> (Vec<u8>, Vec<u8>) fails { Error, DecodeError } {
+    provide { std.tasks.Tasks.Deterministic } {
+        let file = encode(px, w.to_u32(), h.to_u32(), distance, b"")?
+        let back = decode(file, w * h)?.rgba
+        (file, back)
+    }
+}
+
+test "one thread and many make the same files and pixels" {
+    // Several groups in both directions: 1024x1024 for the lossless file, and 256x256 for the others.
+    for (w, h, distance) in [(1100u64, 1030u64, 0.0f32), (600, 530, 1.0)] {
+        let px = sample(w, h, 0)
+        let (file, back) = both_ways_on_one_thread(px, w, h, distance)?
+        provide { std.tasks.PoolTasks } {
+            assert encode(px, w.to_u32(), h.to_u32(), distance, b"")? == file
+            assert decode(file, w * h)?.rgba == back
+        }
+    }
+}

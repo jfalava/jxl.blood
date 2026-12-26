@@ -114,13 +114,19 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 
 ## Use from Blood
 
-`jxl` encodes pixels you already have. It has no dependencies and needs no capabilities. Your program decides
-whether it uses threads: functions that encode or decode need `std.tasks.Tasks`, and `std.tasks.PoolTasks` gives them
-all cores. That takes the capability `.Scheduler`. Files and pixels are the same with any number of threads.
+`jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
+
+Functions that encode or decode have `needs { std.tasks.Tasks }`, and you choose what gives them that. For one thread,
+use `std.tasks.Tasks.Deterministic`. It takes no capability, so your own functions don't have to need anything:
 
 ```blood
-let file = provide { std.tasks.PoolTasks } { save(rgba, width, height)? }
+fn load_simply(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } {
+    provide { std.tasks.Tasks.Deterministic } { jxl.decode(file, 50_000_000)? }
+}
 ```
+
+For all cores, use `std.tasks.PoolTasks` in the same place, which takes the capability `.Scheduler`. Files and pixels
+are the same either way.
 
 ```sh
 blood pkg add github:jfalava/jxl.blood@v0.29.0 --path jxl
