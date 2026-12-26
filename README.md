@@ -272,7 +272,7 @@ frame of an animation has one, with transparency or without.
 - Repacked JPEG files come out about as large as from `cjxl`, which is a fifth smaller than the JPEG
   file. Over 381 files they were 0.3% larger in all, and under 2 KB about 100 bytes larger each. Every result
   is restored once before it is returned. The format has no place for JPEG files with four inks, 12 bits or
-  arithmetic coding, so those can't be repacked.
+  arithmetic coding, so those can't be repacked. Files that hold a part of the picture twice are refused, as by `cjxl`.
 - The layers of a JPEG XL file can have 34 million pixels in all, plus 4 times the picture's size and 128 per byte
   of the file, up to 537 million. Each shown frame adds twice the picture's size, and each layer counts as at
   least the whole picture. Files with more are refused before those layers are drawn. A small file made to stay just

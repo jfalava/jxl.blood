@@ -251,6 +251,24 @@ test "JPEG files come back byte for byte" {
             damaged[i] ^= 1u8 << (i % 8).to_u8()
             if encode_jpeg(damaged, 10_000) is .Some(other) { assert decode_jpeg(other, 10_000)? == .Some(damaged.clone()) }
         }
+
+        // One of its scans twice, which only takes time.
+        let scan = b"\xff\xda\x00\x08\x01\x01\x00\x01\x05\x02\xcc\xc5\x21\x4c\xc4\xc5\x31\x4c"
+        let at = for i in 0..file.len() { if has(file, i, scan) { break i } } else { file.len() }
+        let twice = file[..at].to_vec()
+        twice.append_copy(scan.to_vec())
+        twice.append_copy(file[at..].to_vec())
+        assert encode_jpeg(twice, 24 * 16) is .None
+        let parsed = read_jpeg(file, 24 * 16)?
+        assert write_jpeg(parsed.rest, parsed.grid, parsed.blocks)? == file
+        parsed.rest.markers[parsed.rest.markers.len() - 1] = 0xda
+        parsed.rest.markers.push(0xd9)
+        parsed.rest.scans.push(parsed.rest.scans[1].clone())
+        let restored = try { write_jpeg(parsed.rest, parsed.grid, parsed.blocks)?.len() > 0 } catch {
+            DecodeError.Malformed => false,
+            DecodeError.Unsupported | DecodeError.TooLarge => true,
+        }
+        assert !restored
     }
 }
 

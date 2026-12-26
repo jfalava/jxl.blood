@@ -119,7 +119,8 @@ priv fn read_jpeg(file: [u8], max_pixels: u64) -> Parsed fails { DecodeError } {
     let others: Vec<Vec<u16>> = [[], [], [], []]
     let filling: Vec<u8> = []
     let channels = [1u64, 0, 2]
-    let progressive = false
+    let (progressive, coded) = (false, 0u64)
+    let seen = [[0u32; 64]; 3]
     let at: u64 = 2
     while o.markers.len() == 0 || o.markers[o.markers.len() - 1] != 0xd9 {
         if o.markers.len() > 16_000 { fail .Unsupported }
@@ -198,7 +199,8 @@ priv fn read_jpeg(file: [u8], max_pixels: u64) -> Parsed fails { DecodeError } {
                 s.parts.push((c, codes >> 4, codes & 15))
             }
             if s.first > s.last || s.last > 63 || s.low > 10 { fail .Malformed }
-            read_blocks_of(file, mut at, grid, channels, progressive, o.restart, firsts, others, mut s, mut blocks, mut filling)?
+            note_scan(s, progressive, mut seen)?
+            read_blocks_of(file, mut at, grid, channels, progressive, o.restart, firsts, others, mut coded, mut s, mut blocks, mut filling)?
             o.scans.push(move s)
         }
     }
@@ -345,8 +347,8 @@ priv fn ScanReader.finish(mut r: ScanReader, mut at: u64, mut filling: Vec<u8>) 
     used == r.bytes.len()
 }
 
-/// Reads the coefficients of a scan that starts at `at`. Undoes [[write_scan]].
-priv fn read_blocks_of(file: [u8], mut at: u64, grid: Grid, channels: [u64; 3], progressive: bool, restart: u64, firsts: Vec<Vec<u16>>, others: Vec<Vec<u16>>, mut s: Scan, mut blocks: Coefficients, mut filling: Vec<u8>) fails { DecodeError } {
+/// Reads the coefficients of a scan that starts at `at`. Undoes [[write_scan]], and counts blocks as that does.
+priv fn read_blocks_of(file: [u8], mut at: u64, grid: Grid, channels: [u64; 3], progressive: bool, restart: u64, firsts: Vec<Vec<u16>>, others: Vec<Vec<u16>>, mut coded: u64, mut s: Scan, mut blocks: Coefficients, mut filling: Vec<u8>) fails { DecodeError } {
     let single = s.parts.len() == 1
     let (wide, high) = if single { per_unit(grid, channels[s.parts[0].0]) } else { (1u64, 1u64) }
     let across = count_for(grid.width * wide, grid.unit.0)
@@ -370,6 +372,8 @@ priv fn read_blocks_of(file: [u8], mut at: u64, grid: Grid, channels: [u64; 3], 
         }
         for (c, code, slot) in s.parts {
             let (per_row, rows) = if single { (1u64, 1u64) } else { per_unit(grid, channels[c]) }
+            coded += per_row * rows
+            if coded > MOST_CODED { fail .TooLarge }
             for i in 0..per_row * rows {
                 let x = unit % across * per_row + i % per_row
                 let y = unit / across * rows + i / per_row

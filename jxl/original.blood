@@ -422,6 +422,7 @@ priv fn write_jpeg(o: Original, grid: Grid, blocks: Coefficients) -> Vec<u8> fai
     let w = ScanWriter { out: [0xff, 0xd8], pending: 0, used: 0, ended: 0, slot: 0, late: [] }
     let (app, comment, gap, table, code, scan) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     let (progressive, restart, filled, coded) = (false, 0u64, 0u64, 0u64)
+    let seen = [[0u32; 64]; 3]
     for m in o.markers {
         if m == 0xff {
             w.out.append_copy(o.between[gap])
@@ -495,6 +496,7 @@ priv fn write_jpeg(o: Original, grid: Grid, blocks: Coefficients) -> Vec<u8> fai
                 w.out.push(s.first.to_u8())
                 w.out.push(s.last.to_u8())
                 w.out.push((s.high << 4 | s.low).to_u8())
+                note_scan(s, progressive, mut seen)?
                 write_scan(o, s, grid, blocks, channels, progressive, restart, firsts, others, mut coded, mut filled, mut w)?
             },
             0xdb => {
@@ -544,6 +546,20 @@ priv fn letters_of(c: LetterCode) -> Letters fails { DecodeError } {
         code <<= 1
     }
     out
+}
+
+/// Notes in `seen` which bits of which coefficients a scan has, for each component. Fails if an earlier one had some of
+/// them or lower ones, as libjxl does. Without this, a small file could go through its picture thousands of times.
+priv fn note_scan(s: Scan, progressive: bool, mut seen: [[u32; 64]; 3]) fails { DecodeError } {
+    let (first, last, low) = if progressive { (s.first, s.last, s.low.to_u32()) } else { (0u64, 63u64, 0u32) }
+    if first > last { fail .Malformed }
+    let bits = if progressive && s.high > 0 { 1u32 << low } else { 0xffffu32 << low }
+    for (c, _, _) in s.parts {
+        for k in first..last + 1 {
+            if seen[c][k] & (bits | (1u32 << low) - 1) != 0 { fail .Malformed }
+            seen[c][k] |= bits
+        }
+    }
 }
 
 /// Writes the coefficients of a scan. `coded` counts blocks, and `filled` the used bits of `filling`.
