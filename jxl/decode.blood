@@ -164,7 +164,7 @@ pub fn Frames.next16(mut f: Frames) -> Option<Shown16> needs { std.tasks.Tasks }
 }
 
 /// The pixels of the next frame to show, and for how many milliseconds.
-priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> needs { std.tasks.Tasks } fails { DecodeError } {
+priv fn next_as<T: Sample + Copy + std.Storable>(mut f: Frames) -> Option<(Vec<T>, f64)> needs { std.tasks.Tasks } fails { DecodeError } {
     if f.done { return .None }
     check_work(mut f)?
     loop {
@@ -384,7 +384,7 @@ impl Sample for u16 {
 priv const DRAWN_ROWS: u64 = 64
 
 /// Turns a frame that is the whole picture into samples.
-priv fn draw_whole<T: Sample + Copy>(header: Header, frame: Frame, colors: Option<Unspace>, content: Content) -> Vec<T> needs { std.tasks.Tasks } {
+priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, colors: Option<Unspace>, content: Content) -> Vec<T> needs { std.tasks.Tasks } {
     let (w, h) = (header.width, header.height)
     let rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
     let sheet = content.sheet
@@ -472,7 +472,7 @@ priv const XYB_SCALES: [f32; 3] = [22.995788804, 1.183000077, 1.502141333]
 priv const XYB_OFFSETS: [f32; 2] = [0.015386134, 0.27770459]
 
 /// Rounds a finished picture to samples, with all that its channels do to the colors.
-priv fn samples_of<T: Sample + Copy>(header: Header, colors: Option<Unspace>, inks: Option<Inks>, picture: Canvas) -> Vec<T> needs { std.tasks.Tasks } {
+priv fn samples_of<T: Sample + Copy + std.Storable>(header: Header, colors: Option<Unspace>, inks: Option<Inks>, picture: Canvas) -> Vec<T> needs { std.tasks.Tasks } {
     let size = picture.w * picture.h
     let out = Vec.filled<T>(4 * size, Sample.of<T>(1.0))
     let plain = is_whole(header)

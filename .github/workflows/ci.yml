@@ -19,8 +19,8 @@ jobs:
     timeout-minutes: 15
     env:
       # Keep in step with `toolchain` in workspace.blood.
-      BLOOD_VERSION: 0.0.23
-      BLOOD_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+      BLOOD_VERSION: 0.0.24
+      BLOOD_SHA256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
