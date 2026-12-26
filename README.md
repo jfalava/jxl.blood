@@ -34,6 +34,7 @@ out/bjxl photo.jxl photo.png          # back to PNG, with 16 bits if the source 
 out/bjxl moving.gif moving.jxl        # animations stay animated, also on the way back to PNG
 out/bjxl photo.jpg packed.jxl repack  # about a fifth smaller without loss, metadata included
 out/bjxl packed.jxl photo.jpg         # and back to the same file, also if cjxl made packed.jxl
+out/bjxl photo.jxl                    # tells its size, bits per sample, color profile and frames
 ```
 
 ```js
@@ -56,6 +57,8 @@ goes with it, and both as an npm package, `@jfalava/jxl`. [Its README](wasm/READ
 
 For files you don't trust, pass `maxPixels` to `convert`, the most pixels the image can have, or all frames of an
 animation together. A 1 megapixel animation frame takes about a quarter of a second natively, and more in WebAssembly.
+
+`probe` tells the size of a JPEG XL picture from the first bytes of a file, without decoding it.
 
 `decode` shows the result in browsers that can't read JPEG XL. In Chromium, a 6 megapixel photo takes
 about 1 s at quality 90, so call it in a worker.

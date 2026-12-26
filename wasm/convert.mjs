@@ -118,6 +118,22 @@ export function encodeFrames(module, frames, width, height, { loops = 0, quality
 }
 
 /**
+ * Reads the size of a JPEG XL picture without decoding it, to make room for it or to refuse it early. The first bytes
+ * of a file are enough: up to 100 or so, and those of its color profile. Throws if there are too few.
+ *
+ * `sourceBits` is how many bits each sample had before it was encoded.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Uint8Array} file
+ * @returns {{ width: number, height: number, animated: boolean, sourceBits: number }}
+ */
+export function probe(module, file) {
+  const { wasm, alloc, input } = start(module, file);
+  const { width, height, animated, sourceBits } = measure(wasm, alloc, input, file.length, limited(Infinity));
+  return { width, height, animated, sourceBits };
+}
+
+/**
  * Decodes a JPEG XL file. Of an animation, this is the first frame.
  *
  * `rgba` fits `new ImageData(rgba, width, height)`. It holds colors as the profile in `icc` means
@@ -136,7 +152,7 @@ export function encodeFrames(module, frames, width, height, { loops = 0, quality
 export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
   maxPixels = limited(maxPixels);
   const { wasm, alloc, input } = start(module, file);
-  const { width, height, profile, profileSize, animated, sourceBits } = probe(wasm, alloc, input, file.length, maxPixels);
+  const { width, height, profile, profileSize, animated, sourceBits } = measure(wasm, alloc, input, file.length, maxPixels);
   const Samples = samplesOf(bits);
   const size = width * height * 4;
   const output = alloc(size * Samples.BYTES_PER_ELEMENT);
@@ -168,7 +184,7 @@ export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {})
   maxPixels = limited(maxPixels);
   const { wasm, alloc, input } = start(module, bytes);
   if (wasm.jxl_probe(input, bytes.length, maxPixels, alloc(20), 5) === -1) return null;
-  const { width, height, profile, profileSize } = probe(wasm, alloc, input, bytes.length, maxPixels);
+  const { width, height, profile, profileSize } = measure(wasm, alloc, input, bytes.length, maxPixels);
   const size = width * height * 4;
   const output = alloc(size);
   const kept = wasm.jxl_decode_part(input, bytes.length, maxPixels, output, size, profile, profileSize);
@@ -231,7 +247,7 @@ function repacked(module, name, file, maxPixels, room) {
 export function decodeFrames(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
   maxPixels = limited(maxPixels);
   const { wasm, alloc, input } = start(module, file);
-  const { width, height, profile, profileSize } = probe(wasm, alloc, input, file.length, maxPixels);
+  const { width, height, profile, profileSize } = measure(wasm, alloc, input, file.length, maxPixels);
   const count = checked(wasm.jxl_count_frames(input, file.length, maxPixels), DECODE_FAILURES);
   if (width * height * count > maxPixels) checked(-3, DECODE_FAILURES);
   const size = width * height * 4;
@@ -264,7 +280,7 @@ function samplesOf(bits) {
 }
 
 /** The size of the picture, room for its profile, and whether it is an animation. */
-function probe(wasm, alloc, input, length, maxPixels) {
+function measure(wasm, alloc, input, length, maxPixels) {
   const info = alloc(20);
   checked(wasm.jxl_probe(input, length, maxPixels, info, 5), DECODE_FAILURES);
   const [width, height, profileSize, animated, sourceBits] = new Uint32Array(wasm.memory.buffer, info, 5);

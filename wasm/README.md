@@ -32,6 +32,7 @@ writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality:
 | `encode` | Pixels to JPEG XL, with 8 or 16 bits per sample |
 | `encodeFrames` | Frames to an animation |
 | `convert` | A JPEG, PNG, WebP, GIF, BMP, QOI or PPM file to JPEG XL |
+| `probe` | The size of a JPEG XL picture, from the first bytes of a file |
 | `decode` | JPEG XL to pixels |
 | `decodePart` | The same for a file that is still loading |
 | `decodeFrames` | All frames of an animation |

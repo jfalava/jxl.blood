@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames, encodeJpeg } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames, encodeJpeg, probe } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -930,6 +930,13 @@ for (const [name, w, h, base64] of [
 
   const first = decodeInWasm(module, file);
   check("its first frame in wasm", !(first.animated && Buffer.from(frames[0].rgba).equals(Buffer.from(first.rgba))) && "isn't what decode returns");
+  const about = (bytes) => Object.values(probe(module, bytes)).join(" ");
+  check("what is in an animation", about(file) !== "24 16 true 8" && about(file));
+  const large = convert(module, picture(600, 40, { clear: true }).file);
+  check("what the first bytes tell", about(large.subarray(0, 100)) !== "600 40 false 8" && about(large.subarray(0, 100)));
+  writeFileSync(join(dir, "a.jxl"), file);
+  const said = spawnSync(process.argv[3], [join(dir, "a.jxl")], { encoding: "utf8" });
+  check("what bjxl tells about it", !said.stdout.endsWith("a.jxl: 24x16, 8 bits per sample, sRGB, 5 frames\n") && (said.stderr || said.stdout));
   let message = "decoded";
   try {
     decodeFrames(module, file, { maxPixels: 24 * 16 * 5 - 1 });

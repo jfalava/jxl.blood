@@ -1,14 +1,18 @@
 namespace bjxl
 
-priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jpg OUTPUT.jxl repack, which keeps the whole JPEG file, metadata too\n       bjxl INPUT.jxl OUTPUT.png\n       bjxl INPUT.jxl OUTPUT.jpg, if INPUT.jxl was made from a JPEG file without loss"
+priv const USAGE: str = "usage: bjxl INPUT OUTPUT.jxl [QUALITY 0-100, default 90] [MAX_SIDE, default 0: keep size]\n       bjxl INPUT.jpg OUTPUT.jxl repack, which keeps the whole JPEG file, metadata too\n       bjxl INPUT.jxl OUTPUT.png\n       bjxl INPUT.jxl OUTPUT.jpg, if INPUT.jxl was made from a JPEG file without loss\n       bjxl INPUT.jxl, which tells what is in it"
 
 /// How many pixels all frames of an animation can have together.
 priv const MOST_PIXELS: u64 = 1 << 32
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let a = std.os.args()
-    if a.len() < 2 || a.len() > 4 { return complain(USAGE, 2) }
+    if a.len() < 1 || a.len() > 4 { return complain(USAGE, 2) }
     try {
+        if a.len() == 1 {
+            std.sys.Stdio.write_out(describe(a[0], std.sys.Fs.read(a[0])?)?)?
+            return 0
+        }
         if a.len() == 3 && a[2] == "repack" {
             let .Some(packed) = provide { std.tasks.PoolTasks } { jxl.encode_jpeg(std.sys.Fs.read(a[0])?, image.MAX_RASTER_PIXELS) } else {
                 return complain("bjxl: ${a[0]} isn't a JPEG file, or not one that can be repacked", 1)
@@ -46,6 +50,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         image.Error.Malformed | image.Error.Unsupported => complain("bjxl: can't decode ${a[0]}", 1),
         image.Error.PixelLimit { .. } => complain("bjxl: ${a[0]} has too many pixels, or too many for so small a file", 1),
     }
+}
+
+/// A line with the size of a JPEG XL file's picture and what its samples are.
+priv fn describe(name: str, file: [u8]) -> str fails { jxl.DecodeError } {
+    let info = jxl.probe(file, MOST_PIXELS)?
+    let colors = if info.icc.len() == 0 { "sRGB" } else { "a color profile of ${info.icc.len()} bytes" }
+    let frames = if info.animated { ", ${jxl.count_frames(file, MOST_PIXELS)?} frames" } else { "" }
+    "$name: ${info.width}x${info.height}, ${info.bits} bits per sample, $colors$frames\n"
 }
 
 /// Whether this starts like a JPEG XL file, bare or in a container.
