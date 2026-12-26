@@ -1190,6 +1190,26 @@ for (const [name, w, h, base64] of [
   }
 }
 
+// The module would take the first three for quality 0, without a word.
+{
+  const rgba = new Uint8Array(4 * 4 * 4).fill(255);
+  for (const [name, run] of Object.entries({
+    convert: (quality) => convert(module, picture(8, 8).file, { quality }),
+    encode: (quality) => encode(module, rgba, 4, 4, { quality }),
+    encodeFrames: (quality) => encodeFrames(module, [{ rgba, milliseconds: 100 }], 4, 4, { quality }),
+  })) {
+    for (const [quality, fits] of [[NaN, false], [null, false], ["high", false], [-1, false], [101, false], [0, true], [100, true]]) {
+      let message = "";
+      try {
+        run(quality);
+      } catch (error) {
+        message = error.message;
+      }
+      check(`${name} with quality ${quality}`, fits ? message : !/quality must be/.test(message) && (message || "took it"));
+    }
+  }
+}
+
 // Files the module's decoder has to refuse, and why.
 {
   const good = convert(module, picture(64, 48).file);

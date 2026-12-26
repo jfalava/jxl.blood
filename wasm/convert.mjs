@@ -41,6 +41,12 @@ function limited(maxPixels) {
   return Math.max(0, Math.min(maxPixels, 2 ** 32 - 1));
 }
 
+/** Returns `quality`, or throws if the module would silently take it for another one, as it does NaN and null for 0. */
+function rated(quality) {
+  if (typeof quality !== "number" || !(quality >= 0 && quality <= 100)) throw new RangeError("jxl: quality must be a number from 0 to 100");
+  return quality;
+}
+
 /** Returns `status`, or throws what it means if it is below 0. */
 function checked(status, failures) {
   if (status < 0) throw new Error(`jxl: ${failures[status]}`);
@@ -53,15 +59,15 @@ function checked(status, failures) {
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
  * @param {{ quality?: number, maxSide?: number, maxPixels?: number, maxBytes?: number }} [options]
- *   `maxSide` 0 keeps the size. `maxPixels` is how many pixels the file can have, counting all frames of an
- *   animation. Lower it for files you don't trust, as time grows with it. Raise `maxBytes`, the most a result
- *   can take, for lossless images above about 30 megapixels.
+ *   `quality` goes from 0 to 100, which keeps every pixel exact. `maxSide` 0 keeps the size. `maxPixels` is how
+ *   many pixels the file can have, counting all frames of an animation. Lower it for files you don't trust, as time
+ *   grows with it. Raise `maxBytes`, the most a result can take, for lossless images above about 30 megapixels.
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 256 * 1024 * 1024, maxBytes = 32 * 1024 * 1024 } = {}) {
   const { wasm, alloc, input } = start(module, file);
   const output = alloc(maxBytes);
-  const size = checked(wasm.jxl_convert(input, file.length, maxSide, quality, limited(maxPixels), output, maxBytes), CONVERT_FAILURES);
+  const size = checked(wasm.jxl_convert(input, file.length, maxSide, rated(quality), limited(maxPixels), output, maxBytes), CONVERT_FAILURES);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 
@@ -80,7 +86,7 @@ export function encode(module, rgba, width, height, { quality = 90, maxBytes = 3
   const { wasm, alloc, input } = start(module, new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength));
   const run = rgba instanceof Uint16Array ? wasm.jxl_encode16 : wasm.jxl_encode;
   const output = alloc(maxBytes);
-  const size = checked(run(input, rgba.length, width, height, quality, output, maxBytes), ENCODE_FAILURES);
+  const size = checked(run(input, rgba.length, width, height, rated(quality), output, maxBytes), ENCODE_FAILURES);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 
@@ -111,7 +117,7 @@ export function encodeFrames(module, frames, width, height, { loops = 0, quality
   const output = alloc(maxBytes);
   new Float64Array(wasm.memory.buffer, times, frames.length).set(frames.map(({ milliseconds }) => milliseconds));
   const length = checked(
-    run(input, pixels.length, width, height, times, frames.length, loops, quality, output, maxBytes),
+    run(input, pixels.length, width, height, times, frames.length, loops, rated(quality), output, maxBytes),
     ENCODE_FAILURES,
   );
   return new Uint8Array(wasm.memory.buffer, output, length).slice();
