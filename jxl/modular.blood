@@ -204,9 +204,9 @@ priv fn is_flat(p: Plane) -> bool {
 priv fn mix_colors(mix: u64, mut planes: Vec<Plane>) {
     if mix == 0 { return }
     let (kind, order) = (mix % 7, mix / 7)
-    let a = planes[order % 3].px.clone()
-    let b = planes[(order + 1 + order / 3) % 3].px.clone()
-    let c = planes[(order + 2 - order / 3) % 3].px.clone()
+    let a = std.mem.replace<Vec<i32>>(mut planes[order % 3].px, [])
+    let b = std.mem.replace<Vec<i32>>(mut planes[(order + 1 + order / 3) % 3].px, [])
+    let c = std.mem.replace<Vec<i32>>(mut planes[(order + 2 - order / 3) % 3].px, [])
     for i in 0..a.len() {
         if kind == 6 {
             let co = a[i] - c[i]

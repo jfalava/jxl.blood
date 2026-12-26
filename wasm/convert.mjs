@@ -164,12 +164,12 @@ export async function encodeTiles(module, rgba, width, height, workers) {
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 
-/** The instance that encoded the last tile, by module. New ones would take 200 MB each until they are collected. */
+/** The instance that encoded the last tile, by module. New ones would take 100 MB each until they are collected. */
 const kept = new WeakMap();
 
 /**
  * Encodes a tile that `encodeTiles` passed on. Call it in a worker, with the same `module` each time: it keeps up to
- * about 200 MB of memory for the next tile, until the worker ends.
+ * about 120 MB of memory for the next tile, until the worker ends.
  *
  * @param {WebAssembly.Module} module
  * @param {Tile} tile

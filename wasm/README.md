@@ -58,7 +58,7 @@ for (const worker of workers) worker.terminate();
 ```
 
 With four workers, three photos of 2268x1512 pixels took 1.2 to 2.1 s, where `encode` took 4.5 to 6.3 s. More workers
-only help with larger pictures: with eight, one of 5000x3333 took 3.2 s instead of 19 s. Each takes up to about 200 MB
+only help with larger pictures: with eight, one of 5000x3333 took 3.2 s instead of 19 s. Each takes up to about 120 MB
 of memory, so start fewer on phones.
 
 In Node, workers from `node:worker_threads` have no `onmessage`. There, the script starts with

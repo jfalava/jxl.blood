@@ -121,7 +121,9 @@ priv fn take_samples(set: Set, weighed: Vec<Weighed>, size: u64) -> Samples {
         }
     }
     for p in 0..values.len() {
-        let limits = limits_of(values[p])
+        // Gone after this, as they take four times as much as what is packed.
+        let own = std.mem.replace<Vec<i32>>(mut values[p], [])
+        let limits = limits_of(own)
         let (word, shift) = place_of(p)
         if word == s.packed.len() { s.packed.push(Vec.filled<u64>(s.count, 0)) }
         // Limits that are close together are quicker to look up.
@@ -129,7 +131,7 @@ priv fn take_samples(set: Set, weighed: Vec<Weighed>, size: u64) -> Samples {
         let (low, high) = if limits.len() > 0 { (limits[0], limits[limits.len() - 1]) } else { (0i32, 0i32) }
         if high.to_i64() - low.to_i64() < TABLED { for v in low..high + 1 { table.push(bin_of(limits, v).to_u8()) } }
         for i in 0..s.count {
-            let v = values[p][i]
+            let v = own[i]
             let bin = if v > high { limits.len() } else if v <= low { 0 } else if table.len() > 0 { table[(v - low).to_u64()].to_u64() } else { bin_of(limits, v) }
             s.packed[word][i] |= bin << shift
         }
@@ -212,8 +214,9 @@ priv fn verbatim(symbol: u64) -> u64 { if symbol < 16 { 0 } else { symbol / 4 - 
 /// nothing for few samples.
 priv struct Bud { priv from: u64, priv to: u64, priv cut: Cut, priv counts: Vec<u32> }
 
-/// Leaves with this many samples keep their counts. Those of the larger half then follow from the smaller one's.
-priv const COUNTED: u64 = 4096
+/// Leaves with this many samples keep their counts, which take up to 2 MB each. Those of the larger half then follow
+/// from the smaller one's.
+priv const COUNTED: u64 = 16_384
 
 /// A tree for channels that `s` has samples of, out of `values` values.
 priv fn grow(move s: Samples, values: u64) -> Vec<Node> {
@@ -421,10 +424,11 @@ priv fn write_learned(move planes: Vec<Plane>, copied: u64, limit: u64, mut w: B
     let set = Set { channels: [], palettes: 0, bits: 0, changes: [], tuning: USUAL_TUNING }
     let weighed: Vec<Weighed> = []
     let (size, widest) = (0u64, 0u64)
-    for p in planes {
+    for p in mut planes {
         size += p.px.len()
         widest = std.num.max(widest, p.w)
-        let c = Channel { w: p.w, h: p.h, across: 0, down: 0, px: p.px.clone() }
+        // Moved, as a copy of all pixels would be a sixth of the memory that this takes.
+        let c = Channel { w: p.w, h: p.h, across: 0, down: 0, px: std.mem.replace<Vec<i32>>(mut p.px, []) }
         weighed.push(weigh(c.px, c.w))
         set.channels.push(move c)
     }
@@ -442,7 +446,7 @@ priv fn write_learned(move planes: Vec<Plane>, copied: u64, limit: u64, mut w: B
     write_tree(tree, mut w)
     let tokens = Vec.with_capacity<u32>(size)
     let places = Vec.with_capacity<u16>(size)
-    for c in 0..planes.len() { code_channel(set, c, weighed[c], nodes, mut tokens, mut places) }
+    for c in 0..set.channels.len() { code_channel(set, c, weighed[c], nodes, mut tokens, mut places) }
     let histograms = Vec.filled<Histogram>(leaves, no_counts())
     for i in 0..tokens.len() {
         let leaf = places[i].to_u64()
