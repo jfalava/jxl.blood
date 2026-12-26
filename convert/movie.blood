@@ -41,7 +41,7 @@ priv fn movie(file: [u8], max_pixels: u64) -> Option<Movie> fails { image.Error 
     let .Some(m) = out else { return .None }
     if m.scenes.len() < 2 { return .None }
     let canvas = m.w.to_u64() * m.h.to_u64()
-    if canvas > image.MAX_RASTER_PIXELS { fail .PixelLimit { w: m.w, h: m.h } }
+    if canvas > std.num.min(max_pixels, image.MAX_RASTER_PIXELS) { fail .PixelLimit { w: m.w, h: m.h } }
     let (drawn, most) = (0u64, std.num.min(MOVIE_DRAWN + file.len() * DRAWN_PER_BYTE, max_pixels))
     for scene in m.scenes {
         drawn += scene.w * scene.h + canvas / CANVAS_SHARE
