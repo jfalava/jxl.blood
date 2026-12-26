@@ -43,6 +43,7 @@ jobs:
       - run: blood build bjxl.main -o out/bjxl
       - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
       - run: node wasm/check.mjs out/jxl.wasm out/bjxl
+      - run: node wasm/fuzz.mjs out/jxl.wasm
       # Built with the same compiler, so this doesn't show what a new version of Blood changes.
       - name: No slower than the last release
         run: |

@@ -296,6 +296,9 @@ decoder, natively and in WebAssembly. It also makes files with `cjxl` and decode
 files with layers and an animation. Lossless pixels have to be exact. Lossy ones have to be within 1
 of `djxl`'s.
 
+`node wasm/fuzz.mjs out/jxl.wasm` damages small files in 6,000 ways, and fails if one crashes the module, or takes over
+5 s or 256 MB. Pass a number of runs and a seed for others.
+
 With Valgrind installed, `node cli/speed.mjs OLD_BJXL out/bjxl` compares how many instructions two builds take to
 encode and decode ten pictures. CI runs it against the last release, and fails if one takes over 10% more.
 
