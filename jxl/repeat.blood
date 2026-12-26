@@ -9,9 +9,15 @@ priv const TRIES: u64 = 32
 /// this that are the longest of a symbol.
 priv const SHORT: u64 = 32
 /// Copies above this length are only considered where they start.
-priv const LONG: u32 = 256
+priv const LONG: u64 = 256
 /// How many of the nearest places above and to the left to compare as well.
 priv const NEAR_TRIED: u64 = 8
+/// Bits that hold which of those it is, plus 1.
+priv const NEAR_BITS: u32 = 4
+/// How many tokens ahead what they take is kept for each one. Few copies are longer.
+priv const AHEAD: u64 = 65_536
+/// Tokens between those where what all before them take is kept.
+priv const MARKED: u64 = 4
 
 /// Places near a pixel, as steps left and up. Their distances have codes of their own.
 priv const NEAR: [i8; 240] = [
@@ -25,19 +31,22 @@ priv const NEAR: [i8; 240] = [
     -6, 7, 7, 6, -7, 6, 8, 5, 7, 7, -7, 7, 8, 6, 8, 7,
 ]
 
-/// A copy that could start at some token: its length, or 0, and the code of its distance.
+/// A copy that could start at any token up to where it ends: the code of its distance plus 1, or 0 for none, and the
+/// bits that this code takes, and all tokens up to its end without copies.
 @derive(Copy)
-priv struct Copyable { priv length: u32, priv code: u32 }
+priv struct Run { priv code: u32, priv end: u64, priv price: f64, priv plain: f64 }
 
 /// The tokens with copies in place of whatever is cheaper to copy. `width` is that of the widest
 /// plane, or 0 if they aren't pixels, and distances get the context `contexts`. Stops looking for better
 /// ones when they are sure to take more than `limit` bytes.
 priv fn with_copies(tokens: Vec<u32>, width: u64, contexts: u64, limit: u64) -> Vec<u32> {
-    let (near, far) = find_copies(tokens, width)
+    let copies = find_copies(tokens, width)
     let prices = first_prices(tokens, contexts)
     let out: Vec<u32> = []
     for _ in 0..3 {
-        out = cheapest(tokens, near, far, prices, contexts)
+        // Two of these at once would take more memory than anything else.
+        out = []
+        out = cheapest(tokens, copies, width, prices, contexts)
         // Later rounds save a few percent.
         if size_of(out, contexts + 1) > limit.to_f64() * 1.1 { break }
         prices = prices_of(out, contexts)
@@ -51,16 +60,22 @@ priv fn near_distance(i: u64, width: u64) -> u64 {
     std.num.max(NEAR[2 * i].to_i64() + NEAR[2 * i + 1].to_i64() * width.to_i64(), 1).to_u64()
 }
 
-/// For every token, the longest copy from one of the nearest places, and the longest from any.
-priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyable>) {
+/// How far back the copies of a code start.
+priv fn distance_of(code: u64, width: u64) -> u64 {
+    if width == 0 || code < 120 { near_distance(code, width) } else { code - 119 }
+}
+
+/// For every token, the longest copy from one of the nearest places in the low `NEAR_BITS`, and the longest from any
+/// above them. Both are codes of distances plus 1, or 0 for none, as their lengths follow from that. This and
+/// [[cheapest]] take the most memory of all when they keep more for each token.
+priv fn find_copies(tokens: Vec<u32>, width: u64) -> Vec<u32> {
     let n = tokens.len()
     let distances: Vec<u64> = []
     let codes = Vec.filled<u32>(std.num.max(8 * width + 9, 121), 0)
     for i in 0..120u64 { distances.push(near_distance(i, width)) }
     for back in 0..120u64 { codes[distances[119 - back]] = 120 - back.to_u32() }
 
-    let near = Vec.with_capacity<Copyable>(n)
-    let far = Vec.with_capacity<Copyable>(n)
+    let copies = Vec.with_capacity<u32>(n)
     // Where the copy from each near distance ends, and the longest other one.
     let ends = Vec.filled<u64>(NEAR_TRIED, 0)
     let far_end: u64 = 0
@@ -68,7 +83,7 @@ priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyabl
     let head = Vec.filled<u32>(65_536, 0)
     let previous = Vec.filled<u32>(n, 0)
     for i in 0..n {
-        let best = Copyable { length: 0, code: 0 }
+        let (best, near) = (0u64, 0u32)
         for k in 0..NEAR_TRIED {
             let d = distances[k]
             if d > i { continue }
@@ -77,10 +92,12 @@ priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyabl
                 while e < n && same(tokens[e], tokens[e - d]) { e += 1 }
                 ends[k] = e
             }
-            let length = (ends[k] - i).to_u32()
-            if length > best.length { best = Copyable { length, code: k.to_u32() } }
+            if ends[k] - i > best {
+                best = ends[k] - i
+                near = k.to_u32() + 1
+            }
         }
-        near.push(best)
+        if best < MIN_COPY { near = 0 }
 
         let longest = if far_end > i { far_end - i } else { 0 }
         if i + MIN_COPY <= n {
@@ -90,7 +107,7 @@ priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyabl
             previous[i] = at
             let tries = TRIES
             // Nothing found inside a long copy would beat it.
-            if longest > 256 || best.length > 256 { tries = 0 }
+            if longest > 256 || best > 256 { tries = 0 }
             while at > 0 && tries > 0 {
                 let from = at.to_u64() - 1
                 if i - from > WINDOW { break }
@@ -107,15 +124,14 @@ priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyabl
                 tries -= 1
             }
         }
-        if longest < MIN_COPY {
-            far.push(Copyable { length: 0, code: 0 })
-        } else {
+        let far: u32 = 0
+        if longest >= MIN_COPY {
             let near_code = if far_distance < codes.len() { codes[far_distance] } else { 0 }
-            let code = if near_code > 0 { near_code - 1 } else { far_distance.to_u32() + (if width == 0 { 0 } else { 120 }) - 1 }
-            far.push(Copyable { length: longest.to_u32(), code })
+            far = if near_code > 0 { near_code } else { far_distance.to_u32() + (if width == 0 { 0 } else { 120 }) }
         }
+        copies.push(far << NEAR_BITS | near)
     }
-    (near, far)
+    copies
 }
 
 /// Whether two tokens hold the same value. Their contexts don't matter.
@@ -161,75 +177,121 @@ priv fn price(prices: [f32], context: u64, value: u32) -> f32 {
     prices[context * ALPHABET + c.token.to_u64()] + c.nbits.to_f32()
 }
 
-/// The way through all tokens that takes the fewest bits.
-priv fn cheapest(tokens: [u32], near: [Copyable], far: [Copyable], prices: [f32], contexts: u64) -> Vec<u32> {
+/// Bits that a token takes by itself.
+@inline(always)
+priv fn price_of(prices: [f32], token: u32) -> f64 { price(prices, (token >> 24).to_u64(), token & 0xff_ffff).to_f64() }
+
+/// The copy with this code plus 1 that starts at `i`. `marks` is as in [[cheapest]].
+priv fn run_from(tokens: [u32], i: u64, code: u32, width: u64, prices: [f32], contexts: u64, marks: [f64]) -> Run {
+    if code == 0 { return Run { code, end: 0, price: 0.0, plain: 0.0 } }
+    let back = distance_of(code.to_u64() - 1, width)
+    let end = i
+    while end < tokens.len() && same(tokens[end], tokens[end - back]) { end += 1 }
+    let plain = marks[end / MARKED]
+    for t in tokens[end / MARKED * MARKED..end] { plain += price_of(prices, t) }
+    Run { code, end, price: price(prices, contexts, code - 1).to_f64(), plain }
+}
+
+/// The way through all tokens that takes the fewest bits. `copies` is what [[find_copies]] returned.
+priv fn cheapest(tokens: [u32], copies: [u32], width: u64, prices: [f32], contexts: u64) -> Vec<u32> {
     let n = tokens.len()
-    // Bits of the first `i` tokens without copies, and of short copies in each context.
-    let plain = Vec.with_capacity<f64>(n + 1)
-    let sum: f64 = 0.0
-    plain.push(sum)
-    for t in tokens {
-        sum += price(prices, (t >> 24).to_u64(), t & 0xff_ffff).to_f64()
-        plain.push(sum)
+    // Bits of all tokens before one in `MARKED` without copies, and of short copies in each context.
+    let marks = Vec.with_capacity<f64>(n / MARKED + 1)
+    let (sum, one) = (0.0f64, 0.0f64)
+    marks.push(sum)
+    for i in 0..n {
+        // Most tokens equal the last one here.
+        if i == 0 || tokens[i] != tokens[i - 1] { one = price_of(prices, tokens[i]) }
+        sum += one
+        if (i + 1) % MARKED == 0 { marks.push(sum) }
     }
     let short = Vec.with_capacity<f64>(contexts * SHORT)
     for c in 0..contexts {
         for j in 0..SHORT { short.push(price(prices, c, COPY + j.to_u32()).to_f64()) }
     }
 
-    // What the first `i` tokens take, and the last step there: a copy, or a single token.
-    let total = Vec.filled<f64>(n + 1, std.f64.MAX)
-    let steps = Vec.filled<Copyable>(n + 1, Copyable { length: 1, code: 0 })
+    // What the tokens before each of the next ones take, by the low bits of its number, and before those further on
+    // where a copy ends, of which there are few at a time.
+    let ahead = std.num.min(1u64 << ceil_log2(n + 1), AHEAD)
+    let total = Vec.filled<f64>(ahead, std.f64.MAX)
+    let later = Map.new<u64, f64>()
+    // The last step to each token: 0 for a single one, or twice the length of a copy, plus 1 if it is a far one.
+    let steps = Vec.filled<u32>(n + 1, 0)
     total[0] = 0.0
+    let none = Run { code: 0, end: 0, price: 0.0, plain: 0.0 }
+    let runs = [none, none]
+    let next: f64 = 0.0
     for i in 0..n {
-        let one = total[i] + plain[i + 1] - plain[i]
-        if one < total[i + 1] {
-            total[i + 1] = one
-            steps[i + 1] = Copyable { length: 1, code: 0 }
+        if i == 0 || tokens[i] != tokens[i - 1] { one = price_of(prices, tokens[i]) }
+        let taken = total[i & (ahead - 1)]
+        total[i & (ahead - 1)] = if later.len() == 0 { std.f64.MAX } else { later.remove(i + ahead) ?? std.f64.MAX }
+        let plain = next
+        next += one
+        let alone = taken + next - plain
+        if alone < total[(i + 1) & (ahead - 1)] {
+            total[(i + 1) & (ahead - 1)] = alone
+            steps[i + 1] = 0
         }
+        let near = copies[i] & ((1u32 << NEAR_BITS) - 1)
+        let starts = near != runs[0].code
+        if starts { runs[0] = run_from(tokens, i, near, width, prices, contexts, marks) }
+        let far = copies[i] >> NEAR_BITS
+        if far != runs[1].code { runs[1] = run_from(tokens, i, far, width, prices, contexts, marks) }
         // Nothing is gained by starting inside a long copy instead of where it starts.
-        if i > 0 && near[i].length > LONG && near[i - 1].length > near[i].length && near[i - 1].code == near[i].code { continue }
-        let row = (tokens[i] >> 24).to_u64() * SHORT
-        let nearest = if near[i].length.to_u64() < MIN_COPY { std.f64.MAX } else { price(prices, contexts, near[i].code).to_f64() }
-        for c in [near[i], far[i]] {
-            let length = c.length.to_u64()
-            if length < MIN_COPY { continue }
-            let start = price(prices, contexts, c.code).to_f64()
-            if start >= plain[i + length] - plain[i] { continue }
+        if !starts && runs[0].end > i + LONG { continue }
+        let context = (tokens[i] >> 24).to_u64()
+        for k in 0..2u64 {
+            let c = runs[k]
+            if c.code == 0 || c.price >= c.plain - plain { continue }
             // The near one is as good at any length.
-            if c.length <= near[i].length && c.code != near[i].code && start >= nearest { continue }
-            start += total[i]
+            if c.end <= runs[0].end && c.code != near && c.price >= runs[0].price { continue }
+            let length = c.end - i
+            let start = c.price + taken
             // Any short length, or all of it.
             let j: u64 = 0
             while j < SHORT && j <= length - MIN_COPY {
-                let t = start + short[row + j]
-                if t < total[i + j + MIN_COPY] {
-                    total[i + j + MIN_COPY] = t
-                    steps[i + j + MIN_COPY] = Copyable { length: (j + MIN_COPY).to_u32(), code: c.code }
+                let t = start + short[context * SHORT + j]
+                let to = i + j + MIN_COPY
+                if t < total[to & (ahead - 1)] {
+                    total[to & (ahead - 1)] = t
+                    steps[to] = ((j + MIN_COPY) * 2 + k).to_u32()
                 }
                 j = if length > SHORT { 2 * j + 1 } else { j + 1 }
             }
-            let t = start + price(prices, (tokens[i] >> 24).to_u64(), COPY + (length - MIN_COPY).to_u32()).to_f64()
-            if t < total[i + length] {
-                total[i + length] = t
-                steps[i + length] = c
+            let t = start + price(prices, context, COPY + (length - MIN_COPY).to_u32()).to_f64()
+            if length > ahead {
+                if t >= (later.lookup(c.end) ?? std.f64.MAX) { continue }
+                later.insert(c.end, t)
+            } else {
+                if t >= total[c.end & (ahead - 1)] { continue }
+                total[c.end & (ahead - 1)] = t
             }
+            steps[c.end] = (length * 2 + k).to_u32()
         }
     }
-    let back: Vec<u32> = []
+
+    // From the last step to the first, once to count them and once to write them.
+    let count: u64 = 0
     let at = n
     while at > 0 {
-        let s = steps[at]
-        at -= s.length.to_u64()
-        if s.length == 1 {
-            back.push(tokens[at])
+        count += if steps[at] == 0 { 1 } else { 2 }
+        at -= std.num.max(steps[at] / 2, 1).to_u64()
+    }
+    let out = Vec.filled<u32>(count, 0)
+    at = n
+    while at > 0 {
+        let step = steps[at]
+        at -= std.num.max(step / 2, 1).to_u64()
+        if step == 0 {
+            count -= 1
+            out[count] = tokens[at]
         } else {
-            back.push(word(contexts.to_u32(), s.code))
-            back.push(word(tokens[at] >> 24, COPY + s.length - 3))
+            count -= 2
+            out[count] = word(tokens[at] >> 24, COPY + step / 2 - 3)
+            let code = if step & 1 == 1 { copies[at] >> NEAR_BITS } else { copies[at] & ((1u32 << NEAR_BITS) - 1) }
+            out[count + 1] = word(contexts.to_u32(), code - 1)
         }
     }
-    let out = Vec.with_capacity<u32>(back.len())
-    for i in 0..back.len() { out.push(back[back.len() - 1 - i]) }
     out
 }
 
