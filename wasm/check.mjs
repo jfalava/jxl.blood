@@ -1127,6 +1127,8 @@ for (const [name, w, h, base64] of [
       check(`the same with bjxl, ${name}`, run.status !== 0 ? run.stderr : !source.equals(readFileSync(join(dir, "b.jpg"))) && "came back different");
     }
   }
+  spawnSync(process.argv[3], [join(dir, "b.jxl"), join(dir, "c.JPG")]);
+  check("bjxl restores to a name in capitals", !sources.at(-1)[1].equals(readFileSync(join(dir, "c.JPG"))) && "wrote something else");
   const described = extend(plain, segment(0xe1, "http://ns.adobe.com/xap/1.0/\0", edits.join("\n")), segment(0xfe, edits.join("")));
   const added = encodeJpeg(module, described).length - encodeJpeg(module, plain).length;
   check("metadata gets packed", added > 6000 && `${added} bytes for ${described.length - plain.length}`);

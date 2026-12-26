@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let file = std.sys.Fs.read(a[0])?
         if is_jxl(file) {
             if a.len() > 2 { return complain(USAGE, 2) }
-            if a[1].ends_with(".jpg") || a[1].ends_with(".jpeg") {
+            if ends_like(a[1], ".jpg") || ends_like(a[1], ".jpeg") {
                 let .Some(original) = provide { std.tasks.PoolTasks } { jxl.decode_jpeg(file, image.MAX_RASTER_PIXELS)? } else {
                     return complain("bjxl: ${a[0]} wasn't made from a JPEG file, or not without loss", 1)
                 }
@@ -51,6 +51,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 /// Whether this starts like a JPEG XL file, bare or in a container.
 priv fn is_jxl(file: [u8]) -> bool {
     file.len() > 1 && file[0] == 0xff && file[1] == 0x0a || file.len() > 7 && file[..8] == b"\x00\x00\x00\x0cJXL "
+}
+
+/// Whether a name ends with `ending`, which is in small letters, also if the name has capitals there.
+priv fn ends_like(name: str, ending: str) -> bool {
+    if name.len() < ending.len() { return false }
+    for i in 0..ending.len() {
+        if name.byte(name.len() - ending.len() + i) | 0x20 != ending.byte(i) { return false }
+    }
+    true
 }
 
 priv fn complain(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
