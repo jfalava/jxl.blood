@@ -1157,6 +1157,28 @@ for (const [name, w, h, base64] of [
     const score = decoded ? psnr({ ...large, channels: 4, pixels: rgba }, Buffer.from(rgba.map((_, i) => decoded[(i >> 2) * 3 + (i & 3)]))) : 0;
     check(`pixels of a 4:2:0 JPEG file repacked by ${name}`, problem ?? (score < 45 && `${score.toFixed(1)} dB`));
   }
+
+  // Numbers that don't fit in 32 bits are no limit, and those below 0 don't become one.
+  const still = picture(64, 48).file;
+  const [packed, again] = [convert(module, still), encodeJpeg(module, plain)];
+  for (const [name, run] of Object.entries({
+    convert: (options) => convert(module, still, options),
+    decode: (options) => decodeInWasm(module, packed, options),
+    decodePart: (options) => decodePart(module, packed, options),
+    decodeFrames: (options) => decodeFrames(module, packed, options),
+    encodeJpeg: (options) => encodeJpeg(module, plain, options),
+    decodeJpeg: (options) => decodeJpeg(module, again, options),
+  })) {
+    for (const [maxPixels, fits] of [[Infinity, true], [2 ** 32, true], [-1, false]]) {
+      let found = false;
+      try {
+        found = run({ maxPixels }) !== null;
+      } catch (error) {
+        if (!/maxPixels/.test(error.message)) throw error;
+      }
+      check(`${name} with maxPixels ${maxPixels}`, found !== fits && (found ? "took it" : "refused it"));
+    }
+  }
 }
 
 // Files the module's decoder has to refuse, and why.

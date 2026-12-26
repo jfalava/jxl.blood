@@ -36,6 +36,11 @@ function start(module, file) {
   return { wasm, alloc, input };
 }
 
+/** `maxPixels` as the module takes it, in 32 bits. Without this, Infinity would turn into 0, and -1 into no limit. */
+function limited(maxPixels) {
+  return Math.max(0, Math.min(maxPixels, 2 ** 32 - 1));
+}
+
 /** Returns `status`, or throws what it means if it is below 0. */
 function checked(status, failures) {
   if (status < 0) throw new Error(`jxl: ${failures[status]}`);
@@ -56,7 +61,7 @@ function checked(status, failures) {
 export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 256 * 1024 * 1024, maxBytes = 32 * 1024 * 1024 } = {}) {
   const { wasm, alloc, input } = start(module, file);
   const output = alloc(maxBytes);
-  const size = checked(wasm.jxl_convert(input, file.length, maxSide, quality, maxPixels, output, maxBytes), CONVERT_FAILURES);
+  const size = checked(wasm.jxl_convert(input, file.length, maxSide, quality, limited(maxPixels), output, maxBytes), CONVERT_FAILURES);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
 
@@ -129,6 +134,7 @@ export function encodeFrames(module, frames, width, height, { loops = 0, quality
  * @returns {{ width: number, height: number, rgba: B extends 16 ? Uint16Array<ArrayBuffer> : Uint8ClampedArray<ArrayBuffer>, icc: Uint8Array<ArrayBuffer>, animated: boolean, sourceBits: number }}
  */
 export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
+  maxPixels = limited(maxPixels);
   const { wasm, alloc, input } = start(module, file);
   const { width, height, profile, profileSize, animated, sourceBits } = probe(wasm, alloc, input, file.length, maxPixels);
   const Samples = samplesOf(bits);
@@ -159,6 +165,7 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } 
  * @returns {{ width: number, height: number, rgba: Uint8ClampedArray<ArrayBuffer>, icc: Uint8Array<ArrayBuffer> } | null}
  */
 export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {}) {
+  maxPixels = limited(maxPixels);
   const { wasm, alloc, input } = start(module, bytes);
   if (wasm.jxl_probe(input, bytes.length, maxPixels, alloc(20), 5) === -1) return null;
   const { width, height, profile, profileSize } = probe(wasm, alloc, input, bytes.length, maxPixels);
@@ -203,7 +210,7 @@ export function decodeJpeg(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) 
 function repacked(module, name, file, maxPixels, room) {
   const { wasm, alloc, input } = start(module, file);
   const output = alloc(room);
-  const size = checked(wasm[name](input, file.length, maxPixels, output, room), DECODE_FAILURES);
+  const size = checked(wasm[name](input, file.length, limited(maxPixels), output, room), DECODE_FAILURES);
   if (size === 0) return null;
   if (size > room) return repacked(module, name, file, maxPixels, size);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
@@ -222,6 +229,7 @@ function repacked(module, name, file, maxPixels, room) {
  * @returns {{ width: number, height: number, icc: Uint8Array<ArrayBuffer>, loops: number, frames: { rgba: B extends 16 ? Uint16Array<ArrayBuffer> : Uint8ClampedArray<ArrayBuffer>, milliseconds: number }[] }}
  */
 export function decodeFrames(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
+  maxPixels = limited(maxPixels);
   const { wasm, alloc, input } = start(module, file);
   const { width, height, profile, profileSize } = probe(wasm, alloc, input, file.length, maxPixels);
   const count = checked(wasm.jxl_count_frames(input, file.length, maxPixels), DECODE_FAILURES);
