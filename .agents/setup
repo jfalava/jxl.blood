@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Installs what CI has, for Amp orbs. Versions come from .github/workflows/ci.yml, so there is only one place to change.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+ci=.github/workflows/ci.yml
+version=$(sed -n 's/^ *BLOOD_VERSION: *//p' "$ci")
+sha256=$(sed -n 's/^ *BLOOD_SHA256: *//p' "$ci")
+home="$HOME/.local/share/blood-$version"
+
+if ! [ -x "$home/blood" ]; then
+  echo "Blood $version"
+  new=$(mktemp -d)
+  trap 'rm -rf "$new"' EXIT
+  curl --compressed -fsSLo "$new/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
+  echo "$sha256  $new/blood.tar.gz" | sha256sum -c
+  mkdir -p "$home.new"
+  tar xzf "$new/blood.tar.gz" -C "$home.new"
+  rm -rf "$home"
+  mv "$home.new" "$home"
+fi
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$home/blood" "$HOME/.local/bin/blood"
+grep -qs 'HOME/.local/bin' "$HOME/.profile" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.profile"
+export PATH="$HOME/.local/bin:$PATH"
+
+packages=()
+for pair in clang:clang wasm-ld:lld cjxl:libjxl-tools valgrind:valgrind; do
+  command -v "${pair%%:*}" > /dev/null || packages+=("${pair##*:}")
+done
+if [ ${#packages[@]} -gt 0 ]; then
+  echo "Packages: ${packages[*]}"
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}" > /dev/null
+fi
+
+oxide=$(sed -n 's/.*npm install --no-save \(jxl-oxide-wasm@[0-9.]*\).*/\1/p' "$ci")
+if [ "jxl-oxide-wasm@$(jq -r .version node_modules/jxl-oxide-wasm/package.json 2> /dev/null)" != "$oxide" ]; then
+  echo "$oxide"
+  npm install --no-save --silent "$oxide"
+fi
+blood pkg fetch
