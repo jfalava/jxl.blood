@@ -6,7 +6,7 @@ namespace jxl.convert
 ///
 /// `max_pixels` is how many pixels the image can have before it shrinks, or all frames of an animation together.
 /// One image can never have more than 67 million, and an animation only 256 more for each byte of its file.
-pub fn convert(file: [u8], max_side: u32, distance: f32, max_pixels: u64) -> Vec<u8> fails { image.Error, jxl.Error } {
+pub fn convert(file: [u8], max_side: u32, distance: f32, max_pixels: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error, jxl.Error } {
     if movie(file, max_pixels)? is .Some(m) {
         return if m.deep { convert_movie<u16>(file, m, max_side, distance)? } else { convert_movie<u8>(file, m, max_side, distance)? }
     }

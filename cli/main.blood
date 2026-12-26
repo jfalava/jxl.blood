@@ -10,7 +10,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if a.len() < 2 || a.len() > 4 { return complain(USAGE, 2) }
     try {
         if a.len() == 3 && a[2] == "repack" {
-            let .Some(packed) = jxl.encode_jpeg(std.sys.Fs.read(a[0])?, image.MAX_RASTER_PIXELS) else {
+            let .Some(packed) = provide { std.tasks.PoolTasks } { jxl.encode_jpeg(std.sys.Fs.read(a[0])?, image.MAX_RASTER_PIXELS) } else {
                 return complain("bjxl: ${a[0]} isn't a JPEG file, or not one that can be repacked", 1)
             }
             std.sys.Fs.write(a[1], packed)?
@@ -23,16 +23,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         if is_jxl(file) {
             if a.len() > 2 { return complain(USAGE, 2) }
             if a[1].ends_with(".jpg") || a[1].ends_with(".jpeg") {
-                let .Some(original) = jxl.decode_jpeg(file, image.MAX_RASTER_PIXELS)? else {
+                let .Some(original) = provide { std.tasks.PoolTasks } { jxl.decode_jpeg(file, image.MAX_RASTER_PIXELS)? } else {
                     return complain("bjxl: ${a[0]} wasn't made from a JPEG file, or not without loss", 1)
                 }
                 std.sys.Fs.write(a[1], original)?
                 return 0
             }
-            std.sys.Fs.write(a[1], jxl.convert.to_png(file, MOST_PIXELS)?)?
+            std.sys.Fs.write(a[1], provide { std.tasks.PoolTasks } { jxl.convert.to_png(file, MOST_PIXELS)? })?
             return 0
         }
-        let out = jxl.convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()), MOST_PIXELS)?
+        let out = provide { std.tasks.PoolTasks } { jxl.convert.convert(file, max_side.to_u32(), jxl.distance_for_quality(quality.to_f32()), MOST_PIXELS)? }
         std.sys.Fs.write(a[1], out)?
         0
     } catch {

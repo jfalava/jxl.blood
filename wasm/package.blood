@@ -4,7 +4,7 @@ Package {
     version: "0.28.0"
     src: "."
     entry: "jxl.wasm.c_convert"
-    caps: []
+    caps: [.Scheduler]
     deps: [Dep { name: "jxl" }, Dep { name: "jxl.convert" }, Dep { name: "image", source: .Blood }]
     ffi: Ffi { symbols: ["jxl_*"] }
 }

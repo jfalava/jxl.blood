@@ -3,7 +3,7 @@ namespace jxl.convert
 /// Turns a JPEG XL file that [[jxl.decode]] can read into a PNG file with the same color profile. It has
 /// 16 bits per sample if the pictures that went into the file had more than 8. An animation becomes an
 /// animated PNG file, and then `max_pixels` counts all its frames together. One can have up to 67 million.
-pub fn to_png(file: [u8], max_pixels: u64) -> Vec<u8> fails { jxl.DecodeError, image.Error } {
+pub fn to_png(file: [u8], max_pixels: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.DecodeError, image.Error } {
     let most = std.num.min(max_pixels, image.MAX_RASTER_PIXELS)
     let info = jxl.probe(file, most)?
     let count = if info.animated { jxl.count_frames(file, most)? } else { 1 }
@@ -21,7 +21,7 @@ pub fn to_png(file: [u8], max_pixels: u64) -> Vec<u8> fails { jxl.DecodeError, i
 }
 
 /// An animated PNG file with all frames in full, and with alpha, as later ones could need it.
-priv fn moving_png(file: [u8], count: u32, deep: bool) -> Vec<u8> fails { jxl.DecodeError } {
+priv fn moving_png(file: [u8], count: u32, deep: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.DecodeError } {
     let all = jxl.frames(file, image.MAX_RASTER_PIXELS)?
     let (w, h) = (all.width, all.height)
     let out = png_start(w, h, true, deep)

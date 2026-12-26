@@ -395,7 +395,7 @@ priv enum Aim { Picture, Part, Blocks }
 
 /// Reads a frame. `stored` holds those kept for their parts, and `means` those of the blocks if they came
 /// before. Of a file that isn't all there, only groups can be missing.
-priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> Content fails { DecodeError } {
+priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> Content needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h, side) = (frame.width, frame.height, frame.side)
     let across = count_for(w, side)
     let groups = across * count_for(h, side)
@@ -462,7 +462,7 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
         let n: u64 = if one { 0 } else { 1 + i }
         let (x, y) = (i % dc_across * side * 8, i / dc_across * side * 8)
         if scales is .Some(s) && !frame.means_apart { read_means(frame, s, shared, 1 + i, x / 8, y / 8, mut field, mut sections[n])? }
-        read_squares(mut set, small, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[n])?
+        put_squares(squares_of(set, small, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[n])?, mut set)
         if !frame.whole { read_field(frame, shared, 1 + 2 * dc_groups + i, x / 8, y / 8, mut field, mut sections[n])? }
     }
 
@@ -486,31 +486,61 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
             let .Some(c) = coder else { fail .Malformed }
             out.blocks = Coefficients.new(field, frame, c.steps[0])?
         }
-        let room = Room.new(field)
-        for i in 0..groups {
-            let .Some(coder) = coder else { break }
-            if ready[i] == 0 { continue }
-            let readers: Vec<BitReader> = []
-            for n in 0..ready[i] {
-                let section = if one { 0 } else { 2 + dc_groups + groups * n + i }
-                readers.push(std.mem.replace<BitReader>(mut sections[section], BitReader.new([])))
-            }
-            read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut room, mut readers, mut sheet.px, mut out.blocks)?
-            for n in 0..ready[i] {
+        if coder is .Some(coder) {
+            for i in 0..(if aim == .Blocks { groups } else { 0 }) {
+                if ready[i] == 0 { continue }
+                let readers: Vec<BitReader> = []
+                for n in 0..ready[i] { readers.push(sections[if one { 0 } else { 2 + dc_groups + groups * n + i }].clone()) }
+                let _ = read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut readers, mut out.blocks)?
                 // Transparency follows.
-                let section = if one { 0 } else { 2 + dc_groups + groups * n + i }
-                sections[section] = std.mem.replace<BitReader>(mut readers[n], BitReader.new([]))
+                for n in 0..readers.len() { sections[if one { 0 } else { 2 + dc_groups + groups * n + i }] = readers[n].clone() }
+            }
+            let from: u64 = if aim == .Blocks { groups } else { 0 }
+            while from < groups {
+                let batch = std.num.min(GROUP_BATCH, groups - from)
+                let drawn = std.tasks.for_n_bounded<std.Result<(Vec<f32>, Vec<BitReader>), DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<(Vec<f32>, Vec<BitReader>), DecodeError> {
+                    let i = from + k
+                    let readers: Vec<BitReader> = []
+                    for n in 0..ready[i] { readers.push(sections[if one { 0 } else { 2 + dc_groups + groups * n + i }].clone()) }
+                    if ready[i] == 0 { return .Ok(([], readers)) }
+                    let none = Coefficients.empty()
+                    try { .Ok((read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut readers, mut none)?, readers)) } catch { e => .Err(e) }
+                })
+                for k in 0..batch {
+                    let i = from + k
+                    match drawn[k] {
+                        .Err(e) => fail e,
+                        .Ok((px, readers)) => {
+                            if px.len() > 0 { put_group(px, frame.thinned, i % across * GROUP, i / across * GROUP, mut sheet) }
+                            // Transparency follows.
+                            for n in 0..readers.len() { sections[if one { 0 } else { 2 + dc_groups + groups * n + i }] = readers[n].clone() }
+                        },
+                    }
+                }
+                from += batch
             }
         }
         limits = edge_limits(field, s.scale, frame.filters)
     }
     for pass in 0..frame.passes.len() {
         let p = frame.passes[pass]
-        for i in 0..groups {
-            if ready[i] <= pass { continue }
-            let n = groups * pass + i
-            let section = if one { 0 } else { 2 + dc_groups + n }
-            read_squares(mut set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, shared, mut sections[section])?
+        let from: u64 = 0
+        while from < groups {
+            let batch = std.num.min(GROUP_BATCH, groups - from)
+            let read = std.tasks.for_n_bounded<std.Result<Vec<Square>, DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<Vec<Square>, DecodeError> {
+                let i = from + k
+                if ready[i] <= pass { return .Ok([]) }
+                let n = groups * pass + i
+                let own = sections[if one { 0 } else { 2 + dc_groups + n }].clone()
+                try { .Ok(squares_of(set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, shared, mut own)?) } catch { e => .Err(e) }
+            })
+            for result in read {
+                match result {
+                    .Err(e) => fail e,
+                    .Ok(squares) => put_squares(squares, mut set),
+                }
+            }
+            from += batch
         }
     }
     if frame.whole {
@@ -538,7 +568,7 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
 
 /// Reads one group: of each channel from `first` on, the part in the square of the picture at `x`, `y`,
 /// if it was halved both ways between `least` and `most` times.
-priv fn read_squares(mut set: Set, first: u64, x: u64, y: u64, side: u64, most: i32, least: i32, stream: u64, shared: Option<Tree>, mut r: BitReader) fails { DecodeError } {
+priv fn squares_of(set: Set, first: u64, x: u64, y: u64, side: u64, most: i32, least: i32, stream: u64, shared: Option<Tree>, mut r: BitReader) -> Vec<Square> fails { DecodeError } {
     let places: Vec<(u64, u64, u64)> = []
     let part = Set { channels: [], palettes: 0, bits: set.bits, changes: [], tuning: USUAL_TUNING }
     for n in first..set.channels.len() {
@@ -555,11 +585,38 @@ priv fn read_squares(mut set: Set, first: u64, x: u64, y: u64, side: u64, most: 
     }
     let _ = read_set(mut part, std.u64.MAX, stream, shared, mut r)?
     let done = undo_changes(move part)?
+    let out: Vec<Square> = []
     for i in 0..places.len() {
-        let (n, x0, y0) = places[i]
-        let whole_w = set.channels[n].w
-        for row in 0..done[i].h {
-            for col in 0..done[i].w { set.channels[n].px[(y0 + row) * whole_w + x0 + col] = done[i].px[row * done[i].w + col] }
+        let (channel, x0, y0) = places[i]
+        out.push(Square { channel, x: x0, y: y0, w: done[i].w, h: done[i].h, px: done[i].px.clone() })
+    }
+    out
+}
+
+/// A part of a channel, and where it goes.
+priv struct Square { priv channel: u64, priv x: u64, priv y: u64, priv w: u64, priv h: u64, priv px: Vec<i32> }
+
+priv fn put_squares(squares: Vec<Square>, mut set: Set) {
+    for s in squares {
+        let wide = set.channels[s.channel].w
+        for row in 0..s.h {
+            for col in 0..s.w { set.channels[s.channel].px[(s.y + row) * wide + s.x + col] = s.px[row * s.w + col] }
+        }
+    }
+}
+
+/// How many groups to read before putting them in the picture, which bounds the room they take.
+priv const GROUP_BATCH: u64 = 32
+
+/// Copies a group that [[read_group]] drew to its place, but for what is outside of the picture. Channels that are
+/// thinned out fill less of the group, and of the picture.
+priv fn put_group(px: [f32], thinned: [(u64, u64); 3], x: u64, y: u64, mut s: Sheet) {
+    for c in 0..3u64 {
+        let (across, down) = thinned[c]
+        let (w, h) = (std.num.min(GROUP, s.stride - x) >> across, std.num.min(GROUP, s.size / s.stride - y) >> down)
+        for row in 0..h {
+            let (from, to) = (c * PLANE + row * GROUP, c * s.size + ((y >> down) + row) * s.stride + (x >> across))
+            for i in 0..w / 8 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(px, from + i * 8), mut s.px, to + i * 8) }
         }
     }
 }

@@ -91,7 +91,7 @@ priv const MOST_CODED: u64 = 1 << 28
 
 /// The JPEG file that this one was made from, byte for byte, or `.None` if it wasn't made from one, or not in a
 /// way that allows this. Files of up to `max_pixels` pixels are decoded.
-pub fn decode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> fails { DecodeError } {
+pub fn decode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { DecodeError } {
     let .Some(packed) = find_box(file, b"jbrd", 1 << 26)? else { return .None }
     let (header, r) = open(file, max_pixels, false)?
     let original = read_original(file, packed, header)?

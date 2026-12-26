@@ -5,5 +5,5 @@ Package {
     src: "."
     entry: "bjxl.main"
     deps: [Dep { name: "jxl" }, Dep { name: "jxl.convert" }, Dep { name: "image", source: .Blood }]
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
 }

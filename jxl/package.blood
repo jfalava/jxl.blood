@@ -5,4 +5,5 @@ Package {
     version: "0.28.0"
     src: "."
     caps: []
+    test_caps: [.Scheduler]
 }

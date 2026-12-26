@@ -314,7 +314,7 @@ priv fn over<T: Depth + jxl.Sample + Copy>(below: [T; 4], above: [T; 4]) -> [T; 
     out
 }
 
-priv fn convert_movie<T: Depth + jxl.Sample + Copy + Eq + std.Storable>(file: [u8], m: Movie, max_side: u32, distance: f32) -> Vec<u8> fails { image.Error, jxl.Error } {
+priv fn convert_movie<T: Depth + jxl.Sample + Copy + Eq + std.Storable>(file: [u8], m: Movie, max_side: u32, distance: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error, jxl.Error } {
     let turned = orientation(file)
     let long = std.num.max(m.w, m.h)
     let (w, h) = if max_side != 0 && long > max_side { (fit(m.w, max_side, long), fit(m.h, max_side, long)) } else { (m.w, m.h) }

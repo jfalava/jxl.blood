@@ -1,7 +1,7 @@
 namespace jxl.convert
 
 /// An animation of a square that moves over stripes, with a frame that takes long.
-priv fn moving_square(clear: bool) -> Vec<u8> fails { jxl.Error } {
+priv fn moving_square(clear: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
     let all = jxl.Animation.new<u8>(40, 30, 0.0, b"", clear)?
     all.loops = 3
     for n in 0..4u64 {
@@ -17,48 +17,54 @@ priv fn moving_square(clear: bool) -> Vec<u8> fails { jxl.Error } {
 }
 
 test "an animation is the same after PNG" {
-    for clear in [false, true] {
-        let file = moving_square(clear)?
-        assert jxl.count_frames(file, 1200)? == 4
-        assert convert(to_png(file, 1_000_000)?, 0, 0.0, 1_000_000)? == file
+    provide { std.tasks.PoolTasks } {
+        for clear in [false, true] {
+            let file = moving_square(clear)?
+            assert jxl.count_frames(file, 1200)? == 4
+            assert convert(to_png(file, 1_000_000)?, 0, 0.0, 1_000_000)? == file
+        }
     }
 }
 
 test "GIF frames go where they belong" {
-    // A picture of 3 by 1: red, then a blue pixel in the middle that goes away, then one on the right that
-    // sticks out. The first takes no time, which browsers don't believe.
-    let file = b"GIF89a\x03\0\x01\0\x80\0\0\xff\0\0\0\0\xff".to_vec()
-    file.append_copy(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x02\0\0")
-    file.append_copy(b"\x2c\0\0\0\0\x03\0\x01\0\0\x02\x02\x84\x0b\0")
-    file.append_copy(b"\x21\xf9\x04\x08\x05\0\0\0\x2c\x01\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0")
-    file.append_copy(b"\x21\xf9\x04\x04\x06\0\0\0\x2c\x02\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b")
-    let all = jxl.frames(convert(file, 0, 0.0, 1_000_000)?, 3)?
-    assert all.loops == 3
-    let (red, blue, none): ([u8; 4], [u8; 4], [u8; 4]) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0])
-    for (colors, time) in [([red, red, red], 100.0f64), ([red, blue, red], 50.0), ([red, none, blue], 60.0)] {
-        let .Some(shown) = all.next()? else { fail image.Error.Malformed }
-        assert shown.milliseconds == time
-        for i in 0..12u64 { assert shown.rgba[i] == colors[i / 4][i % 4] }
+    provide { std.tasks.PoolTasks } {
+        // A picture of 3 by 1: red, then a blue pixel in the middle that goes away, then one on the right that
+        // sticks out. The first takes no time, which browsers don't believe.
+        let file = b"GIF89a\x03\0\x01\0\x80\0\0\xff\0\0\0\0\xff".to_vec()
+        file.append_copy(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x02\0\0")
+        file.append_copy(b"\x2c\0\0\0\0\x03\0\x01\0\0\x02\x02\x84\x0b\0")
+        file.append_copy(b"\x21\xf9\x04\x08\x05\0\0\0\x2c\x01\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0")
+        file.append_copy(b"\x21\xf9\x04\x04\x06\0\0\0\x2c\x02\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b")
+        let all = jxl.frames(convert(file, 0, 0.0, 1_000_000)?, 3)?
+        assert all.loops == 3
+        let (red, blue, none): ([u8; 4], [u8; 4], [u8; 4]) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0])
+        for (colors, time) in [([red, red, red], 100.0f64), ([red, blue, red], 50.0), ([red, none, blue], 60.0)] {
+            let .Some(shown) = all.next()? else { fail image.Error.Malformed }
+            assert shown.milliseconds == time
+            for i in 0..12u64 { assert shown.rgba[i] == colors[i / 4][i % 4] }
+        }
+        assert all.next()? is .None
+        // What is whole of a file that ends too early.
+        assert jxl.count_frames(convert(file[..file.len() - 9], 0, 0.0, 1_000_000)?, 3)? == 2
     }
-    assert all.next()? is .None
-    // What is whole of a file that ends too early.
-    assert jxl.count_frames(convert(file[..file.len() - 9], 0, 0.0, 1_000_000)?, 3)? == 2
 }
 
 test "damaged animations fail instead of trapping" {
-    let good = to_png(moving_square(true)?, 1_000_000)?
-    let seed: u64 = 88_172_645_463_325_252
-    for round in 0..1500u64 {
-        seed ^= seed << 13
-        seed ^= seed >> 7
-        seed ^= seed << 17
-        let file = good.clone()
-        // Most often in what comes before the pixels of the first frame.
-        file[33 + (seed >> 20) % (if round % 4 == 0 { file.len() - 33 } else { 70 })] ^= 1u8 << (seed % 8).to_u8()
-        if round % 9 == 0 { file.truncate((seed >> 9) % file.len()) }
-        let _ = try { movie(file, 100_000)? is .Some(_) } catch {
-            image.Error.Malformed | image.Error.Unsupported => false,
-            image.Error.PixelLimit { .. } => false,
+    provide { std.tasks.PoolTasks } {
+        let good = to_png(moving_square(true)?, 1_000_000)?
+        let seed: u64 = 88_172_645_463_325_252
+        for round in 0..1500u64 {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let file = good.clone()
+            // Most often in what comes before the pixels of the first frame.
+            file[33 + (seed >> 20) % (if round % 4 == 0 { file.len() - 33 } else { 70 })] ^= 1u8 << (seed % 8).to_u8()
+            if round % 9 == 0 { file.truncate((seed >> 9) % file.len()) }
+            let _ = try { movie(file, 100_000)? is .Some(_) } catch {
+                image.Error.Malformed | image.Error.Unsupported => false,
+                image.Error.PixelLimit { .. } => false,
+            }
         }
     }
 }

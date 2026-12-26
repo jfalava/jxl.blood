@@ -1133,6 +1133,30 @@ for (const [name, w, h, base64] of [
   check("a PNG file to repack", encodeJpeg(module, picture(8, 8).file) !== null && "repacked it");
   check("half a JPEG file to repack", encodeJpeg(module, plain.subarray(0, plain.length / 2)) !== null && "repacked it");
   check("no JPEG file", decodeJpeg(module, convert(module, plain)) !== null && "restored one from pixels");
+  // Channels that are thinned out, in a picture of several groups: 272x272, with a patch of one color in each corner.
+  const corners = Buffer.from(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABsSFBcUERsXFhceHBsgKEIrKCUlKFE6PTBCYFVlZF9VXVtqeJmBanGQc1tdhbWGkJ6jq62rZ4C8ybqmx5moq6T/2wBDARweHi" +
+    "gjKE4rK06kbl1upKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKT/wAARCAEQARADASIAAhEBAxEB/8QAGQABAAMBAQAAAAAAAAAA" +
+    "AAAAAAIDBQEE/8QAHBABAAICAwEAAAAAAAAAAAAAAAECEjEyUXEh/8QAGgEBAQEBAQEBAAAAAAAAAAAAAAUEAwECBv/EACIRAQAABQMFAQAAAAAAAAAAAAABAwQTMgJRcR" +
+    "RBYYHwEv/aAAwDAQACEQMRAD8A8YDMqgAAAAAAAAAAAAAAAE6QTnSCjSYR5TKzOHAA1MgAAAAAAAAAAACYCIvAAAAAAAAAAAAAAAAE6QTnSCjSYR5TKzOHAA1MgAAAAAAA" +
+    "AAAACYCIvAAAAAAAAAAAAAAAAE6QTnSCjSYR5TKzOHAA1MgAAAAAAAAAAACYCIvAAAAAAAAAAAAAAAAE6QTnSCjSYR5TKzOHAA1MgAAAAAAAAAAACYCIvAAAAAAAAAAAAA" +
+    "AAAE6QTnSCjSYR5TKzOHAA1MgAAAAAAAAAAACYCIvAAAAAAAAAAAAAAAAE6QTnSCjSYR5TKzOHAA1MgAAAAAAAAAAACYCIvAAAAAAAAAAAAAAAAE6QTnSCjSYR5TKzOHAA" +
+    "1MgAAAAAAAAAAACYCIvAAAAAAAAAAAAAAAAE6QTnSCjSYR5TKzOHAA1MgAAAAAAAAAAACYCIvAAAAAAAAAAAAAAAAE6QTn7COMt1NM06dEYRin1UvXq1wjph2cHcZMZaL0" +
+    "vdmsTNnB3GTGS9L3LEzZwdxkxkvS9yxM2cHcZMZL0vcsTNnB3GTGS9L3LEzZwdxkxkvS9yxM2cHcZMZL0vcsTNlmFujC3S4SX31szaH3tThbowt0uA62ZtD72pwt0YW6XA" +
+    "dbM2h97U4W6MLdLgOtmbQ+9qcLdGFulwHWzNofe1OFujC3S4DrZm0PvanC3RhbpcB1szaH3tThbpyfkr1FuU+jVTVGqbGMNTgA2AAAAAAAAAAAAAAAAPQA9fnAAAAAAAAA" +
+    "AAABRblPq9RblPrxvocouACoAAAAAAAAAAAAAAAA9AD1+cAAAAAAAAAAAAFFuU+r1FuU+vG+hyi4AKgAAAAAAAAAAAAAAAD0APX5wAAAAAAAAAAAAUW5T6vUW5T68b6HKL" +
+    "gAqAAAAAAANt8a9f5c9ev8sQbY+LvhzveGINsLvgveGINsLvgveGINsLvgveGYA7ogAAAAAAAAAAAAotyn1eotyn1430OUXABUAAAAAAG2xG24zezPO7ADi4AAAAAAMwBt" +
+    "SwAAAAAAAAAAABRblPq9RblPrxvocouACoAAAAAANtiNtxm9med2AHFwAAAAAAZgDalgAAAAAAAAAAACi3KfV6i3KfXjfQ5RcAFQAAAAAAbbEbbjN7M87sAOLgAAAAAAzA" +
+    "G1LAAAAAAAAAAAAFFuU+r1FuU+vG+hyi4AKgAAAAAA22I23Gb2Z53YAcXAAAAAAB/9k=",
+    "base64",
+  );
+  const large = { w: 272, h: 272, channels: 3 };
+  for (const [name, file] of [["cjxl", cjxl(corners, "--lossless_jpeg=1")], ["ours", encodeJpeg(module, corners)]]) {
+    const { decoded, problem } = djxl(file, large);
+    const { rgba } = decodeInWasm(module, file);
+    const score = decoded ? psnr({ ...large, channels: 4, pixels: rgba }, Buffer.from(rgba.map((_, i) => decoded[(i >> 2) * 3 + (i & 3)]))) : 0;
+    check(`pixels of a 4:2:0 JPEG file repacked by ${name}`, problem ?? (score < 45 && `${score.toFixed(1)} dB`));
+  }
 }
 
 // Files the module's decoder has to refuse, and why.

@@ -78,6 +78,26 @@ priv fn new_plan(w: u64, h: u64) -> Plan {
     }
 }
 
+/// Copies the plan of a group to its place in that of the picture.
+priv fn put_plan(part: Plan, bx: u64, by: u64, mut plan: Plan) {
+    for y in 0..part.bh {
+        let (from, to) = (y * part.bw, (by + y) * plan.bw + bx)
+        for x in 0..part.bw {
+            plan.quant[to + x] = part.quant[from + x]
+            plan.fields[to + x] = part.fields[from + x]
+            plan.shapes[to + x] = part.shapes[from + x]
+            for c in 0..3u64 { plan.dc[c * plan.bw * plan.bh + to + x] = part.dc[c * part.bw * part.bh + from + x] }
+        }
+    }
+    for y in 0..part.th {
+        for x in 0..part.tw {
+            for c in 0..2u64 {
+                plan.chroma[(c * plan.th + by / TILE + y) * plan.tw + bx / TILE + x] = part.chroma[(c * part.th + y) * part.tw + x]
+            }
+        }
+    }
+}
+
 /// Quantization step of every coefficient, by transform and channel (see `weights_at`), and one over
 /// it. The second is zero for the coefficients that are coded as DC instead.
 priv struct Weights { priv steps: Vec<f32>, priv inverse: Vec<f32> }

@@ -10,14 +10,14 @@ priv struct Parsed { priv rest: Original, priv grid: Grid, priv blocks: Coeffici
 /// fifth smaller. `.None` for other files, for those with more than `max_pixels` pixels, and for a few kinds of
 /// JPEG files that the format has no room for, such as those with four inks. Each result has been restored once to
 /// be sure.
-pub fn encode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> {
+pub fn encode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
     match try encode_parsed(file, max_pixels) {
         .Ok(out) => .Some(out),
         .Err(_) => .None,
     }
 }
 
-priv fn encode_parsed(file: [u8], max_pixels: u64) -> Vec<u8> fails { DecodeError } {
+priv fn encode_parsed(file: [u8], max_pixels: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { DecodeError } {
     let j = read_jpeg(file, max_pixels)?
     let gray = j.rest.components.len() == 1
     let (kinds, icc) = sort_apps(j.rest.apps, if gray { b"GRAY" } else { b"RGB " })

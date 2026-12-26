@@ -11,21 +11,25 @@ priv fn deep_sample(w: u64, h: u64, clear: bool) -> Vec<u16> {
 }
 
 test "keeps all 16 bits of PNG files" {
-    for clear in [false, true] {
-        let px = deep_sample(37, 23, clear)
-        let file = convert(deep_png(px, 37, 23), 0, 0.0, 1_000_000)?
-        assert jxl.probe(file, 1000)?.bits == 16
-        assert jxl.decode16(file, 1000)?.rgba == px
+    provide { std.tasks.PoolTasks } {
+        for clear in [false, true] {
+            let px = deep_sample(37, 23, clear)
+            let file = convert(deep_png(px, 37, 23), 0, 0.0, 1_000_000)?
+            assert jxl.probe(file, 1000)?.bits == 16
+            assert jxl.decode16(file, 1000)?.rgba == px
+        }
     }
 }
 
 test "shrinking keeps an even color even" {
-    let px: Vec<u16> = []
-    for _ in 0..90u64 * 40 { px.append_copy([1234u16, 40_000, 65_000, 30_000]) }
-    let file = convert(deep_png(px, 90, 40), 30, 0.0, 1_000_000)?
-    let small = jxl.decode16(file, 1000)?
-    assert small.width == 30 && small.height == 13
-    for i in 0..small.rgba.len() { assert (small.rgba[i].to_i32() - px[i % 4].to_i32()).abs() <= 1 }
+    provide { std.tasks.PoolTasks } {
+        let px: Vec<u16> = []
+        for _ in 0..90u64 * 40 { px.append_copy([1234u16, 40_000, 65_000, 30_000]) }
+        let file = convert(deep_png(px, 90, 40), 30, 0.0, 1_000_000)?
+        let small = jxl.decode16(file, 1000)?
+        assert small.width == 30 && small.height == 13
+        for i in 0..small.rgba.len() { assert (small.rgba[i].to_i32() - px[i % 4].to_i32()).abs() <= 1 }
+    }
 }
 
 test "damaged 16-bit PNG files fail instead of trapping" {

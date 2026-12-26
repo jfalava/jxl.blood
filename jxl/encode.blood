@@ -32,27 +32,27 @@ pub fn distance_for_quality(quality: f32) -> f32 {
 /// always exact, and left out when every pixel is opaque. Above 256 pixels on a side, a partly loaded lossy
 /// file shows the whole picture: blurred, then coarse, then final. With alpha, it does above 262,144 pixels
 /// in all.
-pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
+pub fn encode(rgba: [u8], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     encode_any<u8>(rgba, width, height, distance, icc, .None)?
 }
 
 /// The same as [[encode]] for pixels in any colors that have a name or numbers, such as HDR ones.
-pub fn encode_meant(rgba: [u8], width: u32, height: u32, distance: f32, meaning: Meaning) -> Vec<u8> fails { Error } {
+pub fn encode_meant(rgba: [u8], width: u32, height: u32, distance: f32, meaning: Meaning) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     encode_any<u8>(rgba, width, height, distance, [], .Some(meaning))?
 }
 
 /// The same as [[encode]] for samples of 16 bits, where 65,535 is white. Exact files and those with alpha
 /// come in a container, which the format wants for so many bits. Pixels that fit in 8 bits get a file of 8.
-pub fn encode16(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> fails { Error } {
+pub fn encode16(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     encode_deep(rgba, width, height, distance, icc, .None)?
 }
 
 /// Both [[encode16]] and [[encode_meant]].
-pub fn encode16_meant(rgba: [u16], width: u32, height: u32, distance: f32, meaning: Meaning) -> Vec<u8> fails { Error } {
+pub fn encode16_meant(rgba: [u16], width: u32, height: u32, distance: f32, meaning: Meaning) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     encode_deep(rgba, width, height, distance, [], .Some(meaning))?
 }
 
-priv fn encode_deep(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u8], meaning: Option<Meaning>) -> Vec<u8> fails { Error } {
+priv fn encode_deep(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u8], meaning: Option<Meaning>) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     for v in rgba {
         if v % 257 != 0 { return encode_any<u16>(rgba, width, height, distance, icc, meaning)? }
     }
@@ -61,7 +61,7 @@ priv fn encode_deep(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u
     encode_any<u8>(bytes, width, height, distance, icc, meaning)?
 }
 
-priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distance: f32, icc: [u8], meaning: Option<Meaning>) -> Vec<u8> fails { Error } {
+priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distance: f32, icc: [u8], meaning: Option<Meaning>) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     let w = width.to_u64()
     let h = height.to_u64()
     if w == 0 || h == 0 || w > 65_535 || h > 65_535 || rgba.len() != w * h * 4 { fail Error.BadSize }
@@ -86,7 +86,7 @@ priv const SAMPLE_STEP: u64 = 8
 /// eighth of it. On 20 pictures, exact files that were smaller took up to 1.07 times the lossy bytes in the
 /// sample, and it takes 1.4 here. That is more when the whole picture repeats itself more than the sample
 /// does, because exact files store repeats as copies.
-priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, meaning: Option<Meaning>, alpha: bool) -> bool {
+priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, meaning: Option<Meaning>, alpha: bool) -> bool needs { std.tasks.Tasks } {
     if h < EXACT_GROUP || w * h < EXACT_GROUP * EXACT_GROUP { return false }
     let sample: Vec<T> = []
     for y in 0..h {
@@ -135,7 +135,7 @@ priv fn new_share<T: Sample + Copy>(rgba: [T], w: u64) -> f64 {
 }
 
 /// A file with a frame that is exact if `distance` is 0, or `.None` if that takes more than `limit` bytes.
-priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], meaning: Option<Meaning>, alpha: bool, limit: u64) -> Option<Vec<u8>> {
+priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], meaning: Option<Meaning>, alpha: bool, limit: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
     let deep = is_deep<T>()
     let (space, colors) = looks(icc, meaning, distance, deep)
     let out = BitWriter.new()
@@ -193,7 +193,7 @@ priv fn has_few_colors<T: Sample + Copy>(rgba: [T]) -> bool {
 }
 
 /// Appends a frame of exact pixels: one sub-image per group, after sections that stay empty.
-priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) -> bool {
+priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) -> bool needs { std.tasks.Tasks } {
     // The frame to add to, or nothing.
     let below: [T] = rgba[0..0]
     encode_change<T>(rgba, below, w, h, alpha, limit, turn, mut out)
@@ -201,7 +201,7 @@ priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool
 
 /// The same for how much more or less there is in each sample than `below`, unless that is empty. Returns
 /// false, with half a frame written, if that is sure to take more than `limit` bytes.
-priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) -> bool {
+priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) -> bool needs { std.tasks.Tasks } {
     out.write(1, 0) // frame header with explicit fields
     out.write(2, 0) // regular frame
     out.write(1, 1) // modular
@@ -235,15 +235,19 @@ priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, a
         let side = EXACT_GROUP * 8
         for _ in 0..((w + side - 1) / side) * ((h + side - 1) / side) + 1 { sections.push(BitWriter.new()) }
         let across = (w + EXACT_GROUP - 1) / EXACT_GROUP
-        let left = limit
-        for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) {
+        let places: Vec<u64> = []
+        for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) { places.push(i) }
+        let groups = std.tasks.par_map_dynamic<u64, Option<BitWriter>>(places, 1, |i| -> Option<BitWriter> {
             let s = BitWriter.new()
-            if !write_picture(change_planes<T>(rgba, below, w, h, i % across, i / across, alpha), true, deep, left, mut s) { return false }
-            let size = s.bytes.len()
-            sections.push(move s)
-            if size > left { return false }
-            left -= size
+            if write_picture(change_planes<T>(rgba, below, w, h, i % across, i / across, alpha), true, deep, limit, mut s) { .Some(s) } else { .None }
+        })
+        let size: u64 = 0
+        for group in groups {
+            let .Some(s) = group else { return false }
+            size += s.bytes.len()
+            sections.push(s.clone())
         }
+        if size > limit { return false }
     }
     write_sections(move sections, mut out)
     true
@@ -287,12 +291,11 @@ priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u6
 }
 
 /// Appends a frame of quantized DCT coefficients.
-priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, mut out: BitWriter) {
+priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, mut out: BitWriter) needs { std.tasks.Tasks } {
     let weights = weights()
     let plan = new_plan(w, h)
     let g = new_group()
     let orders = new_orders()
-    let trial = new_trial()
     let parts = find_parts<T>(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
@@ -302,7 +305,6 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         (is_hard_edged(sum), !is_hard_edged(sum) && is_soft(sum))
     } else { (false, false) }
     let p = params(distance, parts is .None && !drawn, drawn, soft)
-    let wide = Vec.filled<f32>(3 * WIDE_PLANE, 0.0)
 
     // Token streams per pass, then per group. A single group is too small to load progressively.
     // Later frames of an animation replace one that is already there to see.
@@ -311,14 +313,32 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     let shades: Option<Shades> = if alpha && soon && w * h > SOON_LOADED && std.num.min(w, h) >= LEAST_HALVED { .Some(new_shades<T>(rgba, w, h)) } else { .None }
     let ac: Vec<Vec<Vec<u32>>> = [[]]
     if shades is .Some(_) || grouped && !alpha { ac.push([]) }
-    for i in 0..group_count(plan) {
+    let passes = ac.len()
+    let groups: Vec<u64> = []
+    for i in 0..group_count(plan) { groups.push(i) }
+    let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<Vec<u32>>>)>(groups, 1, |i| -> (Plan, Vec<Vec<Vec<u32>>>) {
+        let g = new_group()
         move_to(plan, i, mut g)
+        let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
         if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
         if parts is .Some(found) { found.take_out(i, mut g) }
         measure(mut g, distance, p.soft)
         if p.blur { sharpen(wide, mut g) }
-        plan_group(g, weights.inverse, p, mut trial, mut plan)
-        code_group(g, weights, orders, p, mut plan, mut ac)
+        // From here on, the group is a picture of its own.
+        g.bx = 0
+        g.by = 0
+        let own = new_plan(g.bw * 8, g.bh * 8)
+        let trial = new_trial()
+        let streams: Vec<Vec<Vec<u32>>> = []
+        for _ in 0..passes { streams.push([]) }
+        plan_group(g, weights.inverse, p, mut trial, mut own)
+        code_group(g, weights, orders, p, mut own, mut streams)
+        (own, streams)
+    })
+    for i in 0..coded_groups.len() {
+        move_to(plan, i, mut g)
+        put_plan(coded_groups[i].0, g.bx, g.by, mut plan)
+        for n in 0..passes { ac[n].push(coded_groups[i].1[n][0].clone()) }
     }
 
     // Transparency of all groups, for the global section and those of the means, then per pass.
@@ -355,22 +375,23 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
     sections.push(ac_global(ac[0].len(), ac_codes))
-    for n in 0..ac.len() {
-        for k in 0..ac[n].len() {
-            let s = BitWriter.new()
-            write_ans(ac[n][k], ac_codes[n].codes, identity(256), mut s)
-            if shades is .Some(_) {
-                // Without any pixels, not even a header follows.
-                if fine[n][k].len() > 0 {
-                    s.write(4, 3) // shared tree, default weights, no transforms
-                    write_ans(fine[n][k], dc_codes.codes, dc_codes.cluster, mut s)
-                }
-            } else if alpha && grouped {
-                write_alpha<T>(rgba, w, h, k % across, k / across, mut s)
+    let count = ac[0].len()
+    let last = std.tasks.for_n_bounded<BitWriter>(ac.len() * count, ac.len() * count, |i| -> BitWriter {
+        let (n, k) = (i / count, i % count)
+        let s = BitWriter.new()
+        write_ans(ac[n][k], ac_codes[n].codes, identity(256), mut s)
+        if shades is .Some(_) {
+            // Without any pixels, not even a header follows.
+            if fine[n][k].len() > 0 {
+                s.write(4, 3) // shared tree, default weights, no transforms
+                write_ans(fine[n][k], dc_codes.codes, dc_codes.cluster, mut s)
             }
-            sections.push(move s)
+        } else if alpha && grouped {
+            write_alpha<T>(rgba, w, h, k % across, k / across, mut s)
         }
-    }
+        s
+    })
+    for s in last { sections.push(s.clone()) }
 
     write_lossy_header(p, ac.len(), alpha, shades is .Some(_), parts is .Some(_), turn, mut out)
     write_sections(move sections, mut out)

@@ -6,7 +6,7 @@ namespace jxl.wasm
 @export("jxl_convert")
 pub fn c_convert(file: [u8], max_side: u32, quality: f32, max_pixels: u32, mut out: [u8]) -> i32 {
     let bytes = try {
-        jxl.convert.convert(file, max_side, jxl.distance_for_quality(quality), max_pixels.to_u64())?
+        provide { std.tasks.PoolTasks } { jxl.convert.convert(file, max_side, jxl.distance_for_quality(quality), max_pixels.to_u64())? }
     } catch {
         jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
         image.Error.Malformed | image.Error.Unsupported => return -1,
@@ -21,7 +21,7 @@ pub fn c_convert(file: [u8], max_side: u32, quality: f32, max_pixels: u32, mut o
 /// `rgba` doesn't fit the size or a side is 0 or too long, -3 when `out` is too small.
 @export("jxl_encode")
 pub fn c_encode(rgba: [u8], width: u32, height: u32, quality: f32, mut out: [u8]) -> i32 {
-    let bytes = try { jxl.encode(rgba, width, height, jxl.distance_for_quality(quality), b"")? } catch {
+    let bytes = try { provide { std.tasks.PoolTasks } { jxl.encode(rgba, width, height, jxl.distance_for_quality(quality), b"")? } } catch {
         jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
     }
     if bytes.len() > out.len() { return -3 }
@@ -32,7 +32,7 @@ pub fn c_encode(rgba: [u8], width: u32, height: u32, quality: f32, mut out: [u8]
 /// The same with `jxl.encode16`.
 @export("jxl_encode16")
 pub fn c_encode16(rgba: [u16], width: u32, height: u32, quality: f32, mut out: [u8]) -> i32 {
-    let bytes = try { jxl.encode16(rgba, width, height, jxl.distance_for_quality(quality), b"")? } catch {
+    let bytes = try { provide { std.tasks.PoolTasks } { jxl.encode16(rgba, width, height, jxl.distance_for_quality(quality), b"")? } } catch {
         jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
     }
     if bytes.len() > out.len() { return -3 }
@@ -44,17 +44,17 @@ pub fn c_encode16(rgba: [u16], width: u32, height: u32, quality: f32, mut out: [
 /// each in `times`. Returns the same as `jxl_encode`.
 @export("jxl_encode_frames")
 pub fn c_encode_frames(rgba: [u8], width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 {
-    encode_frames<u8>(rgba, 255, width, height, times, loops, quality, mut out)
+    provide { std.tasks.PoolTasks } { encode_frames<u8>(rgba, 255, width, height, times, loops, quality, mut out) }
 }
 
 /// The same with 16 bits per sample.
 @export("jxl_encode_frames16")
 pub fn c_encode_frames16(rgba: [u16], width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 {
-    encode_frames<u16>(rgba, 65535, width, height, times, loops, quality, mut out)
+    provide { std.tasks.PoolTasks } { encode_frames<u16>(rgba, 65535, width, height, times, loops, quality, mut out) }
 }
 
 /// `opaque` is the highest value that alpha can have.
-priv fn encode_frames<T: jxl.Sample + Copy + Eq + std.Storable>(rgba: [T], opaque: T, width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 {
+priv fn encode_frames<T: jxl.Sample + Copy + Eq + std.Storable>(rgba: [T], opaque: T, width: u32, height: u32, times: [f64], loops: u32, quality: f32, mut out: [u8]) -> i32 needs { std.tasks.Tasks } {
     let bytes = try {
         let clear = for i in 0..rgba.len() / 4 {
             if rgba[i * 4 + 3] != opaque { break true }
@@ -97,7 +97,7 @@ pub fn c_probe(file: [u8], max_pixels: u32, mut info: [u32]) -> i32 {
 /// 0 as `jxl_probe` does.
 @export("jxl_decode")
 pub fn c_decode(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8]) -> i32 {
-    let picture = try { jxl.decode(file, max_pixels.to_u64())? } catch {
+    let picture = try { provide { std.tasks.PoolTasks } { jxl.decode(file, max_pixels.to_u64())? } } catch {
         jxl.DecodeError.Malformed => return -1,
         jxl.DecodeError.Unsupported => return -2,
         jxl.DecodeError.TooLarge => return -3,
@@ -110,7 +110,7 @@ pub fn c_decode(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8]) -> i
 /// The same with `jxl.decode_part`. Returns -4 when there is nothing to show yet.
 @export("jxl_decode_part")
 pub fn c_decode_part(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8]) -> i32 {
-    let found = try { jxl.decode_part(file, max_pixels.to_u64())? } catch {
+    let found = try { provide { std.tasks.PoolTasks } { jxl.decode_part(file, max_pixels.to_u64())? } } catch {
         jxl.DecodeError.Malformed => return -1,
         jxl.DecodeError.Unsupported => return -2,
         jxl.DecodeError.TooLarge => return -3,
@@ -125,7 +125,7 @@ pub fn c_decode_part(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8])
 /// if the file wasn't made from one, or a number below 0 as `jxl_probe` does.
 @export("jxl_decode_jpeg")
 pub fn c_decode_jpeg(file: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
-    let found = try { jxl.decode_jpeg(file, max_pixels.to_u64())? } catch {
+    let found = try { provide { std.tasks.PoolTasks } { jxl.decode_jpeg(file, max_pixels.to_u64())? } } catch {
         jxl.DecodeError.Malformed => return -1,
         jxl.DecodeError.Unsupported => return -2,
         jxl.DecodeError.TooLarge => return -3,
@@ -141,7 +141,7 @@ pub fn c_decode_jpeg(file: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
 /// if there is none.
 @export("jxl_encode_jpeg")
 pub fn c_encode_jpeg(file: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
-    let .Some(packed) = jxl.encode_jpeg(file, max_pixels.to_u64()) else { return 0 }
+    let .Some(packed) = provide { std.tasks.PoolTasks } { jxl.encode_jpeg(file, max_pixels.to_u64()) } else { return 0 }
     if packed.len() <= out.len() {
         for i in 0..packed.len() { out[i] = packed[i] }
     }
@@ -151,7 +151,7 @@ pub fn c_encode_jpeg(file: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
 /// The same with `jxl.decode16`.
 @export("jxl_decode16")
 pub fn c_decode16(file: [u8], max_pixels: u32, mut rgba: [u16], mut icc: [u8]) -> i32 {
-    let picture = try { jxl.decode16(file, max_pixels.to_u64())? } catch {
+    let picture = try { provide { std.tasks.PoolTasks } { jxl.decode16(file, max_pixels.to_u64())? } } catch {
         jxl.DecodeError.Malformed => return -1,
         jxl.DecodeError.Unsupported => return -2,
         jxl.DecodeError.TooLarge => return -3,
@@ -178,7 +178,7 @@ pub fn c_decode_frames16(file: [u8], max_pixels: u32, mut rgba: [u16], mut icc: 
         let frames = jxl.frames(file, max_pixels.to_u64())?
         let at: u64 = 0
         for time in mut times {
-            let .Some(shown) = frames.next16()? else { return -1 }
+            let .Some(shown) = provide { std.tasks.PoolTasks } { frames.next16()? } else { return -1 }
             for i in 0..shown.rgba.len() { rgba[at + i] = shown.rgba[i] }
             at += shown.rgba.len()
             time = shown.milliseconds
@@ -202,7 +202,7 @@ pub fn c_decode_frames(file: [u8], max_pixels: u32, mut rgba: [u8], mut icc: [u8
         let frames = jxl.frames(file, max_pixels.to_u64())?
         let at: u64 = 0
         for time in mut times {
-            let .Some(shown) = frames.next()? else { return -1 }
+            let .Some(shown) = provide { std.tasks.PoolTasks } { frames.next()? } else { return -1 }
             for i in 0..shown.rgba.len() { rgba[at + i] = shown.rgba[i] }
             at += shown.rgba.len()
             time = shown.milliseconds

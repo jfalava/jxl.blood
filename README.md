@@ -114,7 +114,13 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 
 ## Use from Blood
 
-`jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
+`jxl` encodes pixels you already have. It has no dependencies and needs no capabilities. Your program decides
+whether it uses threads: functions that encode or decode need `std.tasks.Tasks`, and `std.tasks.PoolTasks` gives them
+all cores. That takes the capability `.Scheduler`. Files and pixels are the same with any number of threads.
+
+```blood
+let file = provide { std.tasks.PoolTasks } { save(rgba, width, height)? }
+```
 
 ```sh
 blood pkg add github:jfalava/jxl.blood@v0.28.0 --path jxl
@@ -122,7 +128,7 @@ blood pkg add github:jfalava/jxl.blood@v0.28.0 --path jxl
 
 ```blood
 /// Four bytes per pixel: red, green, blue, alpha. The empty bytes mean sRGB, or hold an ICC profile.
-fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
+fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
     jxl.encode(rgba, width, height, jxl.distance_for_quality(90.0), b"")?
 }
 ```
@@ -131,7 +137,7 @@ fn save(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
 
 ```blood
 /// Samples in BT.2100's colors on the PQ curve, which are numbers 9 and 16 in ITU-T H.273.
-fn save_hdr(rgba: [u16], width: u32, height: u32) -> Option<Vec<u8>> {
+fn save_hdr(rgba: [u16], width: u32, height: u32) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
     let meaning = jxl.Meaning.from_code(9, 16)?
     match try jxl.encode16_meant(rgba, width, height, 1.0, meaning) { .Ok(file) => .Some(file), .Err(_) => .None }
 }
@@ -141,7 +147,7 @@ fn save_hdr(rgba: [u16], width: u32, height: u32) -> Option<Vec<u8>> {
 
 ```blood
 /// `rgba`, `width`, `height` and `icc`, as `encode` takes them. Refuses files above 50 megapixels.
-fn load(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } { jxl.decode(file, 50_000_000)? }
+fn load(file: [u8]) -> jxl.Picture needs { std.tasks.Tasks } fails { jxl.DecodeError } { jxl.decode(file, 50_000_000)? }
 ```
 
 `jxl.decode16` returns samples of 16 bits, which HDR pictures need. `jxl.probe` tells how many bits the
@@ -149,7 +155,7 @@ source had. Of an animation, both return the first frame. `jxl.frames` decodes a
 
 ```blood
 /// How long an animation runs, in milliseconds. Each `shown` also has its pixels in `rgba`.
-fn duration(file: [u8]) -> f64 fails { jxl.DecodeError } {
+fn duration(file: [u8]) -> f64 needs { std.tasks.Tasks } fails { jxl.DecodeError } {
     let frames = jxl.frames(file, 50_000_000)?
     let total = 0.0
     loop {
@@ -171,7 +177,7 @@ API. Blood 0.0.23 can't hide the other public names, which can change at any tim
 
 ```blood
 /// Two pictures in turn, half a second each, without end.
-fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
+fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
     let all = jxl.Animation.new<u8>(width, height, jxl.distance_for_quality(90.0), b"", false)?
     all.add(one, 500.0)?
     all.add(other, 500.0)?
@@ -232,6 +238,10 @@ frame of an animation has one, with transparency or without.
   worst.
 - The same quality number gives sharp drawings fewer bytes than in `cjxl`, and less detail. Blue rings on
   black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
+- Threads help with groups of 256x256 pixels, or 1024x1024 in lossless files, so small pictures gain little. On four
+  cores, a 2268x1512 photo takes 0.24 s instead of 0.6 s at quality 90, and 1.1 s instead of 4 s without loss. Opening
+  the lossless file and writing a PNG takes 0.6 s instead of 1.3 s. More threads take more memory: that lossless photo
+  needs 273 MB on four cores and 97 MB on one. WebAssembly and block means still use one thread.
 - Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors can take longer,
   because the encoder also tries to store them exactly. A 2600x2200 page of text takes 2.5 s at quality 90.
   Above about a megapixel it first tries an eighth of the picture, and skips the exact file
@@ -239,8 +249,8 @@ frame of an animation has one, with transparency or without.
 - Lossless files are smaller than `cjxl` makes them at its default effort. Two photos took 2 and 3% less, 18
   transparent drawings and renders 0.4 to 41% less, and 19 screenshots and pages of text 2 to 85% less. Against
   lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
-- That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 3.8 s
-  to store exactly, where `cjxl` takes 4.2 s, and 1.5 s to open, where `djxl` takes 1.3 s. Two pages of text and
+- That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 4 s
+  to store exactly on one core, where `cjxl` takes 4.2 s, and 1.5 s to open, where `djxl` takes 1.3 s. Two pages of text and
   two drawings with transparency took 1.5 to 1.8 times as long as in `cjxl`.
 - Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
   smaller.

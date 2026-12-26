@@ -119,10 +119,10 @@ priv fn find_copies(tokens: Vec<u32>, width: u64) -> (Vec<Copyable>, Vec<Copyabl
 }
 
 /// Whether two tokens hold the same value. Their contexts don't matter.
-@inline
+@inline(always)
 priv fn same(a: u32, b: u32) -> bool { (a ^ b) & 0xff_ffff == 0 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hash(tokens: [u32], i: u64) -> u64 {
     let h = (tokens[i] & 0xff_ffff) * 0x9e37_79b1
@@ -155,7 +155,7 @@ priv fn first_prices(tokens: Vec<u32>, contexts: u64) -> Vec<f32> {
     out
 }
 
-@inline
+@inline(always)
 priv fn price(prices: [f32], context: u64, value: u32) -> f32 {
     let c = encode_uint(value)
     prices[context * ALPHABET + c.token.to_u64()] + c.nbits.to_f32()

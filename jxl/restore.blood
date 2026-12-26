@@ -486,10 +486,12 @@ priv fn plain_scales(s: Scales) -> Scales fails { DecodeError } {
     Scales { scale: s.scale, means: [1.0, 1.0, 1.0], base: s.base, per_step: s.per_step, in_means: s.in_means, contexts: s.contexts.clone() }
 }
 
-/// Reads one group, whose first block is at `bx`, `by`, and draws it in `px`: X, then Y, then B, for
-/// all blocks of the picture, or keeps its coefficients if there is room in `kept`. There is a reader per
+/// Reads one group, whose first block is at `bx`, `by`, and returns its pixels: X, then Y, then B, each `GROUP`
+/// wide and high, or keeps its coefficients if there is room in `kept`. There is a reader per
 /// pass, or for a partial file per pass that is there.
-priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut room: Room, mut readers: Vec<BitReader>, mut px: Vec<f32>, mut kept: Coefficients) fails { DecodeError } {
+priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut readers: Vec<BitReader>, mut kept: Coefficients) -> Vec<f32> fails { DecodeError } {
+    let room = Room.new(f)
+    let px = Vec.filled<f32>(if kept.values.len() > 0 { 0 } else { 3 * PLANE }, 0.0)
     let passes = readers.len()
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros: Vec<[u32; 3072]> = []
@@ -503,7 +505,6 @@ priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Cod
         values.push(Values.start(coder.passes[n].book, 0, mut readers[n]))
     }
     let blocks = f.bw * f.bh
-    let stride = f.bw * 8
     let boosts = [std.f32.pow(1.25, frame.x_scale.to_f32() - 2.0), 1.0, std.f32.pow(1.25, frame.b_scale.to_f32() - 2.0)]
     for row in 0..std.num.min(SIDE, f.bh - by) {
         for r in readers { r.check()? }
@@ -561,12 +562,13 @@ priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Cod
                 if col & ((1u64 << across) - 1) != 0 || row & ((1u64 << down) - 1) != 0 { continue }
                 let place = ((by + row) >> down) * f.bw + ((bx + col) >> across)
                 put_means(b, room.shares, f.means, c * blocks + place, f.bw, mut room.coeffs[c])
-                draw(code, room.coeffs[c], mut room.space, mut px, c * blocks * 64 + place / f.bw * 8 * stride + place % f.bw * 8, stride)
+                draw(code, room.coeffs[c], mut room.space, mut px, c * PLANE + (row >> down) * 8 * GROUP + (col >> across) * 8, GROUP)
             }
         }
     }
     for v in values { v.finish()? }
     for r in readers { r.check()? }
+    px
 }
 
 /// [[restored]] for eight values.

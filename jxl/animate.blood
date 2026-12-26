@@ -47,7 +47,7 @@ pub fn Animation.new<T: Sample + Copy>(width: u32, height: u32, distance: f32, i
 
 /// Adds a frame of four samples per pixel, to show for so many milliseconds. A frame like the last one only
 /// makes that stay longer.
-pub fn Animation.add<T: Sample + Copy + Eq + std.Storable>(mut a: Animation<T>, rgba: [T], milliseconds: f64) fails { Error } {
+pub fn Animation.add<T: Sample + Copy + Eq + std.Storable>(mut a: Animation<T>, rgba: [T], milliseconds: f64) needs { std.tasks.Tasks } fails { Error } {
     if rgba.len() != a.width.to_u64() * a.height.to_u64() * 4 { fail Error.BadSize }
     // The format would put a frame that takes no time together with the next one.
     let time = if milliseconds >= 1.0 { std.num.min(milliseconds, 1.0e9) } else { 1.0 }
@@ -65,7 +65,7 @@ pub fn Animation.add<T: Sample + Copy + Eq + std.Storable>(mut a: Animation<T>, 
 }
 
 /// The file with all frames. Fails if there are none.
-pub fn Animation.finish<T: Sample + Copy + Eq>(move a: Animation<T>) -> Vec<u8> fails { Error } {
+pub fn Animation.finish<T: Sample + Copy + Eq>(move a: Animation<T>) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     if a.next.len() == 0 { fail Error.BadSize }
     a.write_next(true)
     let exact = a.distance == 0.0 || a.few_colors && a.exact.bytes.len() <= a.close.bytes.len()
@@ -74,7 +74,7 @@ pub fn Animation.finish<T: Sample + Copy + Eq>(move a: Animation<T>) -> Vec<u8> 
 }
 
 /// Appends the last frame to the file, which has to start with one that covers the whole picture.
-priv fn Animation.write_next<T: Sample + Copy + Eq>(mut a: Animation<T>, last: bool) {
+priv fn Animation.write_next<T: Sample + Copy + Eq>(mut a: Animation<T>, last: bool) needs { std.tasks.Tasks } {
     let (w, h) = (a.width.to_u64(), a.height.to_u64())
     let first = a.before.len() == 0
     let area = if first { Area { x: 0, y: 0, w, h } } else { changed(a.before, a.next, w, h) }

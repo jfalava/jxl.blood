@@ -49,14 +49,14 @@ pub fn probe(file: [u8], max_pixels: u64) -> Info fails { DecodeError } {
 
 /// Decodes a file of up to `max_pixels` pixels. Values of more than 8 bits are rounded to 8. Of an
 /// animation, this is the first frame.
-pub fn decode(file: [u8], max_pixels: u64) -> Picture fails { DecodeError } {
+pub fn decode(file: [u8], max_pixels: u64) -> Picture needs { std.tasks.Tasks } fails { DecodeError } {
     let all = frames(file, max_pixels)?
     let .Some(first) = all.next()? else { fail .Malformed }
     Picture { rgba: first.rgba, width: all.width, height: all.height, icc: all.icc }
 }
 
 /// The same as [[decode]], with values rounded to 16 bits.
-pub fn decode16(file: [u8], max_pixels: u64) -> Picture16 fails { DecodeError } {
+pub fn decode16(file: [u8], max_pixels: u64) -> Picture16 needs { std.tasks.Tasks } fails { DecodeError } {
     let all = frames(file, max_pixels)?
     let .Some(first) = all.next16()? else { fail .Malformed }
     Picture16 { rgba: first.rgba, width: all.width, height: all.height, icc: all.icc }
@@ -65,7 +65,7 @@ pub fn decode16(file: [u8], max_pixels: u64) -> Picture16 fails { DecodeError } 
 /// Decodes what is there of a file whose rest is still on its way, such as the first frame of an animation. Parts
 /// without detail yet are blurred, or clear in lossless files. `.None` if there is nothing to show so far, which
 /// for some files lasts until the end. A damaged file can look like one that isn't all there.
-pub fn decode_part(file: [u8], max_pixels: u64) -> Option<Picture> fails { DecodeError } {
+pub fn decode_part(file: [u8], max_pixels: u64) -> Option<Picture> needs { std.tasks.Tasks } fails { DecodeError } {
     try {
         let all = start_frames(file, max_pixels, true)?
         let .Some(first) = all.next()? else { return .None }
@@ -152,19 +152,19 @@ pub fn count_frames(file: [u8], max_pixels: u64) -> u32 fails { DecodeError } {
 
 /// Decodes the next frame to show, with all that goes on top of each other for it. `.None` after the
 /// last one.
-pub fn Frames.next(mut f: Frames) -> Option<Shown> fails { DecodeError } {
+pub fn Frames.next(mut f: Frames) -> Option<Shown> needs { std.tasks.Tasks } fails { DecodeError } {
     let .Some((rgba, milliseconds)) = next_as<u8>(mut f)? else { return .None }
     .Some(Shown { rgba, milliseconds })
 }
 
 /// The same as [[Frames.next]], with values rounded to 16 bits.
-pub fn Frames.next16(mut f: Frames) -> Option<Shown16> fails { DecodeError } {
+pub fn Frames.next16(mut f: Frames) -> Option<Shown16> needs { std.tasks.Tasks } fails { DecodeError } {
     let .Some((rgba, milliseconds)) = next_as<u16>(mut f)? else { return .None }
     .Some(Shown16 { rgba, milliseconds })
 }
 
 /// The pixels of the next frame to show, and for how many milliseconds.
-priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> fails { DecodeError } {
+priv fn next_as<T: Sample + Copy>(mut f: Frames) -> Option<(Vec<T>, f64)> needs { std.tasks.Tasks } fails { DecodeError } {
     if f.done { return .None }
     check_work(mut f)?
     loop {
@@ -296,10 +296,9 @@ priv const FRAME_COST: u64 = 65_536
 
 /// Does all to a frame that comes before its colors become red, green and blue. Leaves it in the size to
 /// show.
-priv fn draw_all(header: Header, frame: Frame, stored: Vec<Content>, count: (u64, u64), mut content: Content) fails { DecodeError } {
+priv fn draw_all(header: Header, frame: Frame, stored: Vec<Content>, count: (u64, u64), mut content: Content) needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h) = (frame.width, frame.height)
     for c in 0..3u64 { stretch(c, frame.thinned[c].0, frame.thinned[c].1, w, h, mut content.sheet) }
-    if frame.filters.soften { soften(frame.filters.kernel, w, h, mut content.sheet) }
     smooth(content.limits, frame.filters, w, h, mut content.sheet)
     content.limits = []
     // Other channels as small as the colors get enlarged with them, after what is drawn on both.
@@ -381,40 +380,46 @@ impl Sample for u16 {
     fn byte(v: u16) -> u32 { (v.to_u32() + 128) / 257 }
 }
 
+/// Rows of a picture that a thread turns into samples at once.
+priv const DRAWN_ROWS: u64 = 64
+
 /// Turns a frame that is the whole picture into samples.
-priv fn draw_whole<T: Sample + Copy>(header: Header, frame: Frame, colors: Option<Unspace>, content: Content) -> Vec<T> {
+priv fn draw_whole<T: Sample + Copy>(header: Header, frame: Frame, colors: Option<Unspace>, content: Content) -> Vec<T> needs { std.tasks.Tasks } {
     let (w, h) = (header.width, header.height)
     let rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
     let sheet = content.sheet
-    for y in 0..h {
-        let (row, out) = (y * sheet.stride, y * w * 4)
-        let x: u64 = 0
-        if colors is .Some(space) {
-            // The same as below, for eight pixels at a time.
-            while x + 8 <= w && space.scene is .None {
-                let light = eight_lights(sheet, space, row + x)
-                for c in 0..3u64 {
-                    for i in 0..8u64 { rgba[out + (x + i) * 4 + c] = Sample.of<T>(space.number(c, light[c * 8 + i])) }
-                }
-                x += 8
-            }
-        }
-        while x < w {
-            let to = out + x * 4
+    std.tasks.par_for_chunks_mut<T>(mut rgba, DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
+        for i in 0..part.len() / (w * 4) {
+            let y = k * DRAWN_ROWS + i
+            let (row, out) = (y * sheet.stride, i * w * 4)
+            let x: u64 = 0
             if colors is .Some(space) {
-                let light = light_at(sheet, space, row + x)
-                for c in 0..3u64 { rgba[to + c] = Sample.of<T>(space.number(c, light[c])) }
-            } else {
-                let color = plain_color(sheet, frame.ycc, row + x)
-                for c in 0..3u64 { rgba[to + c] = Sample.of<T>(color[c]) }
+                // The same as below, for eight pixels at a time.
+                while x + 8 <= w && space.scene is .None {
+                    let light = eight_lights(sheet, space, row + x)
+                    for c in 0..3u64 {
+                        for n in 0..8u64 { part[out + (x + n) * 4 + c] = Sample.of<T>(space.number(c, light[c * 8 + n])) }
+                    }
+                    x += 8
+                }
             }
-            x += 1
+            while x < w {
+                let to = out + x * 4
+                if colors is .Some(space) {
+                    let light = light_at(sheet, space, row + x)
+                    for c in 0..3u64 { part[to + c] = Sample.of<T>(space.number(c, light[c])) }
+                } else {
+                    let color = plain_color(sheet, frame.ycc, row + x)
+                    for c in 0..3u64 { part[to + c] = Sample.of<T>(color[c]) }
+                }
+                x += 1
+            }
         }
-    }
-    if header.alpha is .Some(n) {
-        let alpha = content.extras[n]
-        for i in 0..w * h { rgba[i * 4 + 3] = Sample.of<T>(alpha.px[i]) }
-    }
+        if header.alpha is .Some(n) {
+            let alpha = content.extras[n]
+            for i in 0..part.len() / 4 { part[i * 4 + 3] = Sample.of<T>(alpha.px[k * DRAWN_ROWS * w + i]) }
+        }
+    })
     rgba
 }
 
@@ -467,42 +472,45 @@ priv const XYB_SCALES: [f32; 3] = [22.995788804, 1.183000077, 1.502141333]
 priv const XYB_OFFSETS: [f32; 2] = [0.015386134, 0.27770459]
 
 /// Rounds a finished picture to samples, with all that its channels do to the colors.
-priv fn samples_of<T: Sample + Copy>(header: Header, colors: Option<Unspace>, inks: Option<Inks>, picture: Canvas) -> Vec<T> {
+priv fn samples_of<T: Sample + Copy>(header: Header, colors: Option<Unspace>, inks: Option<Inks>, picture: Canvas) -> Vec<T> needs { std.tasks.Tasks } {
     let size = picture.w * picture.h
     let out = Vec.filled<T>(4 * size, Sample.of<T>(1.0))
     let plain = is_whole(header)
     let black = black_of(header)
-    for i in 0..size {
-        let color = [picture.px[i], picture.px[size + i], picture.px[2 * size + i]]
-        if !plain {
-            for n in 0..header.extras.len() {
-                if header.extras[n].kind is .Spot(ink) {
-                    let share = ink[3] * picture.px[(3 + n) * size + i]
-                    for c in 0..3u64 { color[c] = share * ink[c] + (1.0 - share) * color[c] }
+    std.tasks.par_for_chunks_mut<T>(mut out, DRAWN_ROWS * picture.w * 4, |k: u64, mut part: [T]| {
+        for j in 0..part.len() / 4 {
+            let i = k * DRAWN_ROWS * picture.w + j
+            let color = [picture.px[i], picture.px[size + i], picture.px[2 * size + i]]
+            if !plain {
+                for n in 0..header.extras.len() {
+                    if header.extras[n].kind is .Spot(ink) {
+                        let share = ink[3] * picture.px[(3 + n) * size + i]
+                        for c in 0..3u64 { color[c] = share * ink[c] + (1.0 - share) * color[c] }
+                    }
                 }
             }
-        }
-        if header.alpha is .Some(n) {
-            let opaque = picture.px[(3 + n) * size + i]
-            if header.extras[n].multiplied {
-                for c in 0..3u64 { color[c] /= std.num.max(opaque, 1.4901161e-08) }
+            if header.alpha is .Some(n) {
+                let opaque = picture.px[(3 + n) * size + i]
+                if header.extras[n].multiplied {
+                    for c in 0..3u64 { color[c] /= std.num.max(opaque, 1.4901161e-08) }
+                }
+                part[j * 4 + 3] = Sample.of<T>(opaque)
             }
-            out[i * 4 + 3] = Sample.of<T>(opaque)
+            if black is .Some(n) {
+                // 1 means no ink.
+                let left = picture.px[(3 + n) * size + i]
+                color = if inks is .Some(k) {
+                    k.on_screen([1.0 - color[0], 1.0 - color[1], 1.0 - color[2], 1.0 - left])
+                } else { [color[0] * left, color[1] * left, color[2] * left] }
+            }
+            if header.meaning.xyb && colors is .Some(space) {
+                let y = color[1] / XYB_SCALES[1]
+                let light = light_from(color[0] / XYB_SCALES[0] - XYB_OFFSETS[0], y, color[2] / XYB_SCALES[2] - XYB_OFFSETS[1] + y, space)
+                for c in 0..3u64 { color[c] = space.value(c, light[c]) }
+            }
+            for c in 0..3u64 { part[j * 4 + c] = Sample.of<T>(color[c]) }
         }
-        if black is .Some(n) {
-            // 1 means no ink.
-            let left = picture.px[(3 + n) * size + i]
-            color = if inks is .Some(k) {
-                k.on_screen([1.0 - color[0], 1.0 - color[1], 1.0 - color[2], 1.0 - left])
-            } else { [color[0] * left, color[1] * left, color[2] * left] }
-        }
-        if header.meaning.xyb && colors is .Some(space) {
-            let y = color[1] / XYB_SCALES[1]
-            let light = light_from(color[0] / XYB_SCALES[0] - XYB_OFFSETS[0], y, color[2] / XYB_SCALES[2] - XYB_OFFSETS[1] + y, space)
-            for c in 0..3u64 { color[c] = space.value(c, light[c]) }
-        }
-        for c in 0..3u64 { out[i * 4 + c] = Sample.of<T>(color[c]) }
-    }
+    })
     out
 }
 
