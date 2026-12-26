@@ -294,7 +294,7 @@ files with layers and an animation. Lossless pixels have to be exact. Lossy ones
 of `djxl`'s.
 
 With Valgrind installed, `node cli/speed.mjs OLD_BJXL out/bjxl` compares how many instructions two builds take to
-encode and decode eight pictures. CI runs it against the last release, and fails if one takes over 10% more.
+encode and decode ten pictures. CI runs it against the last release, and fails if one takes over 10% more.
 
 ## Licence
 
