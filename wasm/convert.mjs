@@ -19,11 +19,8 @@ const DECODE_FAILURES = {
   "-3": "the picture or its frames have more than maxPixels pixels",
 };
 
-/**
- * A fresh instance with `file` or pixels in its memory. Each call needs one, because WebAssembly memory never
- * shrinks.
- */
-function start(module, file) {
+/** An instance of its own for nearly every call, because WebAssembly memory never shrinks. */
+function fresh(module) {
   const { exports: wasm } = new WebAssembly.Instance(module, {});
   wasm.__wasm_call_ctors?.();
   const alloc = (size) => {
@@ -31,6 +28,11 @@ function start(module, file) {
     if (at === 0) throw new Error("jxl: out of memory");
     return at;
   };
+  return { wasm, alloc };
+}
+
+/** An instance with `file` or pixels in its memory. */
+function start(module, file, { wasm, alloc } = fresh(module)) {
   const input = alloc(file.length);
   new Uint8Array(wasm.memory.buffer).set(file, input);
   return { wasm, alloc, input };
@@ -88,6 +90,107 @@ export function encode(module, rgba, width, height, { quality = 90, maxBytes = 3
   const output = alloc(maxBytes);
   const size = checked(run(input, rgba.length, width, height, rated(quality), output, maxBytes), ENCODE_FAILURES);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
+}
+
+/** Pixels per side of the tiles that lossless files consist of. It is `EXACT_GROUP` in jxl/encode.blood. */
+const TILE = 1024;
+
+/**
+ * A part of a picture, for `encodeTile`. It can be posted to a worker, and `rgba.buffer` transferred.
+ *
+ * @typedef {{ rgba: Uint8Array<ArrayBuffer> | Uint16Array<ArrayBuffer>, width: number, height: number, alpha: boolean, whole: boolean }} Tile
+ */
+
+/**
+ * Encodes pixels without loss in several workers at once. The result has the same bytes as that of `encode` with
+ * `quality` 100. Pictures of up to 1024x1024 pixels are one tile, so they only leave the calling thread.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Uint8Array | Uint8ClampedArray | Uint16Array} rgba As for `encode`.
+ * @param {number} width
+ * @param {number} height
+ * @param {((tile: Tile) => Uint8Array | Promise<Uint8Array>)[]} workers A function for each worker. It gets one tile
+ *   at a time, and returns what `encodeTile` makes of it there.
+ * @returns {Promise<Uint8Array<ArrayBuffer>>}
+ */
+export async function encodeTiles(module, rgba, width, height, workers) {
+  if (![width, height].every((side) => Number.isInteger(side) && side > 0 && side < 65536) || rgba.length !== width * height * 4) checked(-2, ENCODE_FAILURES);
+  if (workers.length === 0) throw new RangeError("jxl: workers is empty");
+  // As `encode` does, 16 bits that say no more than 8 become 8, and alpha is left out if all is opaque.
+  const deep = rgba instanceof Uint16Array && rgba.some((v) => v % 257 !== 0);
+  const opaque = rgba instanceof Uint16Array ? 65535 : 255;
+  let alpha = false;
+  for (let i = 3; i < rgba.length && !alpha; i += 4) alpha = rgba[i] !== opaque;
+  const across = Math.ceil(width / TILE);
+  const count = across * Math.ceil(height / TILE);
+  const cut = (i) => {
+    const [x, y] = [(i % across) * TILE, Math.floor(i / across) * TILE];
+    const [w, h] = [Math.min(TILE, width - x), Math.min(TILE, height - y)];
+    const part = new (deep ? Uint16Array : Uint8Array)(w * h * 4);
+    for (let row = 0; row < h; row++) {
+      const from = ((y + row) * width + x) * 4;
+      const line = rgba.subarray(from, from + w * 4);
+      part.set(rgba instanceof Uint16Array && !deep ? line.map((v) => v / 257) : line, row * w * 4);
+    }
+    return { rgba: part, width: w, height: h, alpha, whole: count === 1 };
+  };
+  const files = Array(count);
+  let next = 0;
+  const lanes = await Promise.allSettled(
+    workers.map(async (run) => {
+      try {
+        while (next < count) {
+          const i = next++;
+          files[i] = await run(cut(i));
+        }
+      } catch (error) {
+        next = count;
+        throw error;
+      }
+    }),
+  );
+  // Only now, so that no worker is busy anymore and all can be used again.
+  for (const lane of lanes) if (lane.status === "rejected") throw lane.reason;
+  if (count === 1) return files[0];
+  const bytes = new Uint8Array(files.reduce((sum, { length }) => sum + length, 0));
+  files.reduce((at, file) => (bytes.set(file, at), at + file.length), 0);
+  const { wasm, alloc, input } = start(module, bytes);
+  const sizes = alloc(count * 4);
+  // The header, and at most 4 bytes for the size of each section.
+  const room = bytes.length + count * 8 + 4096;
+  const output = alloc(room);
+  new Uint32Array(wasm.memory.buffer, sizes, count).set(files.map(({ length }) => length));
+  const size = checked(wasm.jxl_join_groups(input, bytes.length, sizes, count, width, height, +alpha, +deep, output, room), ENCODE_FAILURES);
+  return new Uint8Array(wasm.memory.buffer, output, size).slice();
+}
+
+/** The instance that encoded the last tile, by module. New ones would take 200 MB each until they are collected. */
+const kept = new WeakMap();
+
+/**
+ * Encodes a tile that `encodeTiles` passed on. Call it in a worker, with the same `module` each time: it keeps up to
+ * about 200 MB of memory for the next tile, until the worker ends.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Tile} tile
+ * @returns {Uint8Array<ArrayBuffer>}
+ */
+export function encodeTile(module, { rgba, width, height, alpha, whole }) {
+  // Noise takes about as many bytes as its pixels.
+  const room = rgba.byteLength * 2 + 4096;
+  if (whole) return encode(module, rgba, width, height, { quality: 100, maxBytes: room });
+  const last = kept.get(module);
+  // Only one that gets to the end can be used again.
+  kept.delete(module);
+  const { wasm, alloc, input } = start(module, new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength), last);
+  const run = rgba instanceof Uint16Array ? wasm.jxl_encode_group16 : wasm.jxl_encode_group;
+  const output = alloc(room);
+  const size = checked(run(input, rgba.length, width, height, +alpha, output, room), ENCODE_FAILURES);
+  const file = new Uint8Array(wasm.memory.buffer, output, size).slice();
+  wasm.blood_free(output, room);
+  wasm.blood_free(input, rgba.byteLength);
+  kept.set(module, { wasm, alloc });
+  return file;
 }
 
 /**

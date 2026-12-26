@@ -40,6 +40,47 @@ pub fn c_encode16(rgba: [u16], width: u32, height: u32, quality: f32, mut out: [
     bytes.len().to_i32()
 }
 
+/// `jxl.encode_group` for JavaScript. `alpha` is 0 or 1. Returns the same as `jxl_encode`.
+@export("jxl_encode_group")
+pub fn c_encode_group(rgba: [u8], width: u32, height: u32, alpha: u32, mut out: [u8]) -> i32 {
+    encode_group<u8>(rgba, width, height, alpha, mut out)
+}
+
+/// The same with 16 bits per sample.
+@export("jxl_encode_group16")
+pub fn c_encode_group16(rgba: [u16], width: u32, height: u32, alpha: u32, mut out: [u8]) -> i32 {
+    encode_group<u16>(rgba, width, height, alpha, mut out)
+}
+
+priv fn encode_group<T: jxl.Sample + Copy>(rgba: [T], width: u32, height: u32, alpha: u32, mut out: [u8]) -> i32 {
+    let bytes = try { jxl.encode_group<T>(rgba, width, height, alpha == 1)? } catch {
+        jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
+    }
+    if bytes.len() > out.len() { return -3 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i32()
+}
+
+/// `jxl.join_groups` for JavaScript, of groups one after another in `bytes`, with how many bytes each has in
+/// `sizes`. `alpha` and `deep` are 0 or 1. Returns the same as `jxl_encode`.
+@export("jxl_join_groups")
+pub fn c_join_groups(bytes: [u8], sizes: [u32], width: u32, height: u32, alpha: u32, deep: u32, mut out: [u8]) -> i32 {
+    let groups: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for size in sizes {
+        let end = at + size.to_u64()
+        if end > bytes.len() { return -2 }
+        groups.push(bytes[at..end].to_vec())
+        at = end
+    }
+    let file = try { jxl.join_groups(groups, width, height, alpha == 1, deep == 1)? } catch {
+        jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
+    }
+    if file.len() > out.len() { return -3 }
+    for i in 0..file.len() { out[i] = file[i] }
+    file.len().to_i32()
+}
+
 /// `jxl.Animation` for JavaScript, of frames one after another in `rgba`, with how many milliseconds to show
 /// each in `times`. Returns the same as `jxl_encode`.
 @export("jxl_encode_frames")

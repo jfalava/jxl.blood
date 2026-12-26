@@ -202,38 +202,17 @@ priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool
 /// The same for how much more or less there is in each sample than `below`, unless that is empty. Returns
 /// false, with half a frame written, if that is sure to take more than `limit` bytes.
 priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) -> bool needs { std.tasks.Tasks } {
-    out.write(1, 0) // frame header with explicit fields
-    out.write(2, 0) // regular frame
-    out.write(1, 1) // modular
-    out.write(2, 0) // no flags
-    out.write(1, 0) // not YCbCr
-    out.write(2, 0) // no upsampling
-    if alpha { out.write(2, 0) } // nor of alpha
-    out.write(2, 3) // groups of 1024
-    out.write(2, 0) // one pass
-    write_frame_end(0, false, alpha, turn, mut out)
-
+    write_exact_header(alpha, turn, mut out)
     let deep = is_deep<T>()
-    let global = BitWriter.new()
-    global.write(1, 1) // default DC weights
     let sections: Vec<BitWriter> = []
     if w <= EXACT_GROUP && h <= EXACT_GROUP {
+        let global = BitWriter.new()
+        global.write(1, 1) // default DC weights
         global.write(1, 0) // no shared tree
         if !write_picture(change_planes<T>(rgba, below, w, h, 0, 0, alpha), true, deep, limit, mut global) { return false }
         sections.push(move global)
     } else {
-        // A shared tree of one leaf, which only the empty sub-image refers to.
-        global.write(1, 1)
-        let leaf: Vec<u32> = []
-        write_leaf(ZERO, 0, mut leaf)
-        write_tree(leaf, mut global)
-        global.write(1, 0) // no LZ77
-        write_coded([], identity(1), mut global)
-        write_empty(mut global)
-        sections.push(move global)
-        // DC groups, then the AC global section.
-        let side = EXACT_GROUP * 8
-        for _ in 0..((w + side - 1) / side) * ((h + side - 1) / side) + 1 { sections.push(BitWriter.new()) }
+        sections = before_groups(w, h)
         let across = (w + EXACT_GROUP - 1) / EXACT_GROUP
         let places: Vec<u64> = []
         for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) { places.push(i) }
@@ -259,6 +238,66 @@ priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, a
     }
     write_sections(move sections, mut out)
     true
+}
+
+priv fn write_exact_header(alpha: bool, turn: Option<Turn>, mut out: BitWriter) {
+    out.write(1, 0) // frame header with explicit fields
+    out.write(2, 0) // regular frame
+    out.write(1, 1) // modular
+    out.write(2, 0) // no flags
+    out.write(1, 0) // not YCbCr
+    out.write(2, 0) // no upsampling
+    if alpha { out.write(2, 0) } // nor of alpha
+    out.write(2, 3) // groups of 1024
+    out.write(2, 0) // one pass
+    write_frame_end(0, false, alpha, turn, mut out)
+}
+
+/// The sections of an exact frame that come before those of its groups, if it has several.
+priv fn before_groups(w: u64, h: u64) -> Vec<BitWriter> {
+    let global = BitWriter.new()
+    global.write(1, 1) // default DC weights
+    // A shared tree of one leaf, which only the empty sub-image refers to.
+    global.write(1, 1)
+    let leaf: Vec<u32> = []
+    write_leaf(ZERO, 0, mut leaf)
+    write_tree(leaf, mut global)
+    global.write(1, 0) // no LZ77
+    write_coded([], identity(1), mut global)
+    write_empty(mut global)
+    let sections: Vec<BitWriter> = [move global]
+    // DC groups, then the AC global section.
+    let side = EXACT_GROUP * 8
+    for _ in 0..((w + side - 1) / side) * ((h + side - 1) / side) + 1 { sections.push(BitWriter.new()) }
+    sections
+}
+
+/// Encodes one group of a picture that has several, exactly, for [[join_groups]]. That way, threads that share no
+/// memory can encode a picture together. `rgba` has the pixels of the group alone, which is 1024 pixels wide and
+/// high unless the picture ends before. `alpha` says whether any pixel of the whole picture isn't opaque.
+pub fn encode_group<T: Sample + Copy>(rgba: [T], width: u32, height: u32, alpha: bool) -> Vec<u8> fails { Error } {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    if w == 0 || h == 0 || w > EXACT_GROUP || h > EXACT_GROUP || rgba.len() != w * h * 4 { fail Error.BadSize }
+    let out = BitWriter.new()
+    let _ = write_picture(group_planes<T>(rgba, w, h, EXACT_GROUP, 0, 0, 0, if alpha { 4 } else { 3 }), true, is_deep<T>(), std.u64.MAX, mut out)
+    out.finish()
+}
+
+/// The file with the groups that [[encode_group]] returned, by row. It is the one that [[encode]] makes at distance 0
+/// without a profile. `deep` says that samples have 16 bits.
+pub fn join_groups(groups: Vec<Vec<u8>>, width: u32, height: u32, alpha: bool, deep: bool) -> Vec<u8> fails { Error } {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let count = ((w + EXACT_GROUP - 1) / EXACT_GROUP) * ((h + EXACT_GROUP - 1) / EXACT_GROUP)
+    if w > 65_535 || h > 65_535 || count < 2 || groups.len() != count { fail Error.BadSize }
+    let out = BitWriter.new()
+    write_image_header(width, height, false, alpha, deep, looks([], .None, 0.0, deep).1, .None, mut out)
+    out.align()
+    write_exact_header(alpha, .None, mut out)
+    let sections = before_groups(w, h)
+    for group in groups { sections.push(BitWriter { bytes: group.clone(), pending: 0, used: 0 }) }
+    write_sections(move sections, mut out)
+    let stream = out.finish()
+    if needs_wide(false, alpha, deep) { boxed(stream) } else { stream }
 }
 
 /// Channels `c0..c1` of the pixels in one group.

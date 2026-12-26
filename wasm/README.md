@@ -1,7 +1,7 @@
 # @jfalava/jxl
 
 A JPEG XL encoder and decoder in one WebAssembly module of 0.9 MB after gzip, without dependencies. It runs in browsers,
-workers, Node and Bun, on one thread, so it needs no `SharedArrayBuffer`. It is written in
+workers, Node and Bun, and needs no `SharedArrayBuffer`, because each call runs on one thread. It is written in
 [Blood](https://blood-lang.org), which is pre-alpha, and so is this.
 
 You compile the module once and pass it to each call. Calls block until they are done, so in a browser make them in
@@ -27,9 +27,54 @@ const module = new WebAssembly.Module(readFileSync(fileURLToPath(import.meta.res
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
+Lossless files take longest. `encodeTiles` shares that work between workers that you start, and makes the same file as
+`encode` with quality 100. It still needs no `SharedArrayBuffer`. Give each worker this script, `tile-worker.js`:
+
+```js
+import { encodeTile } from "@jfalava/jxl";
+
+let module;
+onmessage = ({ data }) => {
+  if (data instanceof WebAssembly.Module) module = data;
+  else postMessage(encodeTile(module, data));
+};
+```
+
+Then pass a function for each worker, which gets one tile of up to 1024x1024 pixels at a time:
+
+```js
+import { encodeTiles } from "@jfalava/jxl";
+
+const workers = Array.from({ length: 4 }, () => new Worker(new URL("./tile-worker.js", import.meta.url), { type: "module" }));
+for (const worker of workers) worker.postMessage(module);
+const send = (worker) => (tile) =>
+  new Promise((resolve, reject) => {
+    worker.onmessage = ({ data }) => resolve(data);
+    worker.onerror = reject;
+    worker.postMessage(tile, [tile.rgba.buffer]);
+  });
+const file = await encodeTiles(module, data, width, height, workers.map(send));
+for (const worker of workers) worker.terminate();
+```
+
+With four workers, three photos of 2268x1512 pixels took 1.2 to 2.1 s, where `encode` took 4.5 to 6.3 s. More workers
+only help with larger pictures: with eight, one of 5000x3333 took 3.2 s instead of 19 s. Each takes up to about 200 MB
+of memory, so start fewer on phones.
+
+In Node, workers from `node:worker_threads` have no `onmessage`. There, the script starts with
+`parentPort.on("message", (data) => {` and answers with `parentPort.postMessage`, and `send` is:
+
+```js
+const send = (worker) => async (tile) => {
+  worker.postMessage(tile, [tile.rgba.buffer]);
+  return (await once(worker, "message"))[0]; // from node:events
+};
+```
+
 | Function | What it does |
 | --- | --- |
 | `encode` | Pixels to JPEG XL, with 8 or 16 bits per sample |
+| `encodeTiles`, `encodeTile` | Pixels to lossless JPEG XL, in several workers |
 | `encodeFrames` | Frames to an animation |
 | `convert` | A JPEG, PNG, WebP, GIF, BMP, QOI or PPM file to JPEG XL |
 | `probe` | The size of a JPEG XL picture, from the first bytes of a file |

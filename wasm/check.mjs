@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames, encodeJpeg, probe } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames, encodeJpeg, encodeTile, encodeTiles, probe } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -1188,6 +1188,72 @@ for (const [name, w, h, base64] of [
       check(`${name} with maxPixels ${maxPixels}`, found !== fits && (found ? "took it" : "refused it"));
     }
   }
+}
+
+// Workers that encode a picture together have to make the file that one does. In the last cases, only the last tile
+// has clear pixels, or samples that need 16 bits, which changes how all others are written.
+{
+  // Moves the tile like posting it does. Every second result is late, so that they come out of order.
+  const worker = async (tile) => {
+    const file = encodeTile(module, structuredClone(tile, { transfer: [tile.rgba.buffer] }));
+    if (tile.width === TILE) await new Promise((done) => setTimeout(done, 20));
+    return file;
+  };
+  const TILE = 1024;
+  const pixels = (w, h, Samples, last = []) => {
+    const step = Samples === Uint16Array ? 257 : 1;
+    const rgba = Samples.from({ length: w * h * 4 }, (_, i) => (i % 4 === 3 ? 255 : (i * 7 + (i >> 9) * 31 + ((i * i) >> 7)) & 255) * step);
+    rgba.set(last, rgba.length - last.length);
+    return rgba;
+  };
+  for (const [name, w, h, rgba] of [
+    ["one pixel", 1, 1, pixels(1, 1, Uint8Array)],
+    ["one tile", 1024, 30, pixels(1024, 30, Uint8ClampedArray)],
+    ["four tiles", 1030, 1029, pixels(1030, 1029, Uint8Array)],
+    ["nine tiles", 9, 8193, pixels(9, 8193, Uint8Array)],
+    ["clear pixels in the last tile", 1030, 40, pixels(1030, 40, Uint8Array, [9])],
+    ["16 bits that fit in 8", 1030, 40, pixels(1030, 40, Uint16Array)],
+    ["16 bits in the last tile", 1030, 40, pixels(1030, 40, Uint16Array, [1000, 65535])],
+    ["16 bits and clear pixels in the last tile", 1030, 40, pixels(1030, 40, Uint16Array, [1000])],
+    ["a part of a buffer", 1030, 40, pixels(1030, 41, Uint16Array).subarray(1030 * 4)],
+  ]) {
+    const file = await encodeTiles(module, rgba, w, h, [worker, worker, worker]);
+    check(`${name} in workers`, Buffer.compare(file, encode(module, rgba, w, h, { quality: 100 })) && "a different file");
+  }
+
+  // Tiles share an instance, also after one that fails.
+  const tile = { rgba: pixels(40, 30, Uint8Array), width: 40, height: 30, alpha: false, whole: false };
+  const first = encodeTile(module, tile);
+  let refused = false;
+  try {
+    encodeTile(module, { ...tile, width: 41 });
+  } catch {
+    refused = true;
+  }
+  check("a tile of the wrong size", !refused && "encoded");
+  check("the tile after it", Buffer.compare(first, encodeTile(module, tile)) && "a different file");
+
+  // When one fails, the others finish what they have, and get nothing new.
+  let [started, finished] = [0, 0];
+  const slow = async () => {
+    started++;
+    await new Promise((done) => setTimeout(done, 50));
+    finished++;
+    return new Uint8Array(1);
+  };
+  const broken = async () => {
+    throw new Error("broken worker");
+  };
+  for (const [name, w, workers, reason] of [["a broken worker", 9, [slow, broken, slow], /^broken worker$/], ["no workers", 9, [], /workers is empty/], ["too few pixels", 10, [slow], /four bytes per pixel/]]) {
+    let message = "encoded";
+    try {
+      await encodeTiles(module, pixels(9, 8193, Uint8Array), w, 8193, workers);
+    } catch (error) {
+      message = error.message;
+    }
+    check(name, !reason.test(message) && message);
+  }
+  check("the others of a broken worker", (started !== 2 || finished !== 2) && `${started} started and ${finished} finished`);
 }
 
 // The module would take the first three for quality 0, without a word.

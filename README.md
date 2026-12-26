@@ -52,6 +52,8 @@ const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.
 const file = encode(module, data, width, height, { quality: 90 });
 ```
 
+`encodeTiles` shares the work of a lossless file between several workers. [The npm package's README](wasm/README.md) shows how.
+
 Each [release](https://github.com/jfalava/jxl.blood/releases) has the built `jxl.wasm`, the `convert.mjs` that
 goes with it, and both as an npm package, `@jfalava/jxl`. [Its README](wasm/README.md) shows how to load it.
 
@@ -250,7 +252,8 @@ frame of an animation has one, with transparency or without.
 - Threads help with groups of 256x256 pixels, or 1024x1024 in lossless files, so small pictures gain little. On four
   cores, a 2268x1512 photo takes 0.24 s instead of 0.6 s at quality 90, and 1.1 s instead of 4 s without loss. Opening
   the lossless file and writing a PNG takes 0.6 s instead of 1.3 s. More threads take more memory: that lossless photo
-  needs 273 MB on four cores and 97 MB on one. WebAssembly and block means still use one thread.
+  needs 273 MB on four cores and 97 MB on one. Block means still use one thread. So does WebAssembly, where only
+  `encodeTiles` can use more.
 - Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors can take longer,
   because the encoder also tries to store them exactly. A 2600x2200 page of text takes 2.5 s at quality 90.
   Above about a megapixel it first tries an eighth of the picture, and skips the exact file
