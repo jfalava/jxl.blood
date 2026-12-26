@@ -168,7 +168,7 @@ priv fn filter_row(filter: u8, above: [u8], here: [u8], pixel: u64, mut out: [u8
 }
 
 /// What a PNG filter expects a byte to be, from those of the pixels around it.
-@inline
+@inline(always)
 priv fn guess_byte(filter: u8, left: i32, top: i32, corner: i32) -> i32 {
     match filter {
         0 => 0,
@@ -176,11 +176,15 @@ priv fn guess_byte(filter: u8, left: i32, top: i32, corner: i32) -> i32 {
         2 => top,
         3 => (left + top) / 2,
         _ => {
-            let (a, b, c) = ((top - corner).abs(), (left - corner).abs(), (left + top - 2 * corner).abs())
+            let (a, b, c) = (apart(top, corner), apart(left, corner), apart(left + top, 2 * corner))
             if a <= b && a <= c { left } else if b <= c { top } else { corner }
         },
     }
 }
+
+/// How far two numbers are from each other. Blood 0.0.23 doesn't always inline `abs`, which this needs for each byte.
+@inline(always)
+priv fn apart(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
 
 priv fn add_chunk(name: [u8], body: [u8], mut out: Vec<u8>) {
     push_u32(body.len().to_u32(), mut out)
