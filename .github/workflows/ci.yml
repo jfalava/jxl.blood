@@ -44,14 +44,20 @@ jobs:
       - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
       - run: node wasm/check.mjs out/jxl.wasm out/bjxl
       - run: node wasm/fuzz.mjs out/jxl.wasm
-      # Built with the same compiler, so this doesn't show what a new version of Blood changes.
+      # Built with the version of Blood that release used, so this also shows what a new one makes slower.
       - name: No slower than the last release
         run: |
           tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD^)
           echo "Comparing with $tag"
           mkdir "$RUNNER_TEMP/old"
           git archive "$tag" | tar x -C "$RUNNER_TEMP/old"
-          (cd "$RUNNER_TEMP/old" && blood pkg fetch && blood build bjxl.main -o "$RUNNER_TEMP/old-bjxl")
+          (
+            cd "$RUNNER_TEMP/old"
+            BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+            export BLOOD_TOOLCHAIN BLOOD_TOOLCHAIN_AUTO=1
+            blood pkg fetch
+            blood build bjxl.main -o "$RUNNER_TEMP/old-bjxl"
+          )
           node cli/speed.mjs "$RUNNER_TEMP/old-bjxl" out/bjxl
       - name: Pack the npm package
         run: |
