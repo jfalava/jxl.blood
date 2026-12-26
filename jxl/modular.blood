@@ -66,7 +66,7 @@ priv fn write_planes(move planes: Vec<Plane>, mix: u64, shift: u32, limit: u64, 
 
     let n = planes[0].px.len()
     if n >= LEAST_LEARNED && !all_flat(planes) {
-        write_learned(move planes, true, limit, mut w)
+        write_learned(move planes, 0, limit, mut w)
         return
     }
     // Few values can't pay for many histograms.

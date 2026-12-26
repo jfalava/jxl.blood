@@ -411,8 +411,13 @@ priv fn best_cut(s: Samples, from: u64, to: u64, symbols: u64, log: Vec<f64>, cl
     if hopeless { Cut { property: 0, bin: 0, saved: 0.0, high: 0, low: 0 } } else { best }
 }
 
-/// Writes planes with a tree of their own, after the header of their sub-image.
-priv fn write_learned(move planes: Vec<Plane>, repeats: bool, limit: u64, mut w: BitWriter) {
+/// How many times the bytes of a palette with copies a tree must take for copies to help it too. In 54 groups of
+/// drawings and pages of text, they saved up to 1% below 1.03 times, and 27 to 34% above 1.27.
+priv const BEHIND: f64 = 1.1
+
+/// Writes planes with a tree of their own, after the header of their sub-image. `copied` is how many bytes they
+/// take as a palette with copies, or 0 if that isn't known.
+priv fn write_learned(move planes: Vec<Plane>, copied: u64, limit: u64, mut w: BitWriter) {
     let set = Set { channels: [], palettes: 0, bits: 0, changes: [], tuning: USUAL_TUNING }
     let weighed: Vec<Weighed> = []
     let (size, widest) = (0u64, 0u64)
@@ -447,7 +452,8 @@ priv fn write_learned(move planes: Vec<Plane>, repeats: bool, limit: u64, mut w:
     let map: Vec<u8> = []
     for group in gather(mut histograms, MAX_SHARED).0 { map.push(group.to_u8()) }
     for i in 0..tokens.len() { tokens[i] = word(map[places[i]].to_u32(), tokens[i]) }
-    write_values(tokens, move map, widest, repeats && is_repetitive(tokens), limit, mut w)
+    let repeats = is_repetitive(tokens) && size_of(tokens, count_contexts(map)) > copied.to_f64() * BEHIND
+    write_values(tokens, move map, widest, repeats, limit, mut w)
 }
 
 /// Appends how far the values of channel `c` are from what their leaf predicts, and which leaf that is.

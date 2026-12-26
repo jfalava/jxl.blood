@@ -237,9 +237,17 @@ priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, a
         let across = (w + EXACT_GROUP - 1) / EXACT_GROUP
         let places: Vec<u64> = []
         for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) { places.push(i) }
+        // Bytes of all groups so far. Once they are too many, the rest would be too.
+        let taken = std.sync.Atomic.new(0u64)
         let groups = std.tasks.par_map_dynamic<u64, Option<BitWriter>>(places, 1, |i| -> Option<BitWriter> {
+            if taken.load(.Relaxed) > limit { return .None }
             let s = BitWriter.new()
-            if write_picture(change_planes<T>(rgba, below, w, h, i % across, i / across, alpha), true, deep, limit, mut s) { .Some(s) } else { .None }
+            if write_picture(change_planes<T>(rgba, below, w, h, i % across, i / across, alpha), true, deep, limit, mut s) {
+                let _ = taken.fetch_add(s.bytes.len(), .Relaxed)
+                .Some(s)
+            } else {
+                .None
+            }
         })
         let size: u64 = 0
         for group in groups {
