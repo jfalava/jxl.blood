@@ -1,7 +1,7 @@
 /// Image file in, JPEG XL out: decodes, shrinks, turns upright and encodes. Also JPEG XL in, PNG out.
 Package {
     name: "jxl.convert"
-    version: "0.28.0"
+    version: "0.29.0"
     src: "."
     caps: []
     test_caps: [.Scheduler]
