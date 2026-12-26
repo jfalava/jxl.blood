@@ -2,7 +2,7 @@
 /// and back. No I/O, no host calls.
 Package {
     name: "jxl"
-    version: "0.30.0"
+    version: "0.30.1"
     src: "."
     caps: []
     test_caps: [.Scheduler]
