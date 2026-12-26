@@ -27,6 +27,32 @@ const module = new WebAssembly.Module(readFileSync(fileURLToPath(import.meta.res
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
+In Cloudflare Workers, import the module. That gives a compiled one, and Workers can't compile it at run time:
+
+```js
+import { convert } from "@jfalava/jxl";
+import module from "@jfalava/jxl/jxl.wasm";
+
+export default {
+  async fetch(request) {
+    const size = Number(request.headers.get("content-length") ?? Infinity);
+    if (size > 10_000_000) return new Response("Too large", { status: 413 });
+    const photo = new Uint8Array(await request.arrayBuffer());
+    try {
+      const file = convert(module, photo, { quality: 90, maxPixels: 4_000_000, maxBytes: 4_000_000 });
+      return new Response(file, { headers: { "content-type": "image/jxl" } });
+    } catch (error) {
+      return new Response(String(error), { status: 422 });
+    }
+  },
+};
+```
+
+Keep the limits on the file and on its pixels, because an isolate has 128 MB for all its requests. Within them, a JPEG
+of 4 megapixels took 40 MB, and the worst file in our tests 119 MB with the file itself. Photos of 3 to 4 megapixels took
+0.6 to 1 s of CPU time, where the Free plan allows 10 ms. Lossless files of 2 to 4 megapixels took 103 to 134 MB, so make
+those elsewhere. All of this was measured locally, not on Cloudflare's network.
+
 Lossless files take longest. `encodeTiles` shares that work between workers that you start, and makes the same file as
 `encode` with quality 100. It still needs no `SharedArrayBuffer`. Give each worker this script, `tile-worker.js`:
 
