@@ -117,6 +117,10 @@ priv const SHORTEST: f64 = 11.0
 
 priv fn shown_for(milliseconds: f64) -> f64 { if milliseconds < SHORTEST { 100.0 } else { milliseconds } }
 
+/// How many bytes the chunks can take that all frames of a PNG file share: 256 colors, how opaque each is, and 12
+/// around both. Every frame gets a copy, so without a limit a small file could take all memory.
+priv const MOST_SHARED: u64 = 1048
+
 /// Undoes how APNG files put frames in chunks of their own.
 priv fn png_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
     let control = png_chunk(file, b"acTL")
@@ -135,6 +139,7 @@ priv fn png_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
         let (data, last) = (file[body..body + size], starts(file, at + 4, b"IEND"))
         if starts(file, at + 4, b"PLTE") || starts(file, at + 4, b"tRNS") {
             shared.append_copy(file[at..body + size + 4].to_vec())
+            if shared.len() > MOST_SHARED { fail .Malformed }
         } else if starts(file, at + 4, b"IDAT") && about.len() > 0 {
             // Without a control chunk before it, this is a picture for programs that don't know animations.
             packed.append_copy(data.to_vec())

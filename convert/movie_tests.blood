@@ -69,6 +69,25 @@ test "damaged animations fail instead of trapping" {
     }
 }
 
+test "all frames of a PNG file share one list of colors" {
+    // Two frames of 1 by 1, after a list with so many bytes of colors and one of how opaque they are.
+    for (colors, clear, fits) in [(768u64, 256u64, true), (771, 256, false), (768, 257, false)] {
+        let file = png_start(1, 1, false, false)
+        add_chunk(b"acTL", b"\0\0\0\x02\0\0\0\0", mut file)
+        add_chunk(b"PLTE", Vec.filled<u8>(colors, 7), mut file)
+        add_chunk(b"tRNS", Vec.filled<u8>(clear, 7), mut file)
+        for n in 0..2u64 {
+            add_chunk(b"fcTL", [0u8, 0, 0, n.to_u8(), 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0], mut file)
+        }
+        add_chunk(b"IEND", b"", mut file)
+        let found = try { movie(file, 100)? is .Some(_) } catch {
+            image.Error.Malformed => false,
+            image.Error.Unsupported | image.Error.PixelLimit { .. } => { fail image.Error.Unsupported }
+        }
+        assert found == fits
+    }
+}
+
 test "a small file can't have many large frames" {
     // Frames of 4000 by 4000, which end before their pixels.
     for (count, most, fits) in [(4u64, 1u64 << 32, true), (5, 1 << 32, false), (4, 60_000_000, false), (3, 60_000_000, true)] {
