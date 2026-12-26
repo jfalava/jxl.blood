@@ -251,7 +251,7 @@ frame of an animation has one, with transparency or without.
   lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
 - That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 4 s
   to store exactly on one core, where `cjxl` takes 4.2 s, and 1.5 s to open, where `djxl` takes 1.3 s. Two pages of text and
-  two drawings with transparency took 1.5 to 1.8 times as long as in `cjxl`.
+  two drawings with transparency took 1.5 to 1.9 times as long as in `cjxl`.
 - Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
   smaller.
 - The decoder reads all 27 pictures of libjxl's conformance suite. In 26 of them, every sample is
