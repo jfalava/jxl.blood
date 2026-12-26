@@ -299,7 +299,8 @@ node wasm/check.mjs out/jxl.wasm out/bjxl
 The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this
 decoder, natively and in WebAssembly. It also makes files with `cjxl` and decodes those, three
 files with layers and an animation. Lossless pixels have to be exact. Lossy ones have to be within 1
-of `djxl`'s.
+of `djxl`'s, except on the PQ curve, where `djxl` itself isn't exact near black. There, over 60 pictures, at most 1 in
+10,000 samples may be further off, and those by at most 0.01% of the light of the pixel's brightest channel.
 
 `node wasm/fuzz.mjs out/jxl.wasm` damages small files in 6,000 ways, and fails if one crashes the module, or takes over
 5 s or 256 MB. Pass a number of runs and a seed for others.

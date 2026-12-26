@@ -163,7 +163,8 @@ function djxlFractions(file, { w, h }) {
   // Rows go up.
   const at = (i) => ((h - 1 - Math.floor(i / (w * 3))) * w * 3 + (i % (w * 3))) * 4;
   const fraction = (i) => samples.getFloat32(at(i), Number(header[3]) < 0);
-  return { decoded: Uint8Array.from({ length: w * h * 3 }, (_, i) => Math.round(Math.max(0, Math.min(1, fraction(i))) * 255)) };
+  const fractions = Float32Array.from({ length: w * h * 3 }, (_, i) => Math.max(0, Math.min(1, fraction(i))));
+  return { fractions, decoded: Uint8Array.from(fractions, (v) => Math.round(v * 255)) };
 }
 
 /**
@@ -615,11 +616,45 @@ function cjxl(file, ...options) {
       const file = cjxl(ppm, "-d", distance, "-x", `color_space=${space}`);
       const { decoded, problem } = djxl(file, source);
       check(name, problem);
-      // PQ has many numbers for light that is close to none, where the last bits of fractions matter.
-      checkDecoder(name, file, source, decoded, distance === "0" ? 0 : space.endsWith("PeQ") ? 2 : 1);
+      // Lossy PQ files are compared by their light, below.
+      checkDecoder(name, file, source, decoded, distance === "0" ? 0 : space.endsWith("PeQ") ? Infinity : 1);
       const code = Buffer.from(decodeInWasm(module, file).icc).indexOf("cicp\0\0\0\0");
       check(`${name}, profile`, code < 0 !== !/PeQ|HLG/.test(space) && "names the wrong kind of colors");
     }
+  }
+
+  // PQ has many numbers for light that is close to none, so a dark channel next to a bright one can be several of 255
+  // off while its light hardly differs. libjxl isn't exact there: it restores coefficients with the processor's rough
+  // reciprocal (AdjustQuantBias), and rounds its color matrices to 32 bits. So few samples may be more than 1 off, and
+  // those only by little of the light that the pixel's brightest channel has. On ARM, where libjxl is the least exact,
+  // that was 1 in 80,000 samples and 0.005%. A color matrix with one number 0.001% off fails the first limit.
+  {
+    const light = (v) => {
+      const p = v ** (1 / 78.84375);
+      return (Math.max(p - 0.8359375, 0) / (18.8515625 - 18.6875 * p)) ** (1 / 0.1593017578125);
+    };
+    let [samples, off, most] = [0, 0, 0];
+    for (let texture = 1; texture <= 20; texture++) {
+      const waves = picture(300, 280, { texture });
+      const ppm = Buffer.concat([Buffer.from("P6\n300 280\n255\n"), waves.pixels]);
+      for (const distance of ["0.5", "1", "2"]) {
+        const file = cjxl(ppm, "-d", distance, "-x", "color_space=RGB_D65_202_Rel_PeQ");
+        const { fractions, problem } = djxlFractions(file, waves);
+        if (problem) throw new Error(problem);
+        const { rgba } = decodeInWasm(module, file, { bits: 16 });
+        samples += fractions.length;
+        for (let i = 0; i < fractions.length; i++) {
+          const [pixel, c] = [Math.floor(i / 3), i % 3];
+          const ours = rgba[pixel * 4 + c] / 65535;
+          if (Math.abs(ours - fractions[i]) * 255 <= 1) continue;
+          off++;
+          const brightest = Math.max(...fractions.subarray(pixel * 3, pixel * 3 + 3));
+          most = Math.max(most, Math.abs(light(ours) - light(fractions[i])) / light(brightest));
+        }
+      }
+    }
+    check("60 lossy PQ pictures, samples more than 1 off", off > samples / 10_000 && `${off} of ${samples}`);
+    check("60 lossy PQ pictures, light", !(most <= 1e-4) && `${(most * 100).toPrecision(2)}% of the brightest channel's off`);
   }
 
   // The same colors from chunks of a PNG file. The first chunk that says anything counts, whatever their order.
