@@ -246,26 +246,26 @@ frame of an animation has one, with transparency or without.
 - Smooth gradients take 9% fewer bytes than from `cjxl` on average with the same SSIMULACRA2 score, over 9 of them.
   They ranged from 41% smaller to 11% larger. The encoder was tuned on the same 9.
 - Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
-  that was 60% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
-  44%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at
+  that was 61% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
+  45%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at
   worst.
 - The same quality number gives sharp drawings fewer bytes than in `cjxl`, and less detail. Blue rings on
   black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
 - Threads help with groups of 256x256 pixels, or 1024x1024 in lossless files, so small pictures gain little. On four
-  cores, a 2268x1512 photo takes 0.24 s instead of 0.6 s at quality 90, and 1.1 s instead of 4 s without loss. Opening
-  the lossless file and writing a PNG takes 0.6 s instead of 1.3 s. More threads take more memory: that lossless photo
-  needs 273 MB on four cores and 97 MB on one. Block means still use one thread. So does WebAssembly, where only
+  cores, a 2268x1512 photo takes 0.23 s instead of 0.6 s at quality 90, and 1.1 s instead of 4 s without loss. Opening
+  the lossless file and writing a PNG takes 0.7 s instead of 1.6 s. More threads take more memory: that lossless photo
+  needs 222 MB on four cores and 80 MB on one. Block means still use one thread. So does WebAssembly, where only
   `encodeTiles` can use more.
 - Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors can take longer,
-  because the encoder also tries to store them exactly. A 2600x2200 page of text takes 2.5 s at quality 90.
+  because the encoder also tries to store them exactly. A 2600x2200 page of text takes 2.3 s at quality 90.
   Above about a megapixel it first tries an eighth of the picture, and skips the exact file
   if that looks much larger.
 - Lossless files are smaller than `cjxl` makes them at its default effort. Two photos took 2 and 3% less, 18
   transparent drawings and renders 0.4 to 41% less, and 19 screenshots and pages of text 2 to 85% less. Against
   lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
 - That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 4 s
-  to store exactly on one core, where `cjxl` takes 4.2 s, and 1.5 s to open, where `djxl` takes 1.3 s. Two pages of text
-  took 1.5 and 1.9 times as long as in `cjxl`, and those 18 drawings and renders 0.7 to 2.3 times.
+  to store exactly on one core, where `cjxl` takes 4.2 s, and 1.6 s to open, where `djxl` takes 1.3 s. Two pages of text
+  took 1.5 and 1.9 times as long as in `cjxl`, and those 18 drawings and renders 0.6 to 2.4 times.
 - Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
   smaller. Drawings with more than 16 colors skip it in groups where nearly nothing repeats, such as shaded ones.
 - The decoder reads all 27 pictures of libjxl's conformance suite. In 26 of them, every sample is
@@ -284,7 +284,7 @@ frame of an animation has one, with transparency or without.
 - The layers of a JPEG XL file can have 34 million pixels in all, plus 4 times the picture's size and 128 per byte
   of the file, up to 537 million. Each shown frame adds twice the picture's size, and each layer counts as at
   least the whole picture. Files with more are refused before those layers are drawn. A small file made to stay just
-  below that takes 2 s with a picture of 1 megapixel, and 8 s with 16. Repeated parts and splines have limits of
+  below that takes 2 s with a picture of 1 megapixel, and 7 s with 16. Repeated parts and splines have limits of
   their own, far above what real files need.
 - Decoded samples have 8 or 16 bits, and get rounded if the file has more. Gray becomes RGB.
 
