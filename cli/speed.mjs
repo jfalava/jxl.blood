@@ -64,6 +64,11 @@ const page = (x, y) => {
   const ink = letter < 24 && (y & 15) < 11 && (x & 7) < 7 && noise(letter * 8 + (x & 7) >> 1, 99 + ((y & 15) >> 1)) > 0.5;
   return ink ? [20, 20, 30, 255] : [255, 255, 255, 255];
 };
+/** Shades of one color with grain, which have few colors but hardly any repeats. */
+const drawing = (x, y) => {
+  const [light] = photo(x, y);
+  return [light, byte(light * 0.8), byte(light * 0.6 + 30), 255];
+};
 const disc = (x, y) => [...photo(x, y).slice(0, 3), byte((200 - Math.hypot(x - 320, y - 240)) * 20)];
 /** A blank screen where a small box moves. */
 const screen = (x, y, frame) => (x >> 4 === frame && y >> 4 === 3 ? [200, 30, 30, 255] : [250, 250, 250, 255]);
@@ -73,6 +78,8 @@ const PICTURES = {
   "a photo, lossless": [png(400, 300, photo), "100"],
   "a page of text": [png(640, 480, page), "90"],
   "a page of text, lossless": [png(640, 480, page), "100"],
+  "a shaded drawing": [png(640, 480, drawing), "90"],
+  "a shaded drawing, lossless": [png(640, 480, drawing), "100"],
   "a transparent picture": [png(640, 480, disc), "90"],
   "a picture of one color": [png(1024, 1024, () => [40, 90, 160, 255]), "90"],
   "a gradient": [png(640, 480, (x, y) => [byte(x / 4), byte((x + y) / 6), byte(90 + y / 8), 255]), "90"],

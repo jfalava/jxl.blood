@@ -232,3 +232,27 @@ priv fn cheapest(tokens: [u32], near: [Copyable], far: [Copyable], prices: [f32]
     for i in 0..back.len() { out.push(back[back.len() - 1 - i]) }
     out
 }
+
+/// Up to this share of new runs, copies can beat a learned tree. In 156 groups of drawings, screenshots and pages of
+/// text, they did so at 0.65 at most, and shaded drawings had 0.7 to 0.97.
+priv const MOST_NEW: f64 = 0.8
+
+/// Whether nearly all runs of 8 tokens are the first of their kind, going by one in 16, so that looking for copies is
+/// a waste. The runs are picked by what is in them, which finds repeats at any distance. Those of one value don't count.
+@overflow(wrap)
+priv fn is_mostly_new(tokens: Vec<u32>) -> bool {
+    let seen = Map.new<u64, bool>()
+    let picked: u64 = 0
+    // Shifted by a byte per token, so that the last 8 make the number.
+    let run: u64 = 0
+    let equal: u64 = 0
+    for i in 1..tokens.len() {
+        let mixed = ((tokens[i] & 0xff_ffff).to_u64() + 1) * 0x9e37_79b9_7f4a_7c15
+        run = (run << 8) + (mixed ^ (mixed >> 29))
+        equal = if same(tokens[i], tokens[i - 1]) { equal + 1 } else { 0 }
+        if equal >= 7 || (run * 0x9e37_79b9_7f4a_7c15) >> 60 != 0 { continue }
+        picked += 1
+        seen.insert(run, true)
+    }
+    seen.len().to_f64() > picked.to_f64() * MOST_NEW
+}

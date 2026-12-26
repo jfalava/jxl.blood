@@ -412,7 +412,7 @@ priv fn best_cut(s: Samples, from: u64, to: u64, symbols: u64, log: Vec<f64>, cl
 }
 
 /// Writes planes with a tree of their own, after the header of their sub-image.
-priv fn write_learned(move planes: Vec<Plane>, limit: u64, mut w: BitWriter) {
+priv fn write_learned(move planes: Vec<Plane>, repeats: bool, limit: u64, mut w: BitWriter) {
     let set = Set { channels: [], palettes: 0, bits: 0, changes: [], tuning: USUAL_TUNING }
     let weighed: Vec<Weighed> = []
     let (size, widest) = (0u64, 0u64)
@@ -447,7 +447,7 @@ priv fn write_learned(move planes: Vec<Plane>, limit: u64, mut w: BitWriter) {
     let map: Vec<u8> = []
     for group in gather(mut histograms, MAX_SHARED).0 { map.push(group.to_u8()) }
     for i in 0..tokens.len() { tokens[i] = word(map[places[i]].to_u32(), tokens[i]) }
-    write_values(tokens, move map, widest, is_repetitive(tokens), limit, mut w)
+    write_values(tokens, move map, widest, repeats && is_repetitive(tokens), limit, mut w)
 }
 
 /// Appends how far the values of channel `c` are from what their leaf predicts, and which leaf that is.

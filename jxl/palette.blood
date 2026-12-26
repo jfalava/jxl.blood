@@ -31,13 +31,13 @@ priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u
         return true
     }
     let best = BitWriter.new()
-    write_indexed(planes, palette, least, limit, mut best)
+    let repeats = write_indexed(planes, palette, least, limit, mut best)
     if palette.len() > 16 {
         let ranked = ranked_planes(planes, palette, least)
         if best_coding([ranked[1].clone()], false, false, 0.0).2 * LEARNED_SHARE < std.num.min(best.bytes.len(), limit).to_f64() {
             let trial = BitWriter.new()
             write_palette_header(palette.len(), planes.len(), mut trial)
-            write_learned(move ranked, limit, mut trial)
+            write_learned(move ranked, repeats, limit, mut trial)
             if trial.bytes.len() < best.bytes.len() { best = move trial }
         }
     }
@@ -257,7 +257,7 @@ priv fn ranked_planes(planes: Vec<Plane>, palette: Vec<u64>, least: i32) -> Vec<
 }
 
 /// Writes the palette as a plane with a row per channel, then the plane of indices into it.
-priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: u64, mut w: BitWriter) {
+priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: u64, mut w: BitWriter) -> bool {
     let colors = palette.len()
     write_palette_header(colors, planes.len(), mut w)
 
@@ -319,5 +319,8 @@ priv fn write_indexed(planes: Vec<Plane>, palette: Vec<u64>, least: i32, limit: 
         let top = if i >= width { index[i - width] } else { left }
         tokens.push(word(contexts[class_of(left) * CLASSES + class_of(top)], pack_signed(last_index.to_i32())))
     }
-    write_values(tokens, identity(leaves.to_u64()), std.num.max(width, colors), true, limit, mut w)
+    // With few colors, no learned tree is tried that could do better than copies.
+    let repeats = colors <= 16 || !is_mostly_new(tokens)
+    write_values(tokens, identity(leaves.to_u64()), std.num.max(width, colors), repeats, limit, mut w)
+    repeats
 }
