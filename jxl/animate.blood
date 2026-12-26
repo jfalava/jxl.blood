@@ -32,6 +32,9 @@ pub struct Animation<T: Sample + Copy> {
     /// When the next frame starts and ends, in milliseconds.
     priv start: f64,
     priv end: f64,
+    /// What lossy frames share, as making it takes longer than a tiny frame.
+    priv weights: Weights,
+    priv orders: Orders,
 }
 
 /// Starts an animation with frames of this size. `distance` and `icc` are as for [[encode]]. `clear` tells
@@ -41,7 +44,7 @@ pub fn Animation.new<T: Sample + Copy>(width: u32, height: u32, distance: f32, i
     if !(distance == 0.0 || distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
     Animation {
         loops: 0, meaning: .None, width, height, distance, icc: icc.to_vec(), clear, close: BitWriter.new(), exact: BitWriter.new(),
-        few_colors: true, next: [], before: [], start: 0.0, end: 0.0,
+        few_colors: true, next: [], before: [], start: 0.0, end: 0.0, weights: weights(), orders: new_orders(),
     }
 }
 
@@ -86,7 +89,7 @@ priv fn Animation.write_next<T: Sample + Copy + Eq>(mut a: Animation<T>, last: b
     if a.distance > 0.0 {
         let (space, _) = looks(a.icc, a.meaning, a.distance, is_deep<T>())
         if first { a.write_start(true) }
-        encode_lossy<T>(px, area.w, area.h, a.distance, space, a.clear, .Some(turn), mut a.close)
+        encode_lossy<T>(px, area.w, area.h, a.distance, space, a.clear, .Some(turn), a.weights, a.orders, mut a.close)
     }
     if a.distance == 0.0 || a.few_colors {
         if first { a.write_start(false) }

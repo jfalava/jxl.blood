@@ -143,7 +143,7 @@ priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, ic
     if colors is .Profile { write_profile(icc, mut out) }
     out.align()
     if distance > 0.0 {
-        encode_lossy<T>(rgba, w, h, distance, space, alpha, .None, mut out)
+        encode_lossy<T>(rgba, w, h, distance, space, alpha, .None, weights(), new_orders(), mut out)
     } else {
         if !encode_lossless<T>(rgba, w, h, alpha, limit, .None, mut out) { return .None }
     }
@@ -299,11 +299,9 @@ priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u6
 }
 
 /// Appends a frame of quantized DCT coefficients.
-priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, mut out: BitWriter) needs { std.tasks.Tasks } {
-    let weights = weights()
+priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, weights: Weights, orders: Orders, mut out: BitWriter) needs { std.tasks.Tasks } {
     let plan = new_plan(w, h)
     let g = new_group()
-    let orders = new_orders()
     let parts = find_parts<T>(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
