@@ -119,10 +119,16 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 
 ## Use from Blood
 
-`jxl` encodes pixels you already have. It has no dependencies and needs no capabilities.
+`jxl` encodes pixels you already have. It has no dependencies.
+
+```sh
+blood pkg add github:jfalava/jxl.blood@v0.33.1 --path jxl --caps Scheduler
+```
+
+It can use several threads, so Blood wants you to grant it the capability `.Scheduler`, even if you only use one.
 
 Functions that encode or decode have `needs { std.tasks.Tasks }`, and you choose what gives them that. For one thread,
-use `std.tasks.Tasks.Deterministic`. It takes no capability, so your own functions don't have to need anything:
+use `std.tasks.Tasks.Deterministic`. Your own functions don't have to need anything then:
 
 ```blood
 fn load_simply(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } {
@@ -130,12 +136,7 @@ fn load_simply(file: [u8]) -> jxl.Picture fails { jxl.DecodeError } {
 }
 ```
 
-For all cores, use `std.tasks.PoolTasks` in the same place, which takes the capability `.Scheduler`. Files and pixels
-are the same either way.
-
-```sh
-blood pkg add github:jfalava/jxl.blood@v0.33.1 --path jxl
-```
+For all cores, use `std.tasks.PoolTasks` in the same place. Files and pixels are the same either way.
 
 ```blood
 /// Four bytes per pixel: red, green, blue, alpha. The empty bytes mean sRGB, or hold an ICC profile.
@@ -197,9 +198,10 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> needs { std
 ```
 
 `jxl.convert` takes an image file instead. Call `jxl.convert.convert(file, max_side, distance, max_pixels)`.
+Add `jxl` as above first, because `jxl.convert` uses it and Blood wants the grant for both.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.33.1 --path convert --name jxl.convert
+blood pkg add github:jfalava/jxl.blood@v0.33.1 --path convert --name jxl.convert --caps Scheduler
 ```
 
 ## Progressive loading

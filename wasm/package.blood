@@ -5,6 +5,6 @@ Package {
     src: "."
     entry: "jxl.wasm.c_convert"
     caps: [.Scheduler]
-    deps: [Dep { name: "jxl" }, Dep { name: "jxl.convert" }, Dep { name: "image", source: .Blood }]
+    deps: [Dep { name: "jxl", caps: [.Scheduler] }, Dep { name: "jxl.convert", caps: [.Scheduler] }, Dep { name: "image", source: .Blood }]
     ffi: Ffi { symbols: ["jxl_*"] }
 }

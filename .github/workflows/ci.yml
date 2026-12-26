@@ -44,6 +44,8 @@ jobs:
       - run: blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
       - run: node wasm/check.mjs out/jxl.wasm out/bjxl
       - run: node wasm/fuzz.mjs out/jxl.wasm
+      # Other projects need capabilities that this workspace gives its own packages without asking.
+      - run: cli/outside.sh "${{ github.event.pull_request.head.sha || github.sha }}"
       # Built with the version of Blood that release used, so this also shows what a new one makes slower.
       - name: No slower than the last release
         run: |

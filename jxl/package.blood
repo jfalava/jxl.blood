@@ -4,6 +4,5 @@ Package {
     name: "jxl"
     version: "0.33.1"
     src: "."
-    caps: []
-    test_caps: [.Scheduler]
+    caps: [.Scheduler]
 }

@@ -3,7 +3,6 @@ Package {
     name: "jxl.convert"
     version: "0.33.1"
     src: "."
-    caps: []
-    test_caps: [.Scheduler]
-    deps: [Dep { name: "jxl" }, Dep { name: "image", source: .Blood }]
+    caps: [.Scheduler]
+    deps: [Dep { name: "jxl", caps: [.Scheduler] }, Dep { name: "image", source: .Blood }]
 }
