@@ -11,7 +11,8 @@ priv const CLASSES: u64 = 7
 
 /// Writes three colors and any alpha as one sub-image, with a palette when that is smaller. `color` says that
 /// they are red, green and blue, `limit` is as for `write_values`, and `deep` says that samples have 16 bits.
-priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u64, mut w: BitWriter) {
+/// Returns false, with nothing of use written, if it is almost sure to take more than `limit` bytes.
+priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u64, mut w: BitWriter) -> bool {
     // Colors aren't negative, but differences and other values can be.
     let (least, most) = (0i32, 0i32)
     for p in planes {
@@ -24,9 +25,10 @@ priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u
     let found: Option<Vec<u64>> = if most - least > 65_535 { .None } else { find_palette(planes, least) }
     let .Some(palette) = found else {
         // In a picture of one color, there is nothing to choose by.
-        let (mix, shift, _) = if all_flat(planes) { (0u64, 0u32, 0.0f64) } else { best_coding(planes, color, deep, std.f64.MAX) }
+        let (mix, shift, sampled) = if all_flat(planes) { (0u64, 0u32, 0.0f64) } else { best_coding(planes, color, deep, std.f64.MAX) }
+        if sampled * LEARNED_SHARE > limit.to_f64() { return false }
         write_planes(move planes, mix, shift, limit, mut w)
-        return
+        return true
     }
     let best = BitWriter.new()
     write_indexed(planes, palette, least, limit, mut best)
@@ -48,6 +50,7 @@ priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u
         if direct.bytes.len() < size { best = move direct }
     }
     w.append(best)
+    true
 }
 
 /// About the least that a learned tree takes of what [[best_coding]] says.
@@ -68,20 +71,24 @@ priv const MIXES: [u64; 6] = [6, 10, 26, 5, 40, 0]
 priv fn best_coding(planes: Vec<Plane>, color: bool, deep: bool, enough: f64) -> (u64, u32, f64) {
     let (sample, share) = sample_of(planes)
     let first: u64 = if color { MIXES[0] } else { 0 }
-    let best = (first, 0u32, sampled_size(sample, first, 0) * share)
-    for shift in [2u32, 4, 6, 8] {
-        if !deep { break }
-        let size = sampled_size(sample, first, shift) * share
-        if size < best.2 { best = (first, shift, size) }
+    let measured: Vec<Measured> = []
+    let shifts: Vec<u32> = if deep { [0, 2, 4, 6, 8] } else { [0] }
+    let sizes = sampled_sizes(sample, first, shifts, mut measured)
+    let best = (first, 0u32, sizes[0] * share)
+    for i in 1..shifts.len() {
+        if sizes[i] * share < best.2 { best = (first, shifts[i], sizes[i] * share) }
     }
     if color && best.2 * MIX_SHARE < enough {
         for mix in MIXES[1..] {
-            let size = sampled_size(sample, mix, best.1) * share
+            let size = sampled_sizes(sample, mix, [best.1], mut measured)[0] * share
             if size < best.2 { best = (mix, best.1, size) }
         }
     }
     best
 }
+
+/// A plane whose size is known: for each shift, about how many bytes it takes.
+priv struct Measured { priv px: Vec<i32>, priv sizes: Vec<(u32, f64)> }
 
 /// Some rows of the planes, and how many times more there are in all.
 priv fn sample_of(planes: Vec<Plane>) -> (Vec<Plane>, f64) {
@@ -99,23 +106,60 @@ priv fn sample_of(planes: Vec<Plane>) -> (Vec<Plane>, f64) {
     (move sample, share)
 }
 
-/// About how many bytes planes take without a palette or copies.
-priv fn sampled_size(planes: Vec<Plane>, mix: u64, shift: u32) -> f64 {
+/// About how many bytes planes take without a palette or copies, for each of `shifts`. Several kinds of
+/// [[mix_colors]] leave some planes the same, which are only measured once.
+priv fn sampled_sizes(planes: Vec<Plane>, mix: u64, shifts: [u32], mut measured: Vec<Measured>) -> Vec<f64> {
     let sample = planes.clone()
     mix_colors(mix, mut sample)
+    let out = Vec.filled<f64>(shifts.len(), 0.0)
+    for p in sample {
+        let known: Option<u64> = for i in 0..measured.len() {
+            if has_sizes(measured[i], shifts) && measured[i].px == p.px { break .Some(i) }
+        } else { .None }
+        let at = known ?? measured.len()
+        if at == measured.len() {
+            let sizes: Vec<(u32, f64)> = []
+            let bytes = weighted_sizes(p, shifts)
+            for i in 0..shifts.len() { sizes.push((shifts[i], bytes[i])) }
+            measured.push(Measured { px: p.px.clone(), sizes: move sizes })
+        }
+        for i in 0..shifts.len() {
+            for (shift, size) in measured[at].sizes { if shift == shifts[i] { out[i] += size } }
+        }
+    }
+    out
+}
+
+priv fn has_sizes(m: Measured, shifts: [u32]) -> bool {
+    for s in shifts {
+        let has = for (shift, _) in m.sizes { if shift == s { break true } } else { false }
+        if !has { return false }
+    }
+    true
+}
+
+/// About how many bytes a plane takes with the weighted prediction, whose recent errors count in units of
+/// 2^shift for each of `shifts`.
+priv fn weighted_sizes(p: Plane, shifts: [u32]) -> Vec<f64> {
     let steps: Vec<i32> = []
     for i in 0..ERROR_STEPS.len() {
         if i % 4 == 0 { steps.push(ERROR_STEPS[i]) }
     }
     let contexts: Vec<u32> = []
     for i in 0..steps.len() + 1 { contexts.push(i.to_u32()) }
-    let bytes: f64 = 0.0
-    for p in sample {
-        let tokens: Vec<u32> = []
-        code_weighted(p, steps, shift, contexts, mut tokens)
-        bytes += size_of(tokens, contexts.len())
+    let weighed = weigh(p.px, p.w)
+    let context_of = contexts_by(steps, contexts)
+    let out: Vec<f64> = []
+    for shift in shifts {
+        let histograms = Vec.filled<Histogram>(contexts.len(), no_counts())
+        for i in 0..p.px.len() {
+            let context = context_of[context_place(weighed.recent[i], shift)].to_u64()
+            histograms[context].counts[encode_uint(pack_signed(p.px[i] - weighed.guesses[i])).token] += 1
+            histograms[context].total += 1
+        }
+        out.push(bytes_of(histograms))
     }
-    bytes
+    out
 }
 
 /// The colors of a picture, the most common first, or `.None` with one color or too many.

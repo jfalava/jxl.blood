@@ -91,17 +91,20 @@ priv fn Animation.write_next<T: Sample + Copy + Eq>(mut a: Animation<T>, last: b
     if a.distance == 0.0 || a.few_colors {
         if first { a.write_start(false) }
         let plain = BitWriter.new()
-        encode_lossless<T>(px, area.w, area.h, a.clear, std.u64.MAX, .Some(turn), mut plain)
-        if !first {
-            // Where little changes, most differences are 0.
+        let _ = encode_lossless<T>(px, area.w, area.h, a.clear, std.u64.MAX, .Some(turn), mut plain)
+        // Where little changes, most differences are 0. That can't make much of a frame that takes next to nothing.
+        if !first && plain.bytes.len() * LEAST_SHARE > area.w * area.h {
             let change = BitWriter.new()
             turn.added = true
-            encode_change<T>(px, cut_out(a.before, w, area), area.w, area.h, a.clear, plain.bytes.len(), .Some(turn), mut change)
-            if change.bytes.len() < plain.bytes.len() { plain = move change }
+            let fits = encode_change<T>(px, cut_out(a.before, w, area), area.w, area.h, a.clear, plain.bytes.len(), .Some(turn), mut change)
+            if fits && change.bytes.len() < plain.bytes.len() { plain = move change }
         }
         a.exact.bytes.append_copy(plain.bytes)
     }
 }
+
+/// Frames with this many times more pixels than bytes aren't worth a second try.
+priv const LEAST_SHARE: u64 = 1024
 
 /// The pixels in a rectangle of a picture that is `w` wide.
 priv fn cut_out<T: Copy>(rgba: [T], w: u64, area: Area) -> Vec<T> {

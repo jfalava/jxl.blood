@@ -334,7 +334,7 @@ pub fn Parts.write_frame(p: Parts, alpha: bool, mut out: BitWriter) {
     s.write(1, 0) // no shared tree
     let planes = p.planes.clone()
     if alpha { planes.push(Plane { w: p.w, h: p.h, px: Vec.filled<i32>(p.w * p.h, 0) }) }
-    write_picture(move planes, false, false, std.u64.MAX, mut s)
+    let _ = write_picture(move planes, false, false, std.u64.MAX, mut s)
     write_sections([move s], mut out)
 }
 

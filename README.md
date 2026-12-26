@@ -214,10 +214,11 @@ frame of an animation has one, with transparency or without.
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Lossless 16-bit photos take 2 to 3% less than from `cjxl`, over 4 of them.
 - Animated GIF, PNG and WebP files stay animated. Frames that ask for up to 10 ms get 100, as in browsers.
-  Every frame is drawn in full first, so many large frames take long: about 4 s per 16 megapixels, more if they
-  have detail, and 1.2 to 2.2 times that with 16 bits per sample. All frames together can draw 67 megapixels, and
-  256 more pixels per byte of the file, up to `maxPixels`. Files with more are refused before any frame is
-  decoded. That includes long recordings of a nearly blank screen that redraw all of it in every frame.
+  Every frame is drawn in full first, so many large frames take long. On one Ampere core, 16 megapixels of blank
+  frames take 1.5 s at quality 100 and 3 s at 90, stripes take up to 9 s, and 16 bits per sample 1.1 to 1.6 times
+  that. All frames together can draw 67 megapixels, and 256 more pixels per byte of the file, up to `maxPixels`.
+  Files with more are refused before any frame is decoded. That includes long recordings of a nearly blank screen
+  that redraw all of it in every frame.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.
@@ -238,9 +239,9 @@ frame of an animation has one, with transparency or without.
 - Lossless files are smaller than `cjxl` makes them at its default effort. Two photos took 2 and 3% less, 18
   transparent drawings and renders 0.4 to 41% less, and 19 screenshots and pages of text 2 to 85% less. Against
   lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
-- That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 5 s
-  to store exactly, where `cjxl` takes 4 s, and 1.5 s to open, where `djxl` takes 1.3 s. Drawings with
-  transparency take up to three times as long as in `cjxl`.
+- That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 3.8 s
+  to store exactly, where `cjxl` takes 4.2 s, and 1.5 s to open, where `djxl` takes 1.3 s. Two pages of text and
+  two drawings with transparency took 1.5 to 1.8 times as long as in `cjxl`.
 - Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
   smaller.
 - The decoder reads all 27 pictures of libjxl's conformance suite. In 26 of them, every sample is

@@ -70,11 +70,10 @@ priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distanc
     let alpha = for i in 0..w * h {
         if Sample.level<T>(rgba[i * 4 + 3]) != opaque { break true }
     } else { false }
-    let out = encode_as<T>(rgba, w, h, distance, icc, meaning, alpha, std.u64.MAX)
+    let out = encode_as<T>(rgba, w, h, distance, icc, meaning, alpha, std.u64.MAX) ?? []
     if distance > 0.0 && has_few_colors<T>(rgba) && !is_smaller<T>(rgba, w, h, distance, meaning, alpha) {
         // Screenshots and drawings are often smaller when they are exact.
-        let exact = encode_as<T>(rgba, w, h, 0.0, icc, meaning, alpha, out.len())
-        if exact.len() <= out.len() { return exact }
+        if encode_as<T>(rgba, w, h, 0.0, icc, meaning, alpha, out.len()) is .Some(exact) { return exact }
     }
     out
 }
@@ -95,10 +94,10 @@ priv fn is_smaller<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, m
         for v in rgba[y * w * 4..(y + 1) * w * 4] { sample.push(v.clone()) }
     }
     let rows = sample.len() / (w * 4)
-    let lossy = encode_as<T>(sample, w, rows, distance, [], meaning, alpha, std.u64.MAX).len()
+    let lossy = (encode_as<T>(sample, w, rows, distance, [], meaning, alpha, std.u64.MAX) ?? []).len()
     let repeats = new_share<T>(sample, w) / new_share<T>(rgba, w)
     let limit = (lossy.to_f64() * std.num.max(1.4, 1.1 * repeats)).to_u64()
-    encode_as<T>(sample, w, rows, 0.0, [], meaning, alpha, limit).len() > limit
+    encode_as<T>(sample, w, rows, 0.0, [], meaning, alpha, limit) is .None
 }
 
 /// Pixels in each of the runs that [[new_share]] compares.
@@ -135,9 +134,8 @@ priv fn new_share<T: Sample + Copy>(rgba: [T], w: u64) -> f64 {
     std.num.max(fresh, 1).to_f64() / std.num.max(runs, 1).to_f64()
 }
 
-/// A file with a frame that is exact if `distance` is 0. An exact one that takes more than `limit` bytes
-/// can be cut short, but not to fewer than that.
-priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], meaning: Option<Meaning>, alpha: bool, limit: u64) -> Vec<u8> {
+/// A file with a frame that is exact if `distance` is 0, or `.None` if that takes more than `limit` bytes.
+priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], meaning: Option<Meaning>, alpha: bool, limit: u64) -> Option<Vec<u8>> {
     let deep = is_deep<T>()
     let (space, colors) = looks(icc, meaning, distance, deep)
     let out = BitWriter.new()
@@ -147,10 +145,11 @@ priv fn encode_as<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, ic
     if distance > 0.0 {
         encode_lossy<T>(rgba, w, h, distance, space, alpha, .None, mut out)
     } else {
-        encode_lossless<T>(rgba, w, h, alpha, limit, .None, mut out)
+        if !encode_lossless<T>(rgba, w, h, alpha, limit, .None, mut out) { return .None }
     }
     let stream = out.finish()
-    if needs_wide(distance > 0.0, alpha, deep) { boxed(stream) } else { stream }
+    let file = if needs_wide(distance > 0.0, alpha, deep) { boxed(stream) } else { stream }
+    if file.len() > limit { .None } else { .Some(file) }
 }
 
 /// How to read pixels, and how to describe them.
@@ -194,14 +193,15 @@ priv fn has_few_colors<T: Sample + Copy>(rgba: [T]) -> bool {
 }
 
 /// Appends a frame of exact pixels: one sub-image per group, after sections that stay empty.
-priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) {
+priv fn encode_lossless<T: Sample + Copy>(rgba: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) -> bool {
     // The frame to add to, or nothing.
     let below: [T] = rgba[0..0]
     encode_change<T>(rgba, below, w, h, alpha, limit, turn, mut out)
 }
 
-/// The same for how much more or less there is in each sample than `below`, unless that is empty.
-priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) {
+/// The same for how much more or less there is in each sample than `below`, unless that is empty. Returns
+/// false, with half a frame written, if that is sure to take more than `limit` bytes.
+priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, alpha: bool, limit: u64, turn: Option<Turn>, mut out: BitWriter) -> bool {
     out.write(1, 0) // frame header with explicit fields
     out.write(2, 0) // regular frame
     out.write(1, 1) // modular
@@ -219,7 +219,7 @@ priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, a
     let sections: Vec<BitWriter> = []
     if w <= EXACT_GROUP && h <= EXACT_GROUP {
         global.write(1, 0) // no shared tree
-        write_picture(change_planes<T>(rgba, below, w, h, 0, 0, alpha), true, deep, limit, mut global)
+        if !write_picture(change_planes<T>(rgba, below, w, h, 0, 0, alpha), true, deep, limit, mut global) { return false }
         sections.push(move global)
     } else {
         // A shared tree of one leaf, which only the empty sub-image refers to.
@@ -238,14 +238,15 @@ priv fn encode_change<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, a
         let left = limit
         for i in 0..across * ((h + EXACT_GROUP - 1) / EXACT_GROUP) {
             let s = BitWriter.new()
-            write_picture(change_planes<T>(rgba, below, w, h, i % across, i / across, alpha), true, deep, left, mut s)
+            if !write_picture(change_planes<T>(rgba, below, w, h, i % across, i / across, alpha), true, deep, left, mut s) { return false }
             let size = s.bytes.len()
             sections.push(move s)
-            if size > left { break }
+            if size > left { return false }
             left -= size
         }
     }
     write_sections(move sections, mut out)
+    true
 }
 
 /// Channels `c0..c1` of the pixels in one group.
@@ -280,7 +281,8 @@ priv fn change_planes<T: Sample + Copy>(rgba: [T], below: [T], w: u64, h: u64, g
 /// Writes how opaque the pixels of a group of a lossy frame are.
 priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u64, mut out: BitWriter) {
     let planes = group_planes<T>(rgba, w, h, GROUP, gx, gy, 3, 4)
-    let shift = if is_deep<T>() { best_coding(planes, false, true, 0.0).1 } else { 0 }
+    // Learned trees have no use for it.
+    let shift = if is_deep<T>() && planes[0].px.len() < LEAST_LEARNED { best_coding(planes, false, true, 0.0).1 } else { 0 }
     write_planes(move planes, 0, shift, std.u64.MAX, mut out)
 }
 

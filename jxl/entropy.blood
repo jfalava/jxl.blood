@@ -119,6 +119,11 @@ priv fn Histogram.price(h: Histogram) -> f64 {
 priv fn size_of(tokens: Vec<u32>, contexts: u64) -> f64 {
     let histograms = Vec.filled<Histogram>(contexts, no_counts())
     count_tokens(tokens, mut histograms)
+    bytes_of(histograms)
+}
+
+/// About how many bytes tokens take that occur so often.
+priv fn bytes_of(histograms: Vec<Histogram>) -> f64 {
     let bits: f64 = 0.0
     for h in histograms {
         bits += h.price()
@@ -134,12 +139,18 @@ priv struct Codes { priv cluster: Vec<u8>, priv codes: Vec<Code> }
 
 /// Adds the tokens of one stream to `histograms`, indexed by context.
 priv fn count_tokens(tokens: Vec<u32>, mut histograms: Vec<Histogram>) {
-    for t in tokens {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        let from = i
+        i += 1
+        // Drawings have long runs.
+        while i < tokens.len() && tokens[i] == t { i += 1 }
         let context = t >> 24
         if context < RAW {
             let token = encode_uint(t & 0xff_ffff).token
-            histograms[context.to_u64()].counts[token] += 1
-            histograms[context.to_u64()].total += 1
+            histograms[context.to_u64()].counts[token] += (i - from).to_u32()
+            histograms[context.to_u64()].total += i - from
         }
     }
 }
@@ -460,6 +471,11 @@ priv fn write_ans(tokens: [u32], codes: [Code], cluster: [u8], mut w: BitWriter)
         let value = tokens[i] & 0xff_ffff
         let c = if value >= COPY { encode_uint(value) } else { split_value(code.split, value) }
         let count = code.counts[c.token]
+        // The only symbol takes no bits, and leaves the state as it is.
+        if count == 4096 {
+            bits[i] = c.bits.to_u64() | (c.nbits.to_u64() << 56)
+            continue
+        }
         let low: u64 = 0
         let n: u32 = 0
         if state >> 20 >= count {
