@@ -1,1 +1,1 @@
-Workspace { members: ["jxl", "convert", "cli", "wasm"], toolchain: "0.0.24" }
+Workspace { members: ["jxl", "convert", "cli", "wasm"], toolchain: "0.0.25" }
