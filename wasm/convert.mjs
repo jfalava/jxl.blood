@@ -55,6 +55,18 @@ function checked(status, failures) {
   return status;
 }
 
+/** Encode once, then reuse the module's copy of the input for the result whenever it fits. */
+function encoded(module, bytes, maxBytes, failures, run) {
+  const { wasm, alloc, input } = start(module, bytes);
+  const slot = alloc(8);
+  const size = checked(run(wasm, input, slot), failures);
+  if (!(size <= maxBytes)) checked(-3, failures);
+  const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
+  const output = size <= bytes.length ? input : alloc(size);
+  checked(wasm.jxl_take_file(handle, output, size), failures);
+  return new Uint8Array(wasm.memory.buffer, output, size).slice();
+}
+
 /**
  * Converts a JPEG, PNG, WebP, GIF, BMP, QOI or PPM file to JPEG XL.
  *
@@ -67,10 +79,9 @@ function checked(status, failures) {
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 256 * 1024 * 1024, maxBytes = 32 * 1024 * 1024 } = {}) {
-  const { wasm, alloc, input } = start(module, file);
-  const output = alloc(maxBytes);
-  const size = checked(wasm.jxl_convert(input, file.length, maxSide, rated(quality), limited(maxPixels), output, maxBytes), CONVERT_FAILURES);
-  return new Uint8Array(wasm.memory.buffer, output, size).slice();
+  return encoded(module, file, maxBytes, CONVERT_FAILURES, (wasm, input, slot) =>
+    wasm.jxl_begin_convert(input, file.length, maxSide, rated(quality), limited(maxPixels), slot, 1),
+  );
 }
 
 /**
@@ -85,11 +96,11 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 2
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function encode(module, rgba, width, height, { quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
-  const { wasm, alloc, input } = start(module, new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength));
-  const run = rgba instanceof Uint16Array ? wasm.jxl_encode16 : wasm.jxl_encode;
-  const output = alloc(maxBytes);
-  const size = checked(run(input, rgba.length, width, height, rated(quality), output, maxBytes), ENCODE_FAILURES);
-  return new Uint8Array(wasm.memory.buffer, output, size).slice();
+  const bytes = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+  return encoded(module, bytes, maxBytes, ENCODE_FAILURES, (wasm, input, slot) => {
+    const run = rgba instanceof Uint16Array ? wasm.jxl_begin_encode16 : wasm.jxl_begin_encode;
+    return run(input, rgba.length, width, height, rated(quality), slot, 1);
+  });
 }
 
 /** Pixels per side of the tiles that lossless files consist of. It is `EXACT_GROUP` in jxl/encode.blood. */

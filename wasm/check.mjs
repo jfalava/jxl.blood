@@ -429,10 +429,27 @@ for (const quality of [100, 80]) {
   const rgba = new Uint8ClampedArray(pixels);
   check(`pixels at quality ${quality}`, Buffer.compare(encode(module, rgba, w, h, { quality }), convert(module, file, { quality })) && "a different file");
 }
+// The output can be larger than the input. maxBytes is inclusive, even on that path.
+{
+  const { pixels, file } = picture(1, 1, { clear: true });
+  for (const [name, run] of Object.entries({
+    encode: (maxBytes) => encode(module, pixels, 1, 1, { maxBytes }),
+    convert: (maxBytes) => convert(module, file, { maxBytes }),
+  })) {
+    const expected = run();
+    check(`${name} at maxBytes`, Buffer.compare(expected, run(expected.length)) && "a different file");
+    let message = "accepted";
+    try {
+      run(expected.length - 1);
+    } catch (error) {
+      message = error.message;
+    }
+    check(`${name} above maxBytes`, !/larger than maxBytes/.test(message) && message);
+  }
+}
 for (const [name, message, ...rest] of [
   ["too few pixels", /four bytes per pixel/, 10, 11],
   ["no pixels", /four bytes per pixel/, 0, 10],
-  ["too little room", /larger than maxBytes/, 10, 10, { maxBytes: 8 }],
 ]) {
   let problem = "didn't fail";
   try {

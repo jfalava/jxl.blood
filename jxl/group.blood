@@ -390,11 +390,8 @@ priv fn new_orders() -> Orders {
     out
 }
 
-/// Adds a planned group's AC tokens to `ac`, one stream per pass, and stores its quantized block
-/// means.
-priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut plan: Plan, mut ac: Vec<Vec<Vec<u32>>>) {
-    let group = ac[0].len()
-    for streams in mut ac { streams.push([]) }
+/// Writes a planned group's AC tokens, one stream per pass, and stores its quantized block means.
+priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut plan: Plan, mut ac: Vec<Vec<u32>>) {
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros = [[0u32; 3072]; 2]
     let blocks = plan.bw * plan.bh
@@ -439,10 +436,10 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut pl
                     let order = orders.of_class[b.class]
                     let kind: u64 = if c == 1 { 0 } else { 1 }
                     let count = if ac.len() == 1 {
-                        code_block(order, kind, quantized[c], guess, mut ac[n][group])
+                        code_block(order, kind, quantized[c], guess, mut ac[n])
                     } else {
                         pass_share(quantized[c], size, n, mut share)
-                        code_block(order, kind, share, guess, mut ac[n][group])
+                        code_block(order, kind, share, guess, mut ac[n])
                     }
                     // Kept for the guesses to come.
                     for i in 0..shape.blocks() { nonzeros[n][here + i / b.across * SIDE + i % b.across] = count }

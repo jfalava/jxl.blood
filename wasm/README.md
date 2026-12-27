@@ -48,10 +48,14 @@ export default {
 };
 ```
 
-Keep the limits on the file and on its pixels, because an isolate has 128 MB for all its requests. Within them, a JPEG
-of 4 megapixels took 40 MB, and the worst file in our tests 119 MB with the file itself. Photos of 3 to 4 megapixels took
-0.6 to 1 s of CPU time, where the Free plan allows 10 ms. Lossless files of 2 to 4 megapixels took 103 to 134 MB, so make
-those elsewhere. All of this was measured locally, not on Cloudflare's network.
+Keep the file and pixel limits. An isolate shares 128 MB across WebAssembly, JavaScript and all its requests.
+`convert` and `encode` check `maxBytes` against the finished file. They don't reserve that much space up front,
+so lowering it won't limit the memory the encoder needs to finish.
+
+In local `workerd` at quality 90, the example above used 27.4 MiB of WebAssembly memory for a 2400×1600 JPEG.
+At the same size, `encode` used 67.9 MiB for random opaque pixels and 71.1 MiB for a white canvas. These figures
+exclude the JavaScript input and result. The RGBA canvas alone adds 14.6 MiB. Allow more room for lossless images.
+Photos of 3 to 4 megapixels took 0.6 to 1 s of CPU time in local tests, well above the Free plan's 10 ms.
 
 Lossless files take longest. `encodeTiles` shares that work between workers that you start, and makes the same file as
 `encode` with quality 100. It still needs no `SharedArrayBuffer`. Give each worker this script, `tile-worker.js`:

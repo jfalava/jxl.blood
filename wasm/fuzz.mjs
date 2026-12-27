@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
-import { convert, decode, decodeFrames, decodeJpeg, decodePart, encodeJpeg, probe } from "./convert.mjs";
+import { convert, decode, decodeFrames, decodeJpeg, decodePart, encode, encodeJpeg, probe } from "./convert.mjs";
 
 const [, , wasm, runs = "6000", seed = "1"] = process.argv;
 /** The most that one file can take. Undamaged ones take a hundredth of the time, so slow machines are fine. */
@@ -59,6 +59,18 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
     last = this;
   }
 };
+
+// Leave room in a 128 MiB isolate for the canvas, result and JS. Noise fills the coefficient streams.
+{
+  const saved = state;
+  state = 13;
+  const rgba = new Uint8ClampedArray(2400 * 1600 * 4);
+  for (let i = 0; i < rgba.length; i++) rgba[i] = i % 4 === 3 ? 255 : random(256);
+  state = saved;
+  encode(module, rgba, 2400, 1600);
+  const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
+  if (mib > 80) throw new Error(`Encoding a noisy canvas took ${mib} MiB of WebAssembly memory, expected at most 80`);
+}
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));
 function cjxl(source, ...options) {

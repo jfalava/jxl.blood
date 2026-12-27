@@ -361,7 +361,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     let passes = ac.len()
     let groups: Vec<u64> = []
     for i in 0..group_count(plan) { groups.push(i) }
-    let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<Vec<u32>>>)>(groups, 1, |i| -> (Plan, Vec<Vec<Vec<u32>>>) {
+    let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u32>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u32>>) {
         let g = new_group()
         move_to(plan, i, mut g)
         let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
@@ -374,7 +374,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         g.by = 0
         let own = new_plan(g.bw * 8, g.bh * 8)
         let trial = new_trial()
-        let streams: Vec<Vec<Vec<u32>>> = []
+        let streams: Vec<Vec<u32>> = []
         for _ in 0..passes { streams.push([]) }
         plan_group(g, weights.inverse, p, mut trial, mut own)
         code_group(g, weights, orders, p, mut own, mut streams)
@@ -383,7 +383,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     for i in 0..coded_groups.len() {
         move_to(plan, i, mut g)
         put_plan(coded_groups[i].0, g.bx, g.by, mut plan)
-        for n in 0..passes { ac[n].push(coded_groups[i].1[n][0].clone()) }
+        for n in 0..passes { ac[n].push(std.mem.replace<Vec<u32>>(mut coded_groups[i].1[n], [])) }
     }
 
     // Transparency of all groups, for the global section and those of the means, then per pass.
@@ -436,7 +436,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         }
         s
     })
-    for s in last { sections.push(s.clone()) }
+    sections.append_move(move last)
 
     write_lossy_header(p, ac.len(), alpha, shades is .Some(_), parts is .Some(_), turn, mut out)
     write_sections(move sections, mut out)
