@@ -60,8 +60,9 @@ priv const BAND_BATCH: u64 = 16
 priv fn filter_bands(filter: Filter, limits: Vec<f32>, filters: Filters, w: u64, h: u64, mut s: Sheet) needs { std.tasks.Tasks } {
     let above: Vec<f32> = []
     let first: u64 = 0
+    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, BAND_BATCH)
     while first < h {
-        let bands = std.num.min(BAND_BATCH, count_for(h - first, BAND_ROWS))
+        let bands = std.num.min(parallel, count_for(h - first, BAND_ROWS))
         let done = std.tasks.for_n_bounded<Vec<f32>>(bands, BAND_BATCH, |k| -> Vec<f32> {
             let from = first + k * BAND_ROWS
             let b = Band { first, from, to: std.num.min(from + BAND_ROWS, h) }

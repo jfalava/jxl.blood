@@ -53,8 +53,10 @@ Keep the file and pixel limits. An isolate shares 128 MB across WebAssembly, Jav
 so lowering it won't limit the memory the encoder needs to finish.
 
 In local `workerd` at quality 90, the example above used 27.4 MiB of WebAssembly memory for a 2400×1600 JPEG.
-At the same size, `encode` used 67.9 MiB for random opaque pixels and 32.7 MiB for a white canvas. These figures
-exclude the JavaScript input and result. The RGBA canvas alone adds 14.6 MiB. Allow more room for lossless images.
+At the same size, `encode` used 67.9 MiB for random opaque pixels and 32.7 MiB for a white canvas. Decoding the
+converted photo to 8-bit RGBA used 62 MiB, or 94.2 MiB for a version with transparency. These figures exclude
+the JavaScript input and result. The RGBA result alone adds 14.6 MiB at 8 bits or 29.3 MiB at 16 bits.
+Allow more room for lossless images, layers and animations.
 Photos of 3 to 4 megapixels took 0.6 to 1 s of CPU time in local tests, well above the Free plan's 10 ms.
 
 Lossless files take longest. `encodeTiles` shares that work between workers that you start, and makes the same file as

@@ -399,6 +399,8 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     let (w, h, side) = (frame.width, frame.height, frame.side)
     let across = count_for(w, side)
     let groups = across * count_for(h, side)
+    // Each result owns its pixels until the batch is copied into the frame. Wasm runs one at a time.
+    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
     let dc_across = count_for(w, side * 8)
     let dc_groups = dc_across * count_for(h, side * 8)
     let Sections { readers: sections, there } = read_sections(section_count(frame), aim == .Part, mut r)?
@@ -497,7 +499,7 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
             }
             let from: u64 = if aim == .Blocks { groups } else { 0 }
             while from < groups {
-                let batch = std.num.min(GROUP_BATCH, groups - from)
+                let batch = std.num.min(parallel, groups - from)
                 let drawn = std.tasks.for_n_bounded<std.Result<(Vec<f32>, Vec<BitReader>), DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<(Vec<f32>, Vec<BitReader>), DecodeError> {
                     let i = from + k
                     let readers: Vec<BitReader> = []
@@ -526,7 +528,7 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
         let p = frame.passes[pass]
         let from: u64 = 0
         while from < groups {
-            let batch = std.num.min(GROUP_BATCH, groups - from)
+            let batch = std.num.min(parallel, groups - from)
             let read = std.tasks.for_n_bounded<std.Result<Vec<Square>, DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<Vec<Square>, DecodeError> {
                 let i = from + k
                 if ready[i] <= pass { return .Ok([]) }
@@ -588,7 +590,8 @@ priv fn squares_of(set: Set, first: u64, x: u64, y: u64, side: u64, most: i32, l
     let out: Vec<Square> = []
     for i in 0..places.len() {
         let (channel, x0, y0) = places[i]
-        out.push(Square { channel, x: x0, y: y0, w: done[i].w, h: done[i].h, px: done[i].px.clone() })
+        let px = std.mem.replace<Vec<i32>>(mut done[i].px, [])
+        out.push(Square { channel, x: x0, y: y0, w: done[i].w, h: done[i].h, px: move px })
     }
     out
 }

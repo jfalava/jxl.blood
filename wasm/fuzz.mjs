@@ -65,16 +65,20 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
 {
   const rgba = new Uint8ClampedArray(2400 * 1600 * 4).fill(255);
   function checkCanvas(kind, limit) {
-    encode(module, rgba, 2400, 1600);
+    const file = encode(module, rgba, 2400, 1600);
     const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
     if (mib > limit) throw new Error(`Encoding a ${kind} canvas took ${mib} MiB of WebAssembly memory, expected at most ${limit}`);
+    return file;
   }
   checkCanvas("solid", 40);
   const saved = state;
   state = 13;
   for (let i = 0; i < rgba.length; i++) if (i % 4 !== 3) rgba[i] = random(256);
   state = saved;
-  checkCanvas("noisy", 80);
+  const noisy = checkCanvas("noisy", 80);
+  decode(module, noisy);
+  const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
+  if (mib > 76) throw new Error(`Decoding a noisy canvas took ${mib} MiB of WebAssembly memory, expected at most 76`);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));

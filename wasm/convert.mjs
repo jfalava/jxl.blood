@@ -253,6 +253,15 @@ export function probe(module, file) {
   return { width, height, animated, sourceBits };
 }
 
+/** Allocate the destination only after decoding has freed the working planes. */
+function takePixels(wasm, alloc, slot, size, Samples) {
+  const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
+  const output = alloc(size * Samples.BYTES_PER_ELEMENT);
+  const take = Samples === Uint16Array ? wasm.jxl_take_pixels16 : wasm.jxl_take_file;
+  checked(take(handle, output, size), DECODE_FAILURES);
+  return new Samples(wasm.memory.buffer, output, size).slice();
+}
+
 /**
  * Decodes a JPEG XL file. Of an animation, this is the first frame.
  *
@@ -274,14 +283,15 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } 
   const { wasm, alloc, input } = start(module, file);
   const { width, height, profile, profileSize, animated, sourceBits } = measure(wasm, alloc, input, file.length, maxPixels);
   const Samples = samplesOf(bits);
-  const size = width * height * 4;
-  const output = alloc(size * Samples.BYTES_PER_ELEMENT);
-  const run = bits === 16 ? wasm.jxl_decode16 : wasm.jxl_decode;
-  const kept = checked(run(input, file.length, maxPixels, output, size, profile, profileSize), DECODE_FAILURES);
+  const slot = alloc(8);
+  const kept = bits === 16
+    ? wasm.jxl_begin_decode16(input, file.length, maxPixels, slot, 1, profile, profileSize)
+    : wasm.jxl_begin_decode(input, file.length, maxPixels, false, slot, 1, profile, profileSize);
+  checked(kept, DECODE_FAILURES);
   return {
     width,
     height,
-    rgba: new Samples(wasm.memory.buffer, output, size).slice(),
+    rgba: takePixels(wasm, alloc, slot, width * height * 4, Samples),
     icc: new Uint8Array(wasm.memory.buffer, profile, kept).slice(),
     animated,
     sourceBits,
@@ -305,13 +315,12 @@ export function decodePart(module, bytes, { maxPixels = 64 * 1024 * 1024 } = {})
   const { wasm, alloc, input } = start(module, bytes);
   if (wasm.jxl_probe(input, bytes.length, maxPixels, alloc(20), 5) === -1) return null;
   const { width, height, profile, profileSize } = measure(wasm, alloc, input, bytes.length, maxPixels);
-  const size = width * height * 4;
-  const output = alloc(size);
-  const kept = wasm.jxl_decode_part(input, bytes.length, maxPixels, output, size, profile, profileSize);
+  const slot = alloc(8);
+  const kept = wasm.jxl_begin_decode(input, bytes.length, maxPixels, true, slot, 1, profile, profileSize);
   if (kept === -4) return null;
   checked(kept, DECODE_FAILURES);
-  const { buffer } = wasm.memory;
-  return { width, height, rgba: new Uint8ClampedArray(buffer, output, size).slice(), icc: new Uint8Array(buffer, profile, kept).slice() };
+  const rgba = takePixels(wasm, alloc, slot, width * height * 4, Uint8ClampedArray);
+  return { width, height, rgba, icc: new Uint8Array(wasm.memory.buffer, profile, kept).slice() };
 }
 
 /**
