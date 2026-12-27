@@ -574,7 +574,7 @@ priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Cod
 /// [[restored]] for eight values.
 @inline
 priv fn restored8(q: simd<f32, 8>, one: f32, off: f32) -> simd<f32, 8> {
-    let size = std.simd.f32x8.abs(q)
+    let size = abs8(q)
     let large = q - splat(off) / q
     let small = std.simd.f32x8.select(size < splat(0.5), splat(0.0), q * splat(one))
     std.simd.f32x8.select(size < splat(1.5), small, large)

@@ -253,7 +253,11 @@ priv fn merge(
     let at = (g.by + row) * plan.bw + g.bx + col
     let first = row % TILE * TILE + col % TILE
     let single = [0.0f32; 4]
-    for i in 0..side * side { single[i / side / half * 2 + i % side / half] += costs[first + i / side * TILE + i % side] }
+    // Each quadrant covers either one block or a 2x2 square of blocks.
+    for k in 0..4u64 {
+        let i = first + (k / 2 * TILE + k % 2) * half
+        single[k] = if half == 1 { costs[i] } else { costs[i] + costs[i + 1] + costs[i + TILE] + costs[i + TILE + 1] }
+    }
     let tall = [0.0f32; 2]
     let wide = [0.0f32; 2]
     for k in 0..2u64 {
@@ -339,7 +343,7 @@ priv fn quantize(coeffs: [f32], inverse: [f32], shape: Shape, c: u64, step: f32,
             } else if x * 2 < vectors { splat(low) } else { splat(high) }
             let i = (y * vectors + x) * 8
             let v = std.simd.f32x8.load_slice(coeffs, i) * std.simd.f32x8.load_slice(inverse, weights + i) * splat(step)
-            let kept = std.simd.f32x8.select(std.simd.f32x8.abs(v) < zone, splat(0.0), round8(v))
+            let kept = std.simd.f32x8.select(abs8(v) < zone, splat(0.0), round8(v))
             std.simd.f32x8.store_slice(kept, mut out, i)
         }
     }
@@ -372,12 +376,13 @@ priv const NONZERO_CONTEXT: [u32; 64] = [
 /// tried, leaving 2 bits gave the best picture halfway through a file.
 priv const LATE_BITS: u32 = 2
 
-/// What pass `n` of two codes of `size` quantized coefficients: the high bits, or the rest.
-priv fn pass_share(q: [f32], size: u64, n: u64, mut out: [f32]) {
+/// Keep the high bits in `q` for the first pass and put the signed remainder in `late`.
+priv fn split_passes(size: u64, mut q: [f32], mut late: [f32]) {
     let unit = (1u32 << LATE_BITS).to_f32()
     for i in 0..size {
-        let high = (q[i] / unit).to_i32().to_f32()
-        out[i] = if n == 0 { high } else { q[i] - high * unit }
+        let high = std.f32.trunc(q[i] / unit)
+        late[i] = q[i] - high * unit
+        q[i] = high
     }
 }
 
@@ -398,7 +403,6 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut pl
     let x_boost = std.f32.pow(1.25, p.x_scale.to_f32() - 2.0)
     let coeffs = [Vec.filled<f32>(1024, 0.0), Vec.filled<f32>(1024, 0.0), Vec.filled<f32>(1024, 0.0)]
     let quantized = [Vec.filled<f32>(1024, 0.0), Vec.filled<f32>(1024, 0.0), Vec.filled<f32>(1024, 0.0)]
-    let share = Vec.filled<f32>(1024, 0.0)
     for row in 0..g.bh {
         for col in 0..g.bw {
             let block = (g.by + row) * plan.bw + g.bx + col
@@ -429,17 +433,20 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut pl
             quantize(coeffs[0], weights.inverse, shape, 0, step * x_boost, mut quantized[0])
             quantize(coeffs[2], weights.inverse, shape, 2, step, mut quantized[2])
 
+            // The original coefficients are no longer needed, so reuse their space for the second pass.
+            if ac.len() == 2 {
+                for c in 0..3u64 { split_passes(size, mut quantized[c], mut coeffs[c]) }
+            }
             for n in 0..ac.len() {
                 for c in [1u64, 0, 2] {
                     let here = c * 1024 + row * SIDE + col
                     let guess = guess_nonzeros(nonzeros[n], here, col, row)
                     let order = orders.of_class[b.class]
                     let kind: u64 = if c == 1 { 0 } else { 1 }
-                    let count = if ac.len() == 1 {
+                    let count = if n == 0 {
                         code_block(order, kind, quantized[c], guess, mut ac[n])
                     } else {
-                        pass_share(quantized[c], size, n, mut share)
-                        code_block(order, kind, share, guess, mut ac[n])
+                        code_block(order, kind, coeffs[c], guess, mut ac[n])
                     }
                     // Kept for the guesses to come.
                     for i in 0..shape.blocks() { nonzeros[n][here + i / b.across * SIDE + i % b.across] = count }

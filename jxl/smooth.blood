@@ -143,7 +143,7 @@ priv fn smooth_band(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
                     for c in 0..3u64 {
                         let from = c * WINDOW_ROWS * wide + i * 8
                         let difference = std.simd.f32x8.load_slice(rows, from + here - 3) - std.simd.f32x8.load_slice(rows, from + there - 3)
-                        sum = sum + std.simd.f32x8.abs(difference) * splat(filters.scales[c])
+                        sum = sum + abs8(difference) * splat(filters.scales[c])
                     }
                     std.simd.f32x8.store_slice(sum, mut apart, to + i * 8 - 3)
                 }

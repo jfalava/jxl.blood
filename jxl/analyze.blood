@@ -284,8 +284,8 @@ priv fn is_smooth(px: [f32], at: u64) -> bool {
         let turned = transpose(rows)
         let largest = splat(0.0)
         for i in 1..7u64 {
-            largest = larger(largest, std.simd.f32x8.abs(rows[i + 1] - rows[i] - rows[i] + rows[i - 1]))
-            largest = larger(largest, std.simd.f32x8.abs(turned[i + 1] - turned[i] - turned[i] + turned[i - 1]))
+            largest = larger(largest, abs8(rows[i + 1] - rows[i] - rows[i] + rows[i - 1]))
+            largest = larger(largest, abs8(turned[i + 1] - turned[i] - turned[i] + turned[i - 1]))
         }
         if (largest < splat([0.0003f32, LEAST_EDGE, LEAST_EDGE][c])).bitmask() != 255 { return false }
     }
@@ -327,8 +327,8 @@ priv fn modulation(px: [f32], at: u64, calm: f32, distance: f32) -> f32 {
         let b = std.simd.f32x8.load_slice(px, 2 * PLANE + i)
         let a = l.to_array()
         let right = std.simd.f32x8.from_array([a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[7]])
-        texture = texture + std.simd.f32x8.abs(l - right)
-        if y < 7 { texture = texture + std.simd.f32x8.abs(l - std.simd.f32x8.load_slice(px, PLANE + i + GROUP)) }
+        texture = texture + abs8(l - right)
+        if y < 7 { texture = texture + abs8(l - std.simd.f32x8.load_slice(px, PLANE + i + GROUP)) }
         red = red + std.simd.f32x8.min(larger(x - splat(0.0073200141), zero), splat(0.019421556))
         blue = blue + std.simd.f32x8.min(larger(b - l - splat(0.26973419), zero), splat(0.086890611))
         let biased = l + splat(0.16)
@@ -423,10 +423,10 @@ priv fn hard_edge(px: [f32], at: u64) -> (bool, f32) {
     let steps = [splat(0.0); 14]
     for i in 0..7u64 {
         let row = std.simd.f32x8.load_slice(px, at + i * GROUP)
-        steps[i] = std.simd.f32x8.abs(std.simd.f32x8.load_slice(px, at + (i + 1) * GROUP) - row)
+        steps[i] = abs8(std.simd.f32x8.load_slice(px, at + (i + 1) * GROUP) - row)
     }
     let turned = transpose(load8(px, at))
-    for i in 0..7u64 { steps[7 + i] = std.simd.f32x8.abs(turned[i + 1] - turned[i]) }
+    for i in 0..7u64 { steps[7 + i] = abs8(turned[i + 1] - turned[i]) }
     for s in steps {
         largest = larger(largest, s)
         squares = squares + s * s
@@ -509,10 +509,12 @@ priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u
             let v = if c == 1 { luma } else { std.simd.f32x8.load_slice(trial.coeffs, k * 8) - luma * splat(factor) }
             let scaled = v * std.simd.f32x8.load_slice(inverse, w + k * 8) * q
             let near = round8(scaled)
-            let miss = std.simd.f32x8.abs(scaled - near)
+            let miss = abs8(scaled - near)
             loss = loss + miss
             loss2 = loss2 + miss * miss
-            let size = std.simd.f32x8.abs(near)
+            // Eight zeros still contribute to the loss, but add nothing to the bit estimate.
+            if (near == splat(0.0)).bitmask() == 255 { continue }
+            let size = abs8(near)
             bits = bits + std.simd.f32x8.sqrt(size) * splat(5.3359185)
                 + std.simd.f32x8.select(size > splat(1.5), splat(4.462815), splat(0.0))
             nonzero = nonzero + std.simd.f32x8.select(size > splat(0.5), splat(1.0), splat(0.0))

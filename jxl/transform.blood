@@ -71,6 +71,10 @@ priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
 @inline(always)
 priv fn larger(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
 
+/// Keep the lanes together. Blood 0.0.25 emits eight scalar f32.abs instructions for f32x8.abs in Wasm.
+@inline(always)
+priv fn abs8(v: simd<f32, 8>) -> simd<f32, 8> { larger(v, splat(0.0) - v) }
+
 @inline(always)
 priv fn dct4(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
     let a = v[0] + v[3]
