@@ -65,7 +65,8 @@ priv fn write_planes(move planes: Vec<Plane>, mix: u64, shift: u32, limit: u64, 
     }
 
     let n = planes[0].px.len()
-    if n >= LEAST_LEARNED && !all_flat(planes) {
+    let constant = all_flat(planes)
+    if n >= LEAST_LEARNED && !constant {
         write_learned(move planes, 0, limit, mut w)
         return
     }
@@ -93,7 +94,7 @@ priv fn write_planes(move planes: Vec<Plane>, mix: u64, shift: u32, limit: u64, 
             queue.push(Branch { c0: b.c0, c1: mid, s0: b.s0, s1: b.s1 })
             continue
         }
-        let flat = is_flat(planes[b.c0])
+        let flat = constant || is_flat(planes[b.c0])
         if b.s1 > b.s0 && !flat {
             let mid = (b.s0 + b.s1) / 2
             write_split(ERROR, steps[mid] << shift.to_i32(), mut tree)
@@ -107,6 +108,13 @@ priv fn write_planes(move planes: Vec<Plane>, mix: u64, shift: u32, limit: u64, 
     }
     write_tree(tree, mut w)
 
+    // The leaves hold the channel values. Every residual is zero, so one symbol describes
+    // the whole group: a single-symbol ANS code consumes no bits and leaves the state unchanged.
+    if constant {
+        w.write(1, 0) // no LZ77
+        write_coded([word(0, 0)], Vec.filled<u8>(leaves.to_u64(), 0), mut w)
+        return
+    }
     let tokens: Vec<u32> = []
     for c in 0..planes.len() {
         let of_plane = contexts[c * 34..(c + 1) * 34]

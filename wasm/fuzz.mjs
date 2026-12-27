@@ -60,16 +60,21 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
   }
 };
 
-// Leave room in a 128 MiB isolate for the canvas, result and JS. Noise fills the coefficient streams.
+// Leave room in a 128 MiB isolate for the canvas, result and JS. A solid canvas also tries exact
+// coding, where the constant channels should need no per-pixel tokens. Noise fills the AC streams.
 {
+  const rgba = new Uint8ClampedArray(2400 * 1600 * 4).fill(255);
+  function checkCanvas(kind, limit) {
+    encode(module, rgba, 2400, 1600);
+    const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
+    if (mib > limit) throw new Error(`Encoding a ${kind} canvas took ${mib} MiB of WebAssembly memory, expected at most ${limit}`);
+  }
+  checkCanvas("solid", 40);
   const saved = state;
   state = 13;
-  const rgba = new Uint8ClampedArray(2400 * 1600 * 4);
-  for (let i = 0; i < rgba.length; i++) rgba[i] = i % 4 === 3 ? 255 : random(256);
+  for (let i = 0; i < rgba.length; i++) if (i % 4 !== 3) rgba[i] = random(256);
   state = saved;
-  encode(module, rgba, 2400, 1600);
-  const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
-  if (mib > 80) throw new Error(`Encoding a noisy canvas took ${mib} MiB of WebAssembly memory, expected at most 80`);
+  checkCanvas("noisy", 80);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));
