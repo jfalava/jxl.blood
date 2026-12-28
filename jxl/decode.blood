@@ -477,7 +477,7 @@ priv fn draw_alpha<T: Sample + Copy>(channels: Vec<Channel>, depth: Depth, w: u6
 
 // Row offsets are bounded by the already allocated sheet and output band.
 @overflow(wrap)
-priv fn draw_rows<T: Sample + Copy>(sheet: Sheet, colors: Option<Unspace>, ycc: bool, w: u64, first: u64, mut part: [T]) {
+priv fn draw_rows<T: Sample + Copy + std.Storable>(sheet: Sheet, colors: Option<Unspace>, ycc: bool, w: u64, first: u64, mut part: [T]) {
     let samples = [Sample.of<T>(0.0); 256]
     if !is_deep<T>() { for i in 0..256u64 { samples[i] = Sample.of<T>(i.to_f32() / 255.0) } }
     for i in 0..part.len() / (w * 4) {

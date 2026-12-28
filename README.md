@@ -13,7 +13,7 @@ This is an experiment: Blood is pre-alpha, and so is this.
 
 ## Build
 
-You need Blood 0.0.25 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
+You need Blood 0.0.26 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
 `BLOOD_WASM_LD` can point to.
 
 ```sh
@@ -183,7 +183,7 @@ former. They return `.None` for other files.
 `jxl.encode`, `jxl.encode16`, `jxl.encode_meant`, `jxl.encode16_meant`, `jxl.Meaning`, `jxl.Animation`, `jxl.distance_for_quality`,
 `jxl.Error`, `jxl.decode`, `jxl.decode_part`, `jxl.encode_jpeg`, `jxl.decode_jpeg`, `jxl.Picture`, `jxl.decode16`,
 `jxl.Picture16`, `jxl.frames`, `jxl.Frames`, `jxl.Shown`, `jxl.Shown16`, `jxl.count_frames`, `jxl.probe`, `jxl.Info`, `jxl.Sample` and `jxl.DecodeError` are the
-API. Blood 0.0.25 can't hide the other public names, which can change at any time.
+API. Other public names can change at any time.
 
 `jxl.Animation` encodes frames one at a time, of `u8` or `u16` samples. Later frames only take room for what changes.
 
@@ -202,6 +202,12 @@ Add `jxl` as above first, because `jxl.convert` uses it and Blood wants the gran
 
 ```sh
 blood pkg add github:jfalava/jxl.blood@v0.34.6 --path convert --name jxl.convert --caps Scheduler
+```
+
+If your code names `image.Error`, for example in a `fails` clause, Blood requires a direct dependency:
+
+```sh
+blood pkg add image
 ```
 
 ## Progressive loading

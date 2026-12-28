@@ -16,6 +16,8 @@ for add in "${adds[@]}"; do
   read -ra words <<< "$add"
   blood pkg add "${words[@]}" --rev "$commit"
 done
+# round_trip names image.Error directly.
+blood pkg add image
 
 cat > main_tests.blood <<'BLOOD'
 namespace outside
