@@ -163,6 +163,15 @@ priv fn half_fineness(c: u64, y: f32, x: f32) -> f32 {
     fineness
 }
 
+/// Within each 32x32 square, keep its four quadrants contiguous, then their four blocks.
+/// A winning square can overwrite its smaller candidates without touching its neighbors.
+priv fn square_offset(col: u64, row: u64, length: u64) -> u64 {
+    if length < 3 * PLANE { return (row % TILE * TILE + col % TILE) * 192 }
+    let quadrant = row % 4 / 2 * 2 + col % 4 / 2
+    let block = row % 2 * 2 + col % 2
+    ((row / 4 * (SIDE / 4) + col / 4) * 16 + quadrant * 4 + block) * 192
+}
+
 /// Fills the plan's chroma factors, shapes and quantization for one measured group.
 priv fn plan_group(g: Group, inverse: [f32], p: Params, mut trial: Trial, mut plan: Plan) {
     for row in 0..g.bh {
@@ -186,6 +195,7 @@ priv fn plan_group(g: Group, inverse: [f32], p: Params, mut trial: Trial, mut pl
                     let (cost, shape) = best_single(g, inverse, p.distance, col, row, x_ratio(x), b_ratio(b), mut trial)
                     costs[row % TILE * TILE + col % TILE] = cost
                     plan.shapes[(g.by + row) * plan.bw + g.bx + col] = shape.code().to_u8()
+                    if shape == .Square && p.blur { trial.sizes[row * SIDE + col] = 1 }
                 }
             }
             let favor2 = 0.90195879 - 0.55 / (p.distance + 1.6)
@@ -271,6 +281,11 @@ priv fn merge(
     if whole < best {
         plan.join(shapes[2], at, distance)
         cover(shapes[2], first, whole, mut costs)
+        if trial.complete && trial.squares.len() >= 3 * PLANE {
+            let start = square_offset(col, row, trial.squares.len())
+            copy_samples(trial.coeffs, 0, side * side * 192, mut trial.squares, start)
+            trial.sizes[row * SIDE + col] = (side * side).to_u8()
+        }
         return
     }
     for k in 0..2u64 {
@@ -396,7 +411,7 @@ priv fn new_orders() -> Orders {
 }
 
 /// Writes a planned group's AC tokens, one stream per pass, and stores its quantized block means.
-priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut plan: Plan, mut ac: Vec<Vec<u16>>) {
+priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, trial: Trial, mut plan: Plan, mut ac: Vec<Vec<u16>>) {
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros = [[0u32; 3072]; 2]
     let blocks = plan.bw * plan.bh
@@ -415,7 +430,12 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut pl
             let step = p.scale * plan.quant[block].to_f32()
             let at = row * 8 * GROUP + col * 8
             let size = shape.blocks() * 64
-            for c in 0..3u64 { forward(shape, g.px, c * PLANE + at, mut coeffs[c]) }
+            if trial.sizes[row * SIDE + col].to_u64() == shape.blocks() {
+                let start = square_offset(col, row, trial.squares.len())
+                for c in 0..3u64 { copy_samples(trial.squares, start + c * size, size, mut coeffs[c], 0) }
+            } else {
+                for c in 0..3u64 { forward(shape, g.px, c * PLANE + at, mut coeffs[c]) }
+            }
 
             let means = [block_means(b, orders.waves, coeffs[0]), block_means(b, orders.waves, coeffs[1]), block_means(b, orders.waves, coeffs[2])]
             for i in 0..shape.blocks() {

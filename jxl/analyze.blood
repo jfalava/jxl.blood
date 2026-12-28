@@ -384,7 +384,7 @@ priv fn round_away(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to
 priv fn round8(v: simd<f32, 8>) -> simd<f32, 8> { (v + splat(12582912.0)) - splat(12582912.0) }
 
 /// Best multiples of Y to subtract from X and B in one tile, in 84ths.
-priv fn chroma_factors(g: Group, inverse: [f32], tx: u64, ty: u64, mut squares: [[f32; 64]]) -> (i32, i32) {
+priv fn chroma_factors(g: Group, inverse: [f32], tx: u64, ty: u64, mut squares: [f32]) -> (i32, i32) {
     let xx = splat(0.0)
     let xy = splat(0.0)
     let bb = splat(0.0)
@@ -393,19 +393,20 @@ priv fn chroma_factors(g: Group, inverse: [f32], tx: u64, ty: u64, mut squares: 
     for row in ty * TILE..std.num.min((ty + 1) * TILE, g.bh) {
         for col in tx * TILE..std.num.min((tx + 1) * TILE, g.bw) {
             let at = row * 8 * GROUP + col * 8
-            let base = 3 * (row % TILE * TILE + col % TILE)
-            for c in 0..3u64 { forward(.Square, g.px, c * PLANE + at, mut squares[base + c]) }
+            let base = square_offset(col, row, squares.len())
+            for c in 0..3u64 { forward(.Square, g.px, c * PLANE + at, mut squares[base + c * 64..]) }
+            let block = squares[base..base + 192]
             for i in 0..8 {
                 // The weights of the DC coefficient are zero, so it drops out here.
                 let wx = std.simd.f32x8.load_slice(inverse, i * 8)
                 let wb = std.simd.f32x8.load_slice(inverse, 128 + i * 8)
-                let y = std.simd.f32x8.load_slice(squares[base + 1], i * 8)
+                let y = std.simd.f32x8.load_slice(block, 64 + i * 8)
                 let ax = y * wx * splat(0.011904762)
                 let ab = y * wb * splat(0.011904762)
                 xx = xx + ax * ax
-                xy = xy - ax * std.simd.f32x8.load_slice(squares[base], i * 8) * wx
+                xy = xy - ax * std.simd.f32x8.load_slice(block, i * 8) * wx
                 bb = bb + ab * ab
-                by = by + ab * (y - std.simd.f32x8.load_slice(squares[base + 2], i * 8)) * wb
+                by = by + ab * (y - std.simd.f32x8.load_slice(block, 128 + i * 8)) * wb
             }
             n += 64.0
         }
@@ -456,16 +457,22 @@ priv const FLAT_PAIRS: f32 = 45.0
 /// Smaller steps aren't edges. One level of 8 bits is up to 0.0042, and smooth colors go up in such steps.
 priv const LEAST_EDGE: f32 = 0.006
 
-/// Room for the coefficients of the largest transform, of Y and of another channel.
+/// Scratch for one transform and the winning square DCTs of the group.
 priv struct Trial {
-    priv luma: Vec<f32>,
     priv coeffs: Vec<f32>,
-    /// Reuse the three 8x8 DCTs per block from chroma prediction until this tile is planned.
-    priv squares: Vec<[f32; 64]>,
+    /// A flat block or one that already costs too much can skip some or all channels.
+    priv complete: bool,
+    /// Keep the winning squares in the sharpening buffer, or just one tile for chroma prediction.
+    priv squares: Vec<f32>,
+    /// Number of 8x8 blocks in the saved square at each origin, zero if unavailable.
+    priv sizes: [u8; 1024],
 }
 
-priv fn new_trial() -> Trial {
-    Trial { luma: Vec.filled<f32>(1024, 0.0), coeffs: Vec.filled<f32>(1024, 0.0), squares: Vec.filled<[f32; 64]>(3 * TILE * TILE, [0.0f32; 64]) }
+priv fn new_trial(move wide: Vec<f32>) -> Trial {
+    Trial {
+        coeffs: Vec.filled<f32>(3072, 0.0), complete: false, sizes: [0u8; 1024],
+        squares: if wide.len() > 0 { move wide } else { Vec.filled<f32>(192 * TILE * TILE, 0.0) },
+    }
 }
 
 priv const PLAIN_COST: f32 = 136.17096
@@ -489,6 +496,7 @@ priv fn is_plain(shape: Shape, px: [f32], at: u64) -> bool {
 @overflow(wrap)
 priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u64, row: u64, fx: f32, fb: f32, limit: f32, mut trial: Trial) -> f32 {
     let at = row * 8 * GROUP + col * 8
+    trial.complete = false
     // With nothing but zeros to code, only their counts cost something.
     if is_plain(shape, g.px, at) { return PLAIN_COST }
     let i = row * SIDE + col
@@ -512,18 +520,20 @@ priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u
         quant = std.f32.pow(eighths / blocks.to_f32(), 0.125)
         masking = (masking + std.f32.sqrt(squares / blocks.to_f32())) * 0.5
     }
-    let base = 3 * (row % TILE * TILE + col % TILE)
-    if shape != .Square { forward(shape, g.px, PLANE + at, mut trial.luma) }
+    let size = blocks * 64
+    let base = if shape == .Square { square_offset(col, row, trial.squares.len()) } else { 0 }
     let q = splat(quant)
     let cost_of_1 = 1.0 + std.num.min(1.0, distance / 3.0) * 8.8703248
     let entropy: f32 = 0.0
+    let cost: f32 = 0.0
     let loss = splat(0.0)
     let loss2 = splat(0.0)
     for c in [1u64, 0, 2] {
         let factor: f32 = if c == 0 { fx } else if c == 2 { fb } else { 0.0 }
-        if c != 1 && shape != .Square { forward(shape, g.px, c * PLANE + at, mut trial.coeffs) }
-        let ys = if shape == .Square { trial.squares[base + 1][..] } else { trial.luma[..] }
-        let cs = if shape == .Square { trial.squares[base + c][..] } else { trial.coeffs[..] }
+        if shape != .Square { forward(shape, g.px, c * PLANE + at, mut trial.coeffs[c * size..]) }
+        let values = if shape == .Square { trial.squares[base..] } else { trial.coeffs[..] }
+        let ys = values[size..]
+        let cs = values[c * size..]
         let w = weights_at(shape, c)
         let bits = splat(0.0)
         let count: u64 = 0
@@ -546,8 +556,13 @@ priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u
         let nbits = ceil_log2(count + 1) + 1
         entropy += bits.reduce_add() + count.to_f32() * cost_of_1
             + 7.5650534 * (ceil_log2(nbits + 17) + nbits).to_f32()
-        let so_far = entropy + masking * 138.0 * loss.reduce_add()
-        if so_far > limit { return so_far }
+        // Both loss sums can only grow. Even an all-zero channel costs six units for its count.
+        let least = entropy
+        if c == 1 { least += 6.0 * 7.5650534 }
+        if c != 2 { least += 6.0 * 7.5650534 }
+        cost = least + masking * (138.0 * loss.reduce_add() + 50.468397 * std.f32.sqrt(blocks.to_f32() * loss2.reduce_add()))
+        if cost > limit { return cost }
     }
-    entropy + masking * (138.0 * loss.reduce_add() + 50.468397 * std.f32.sqrt(blocks.to_f32() * loss2.reduce_add()))
+    trial.complete = true
+    cost
 }

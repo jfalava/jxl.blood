@@ -409,11 +409,11 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         g.bx = 0
         g.by = 0
         let own = new_plan(g.bw * 8, g.bh * 8)
-        let trial = new_trial()
+        let trial = new_trial(move wide)
         let streams: Vec<Vec<u16>> = []
         for _ in 0..passes { streams.push([]) }
         plan_group(g, weights.inverse, p, mut trial, mut own)
-        code_group(g, weights, orders, p, mut own, mut streams)
+        code_group(g, weights, orders, p, trial, mut own, mut streams)
         // Don't retain the spare capacity of every group while building the shared codes.
         for tokens in mut streams { tokens = tokens.view_of().to_vec() }
         (own, streams)
