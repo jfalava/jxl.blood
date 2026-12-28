@@ -475,7 +475,11 @@ priv fn draw_alpha<T: Sample + Copy>(channels: Vec<Channel>, depth: Depth, w: u6
     }
 }
 
+// Row offsets are bounded by the already allocated sheet and output band.
+@overflow(wrap)
 priv fn draw_rows<T: Sample + Copy>(sheet: Sheet, colors: Option<Unspace>, ycc: bool, w: u64, first: u64, mut part: [T]) {
+    let samples = [Sample.of<T>(0.0); 256]
+    if !is_deep<T>() { for i in 0..256u64 { samples[i] = Sample.of<T>(i.to_f32() / 255.0) } }
     for i in 0..part.len() / (w * 4) {
         let (row, out) = ((first + i) * sheet.stride, i * w * 4)
         let x: u64 = 0
@@ -483,8 +487,21 @@ priv fn draw_rows<T: Sample + Copy>(sheet: Sheet, colors: Option<Unspace>, ycc: 
             // The same as below, for eight pixels at a time.
             while x + 8 <= w && space.scene is .None {
                 let light = eight_lights(sheet, space, row + x)
-                for c in 0..3u64 {
-                    for n in 0..8u64 { part[out + (x + n) * 4 + c] = Sample.of<T>(space.number(c, light[c * 8 + n])) }
+                if !is_deep<T>() && space.bytes.len() > 0 {
+                    for c in 0..3u64 {
+                        for n in 0..8u64 {
+                            let v = light[c * 8 + n]
+                            let bits = v.to_bits()
+                            let index = ((bits - LEAST_LIGHT) >> 16).to_u64()
+                            part[out + (x + n) * 4 + c] = if index < space.bytes.len() {
+                                samples[((space.bytes[index] + (bits & 0xffff)) >> 16).to_u64()]
+                            } else { Sample.of<T>(space.value(c, v)) }
+                        }
+                    }
+                } else {
+                    for c in 0..3u64 {
+                        for n in 0..8u64 { part[out + (x + n) * 4 + c] = Sample.of<T>(space.number(c, light[c * 8 + n])) }
+                    }
                 }
                 x += 8
             }
@@ -617,7 +634,7 @@ priv fn light_from(x: f32, y: f32, b: f32, space: Unspace) -> [f32; 3] {
 }
 
 /// The light of eight pixels before [[Unspace.for_screen]]: all red, then green, then blue.
-@inline
+@inline(always)
 priv fn eight_lights(sheet: Sheet, space: Unspace, from: u64) -> [f32; 24] {
     let (x, y) = (std.simd.f32x8.load_slice(sheet.px, from), std.simd.f32x8.load_slice(sheet.px, sheet.size + from))
     let l = y + x + splat(space.roots[0])

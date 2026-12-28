@@ -20,7 +20,7 @@ priv struct Sheet { priv px: Vec<f32>, priv stride: u64, priv size: u64 }
 /// How different two pixels have to be to stay apart, inverted, per block. The more finely a block is
 /// quantized, the less.
 priv fn edge_limits(f: Field, scale: f32, filters: Filters) -> Vec<f32> {
-    let out: Vec<f32> = []
+    let out = Vec.with_capacity<f32>(f.strengths.len())
     for i in 0..f.strengths.len() {
         let sigma = filters.reach / (scale * f.strengths[i].to_f32() * -1.1715729) * filters.softness[f.softness[i].to_u64()]
         out.push(1.0 / std.num.min(sigma, -0.0001))
@@ -29,10 +29,12 @@ priv fn edge_limits(f: Field, scale: f32, filters: Filters) -> Vec<f32> {
 }
 
 /// Filters a picture of `w` by `h` pixels in place: softens it if wanted, then up to three times by its edges.
-priv fn smooth(limits: Vec<f32>, filters: Filters, w: u64, h: u64, mut s: Sheet) needs { std.tasks.Tasks } {
+priv fn smooth(limits: [f32], filters: Filters, w: u64, h: u64, mut s: Sheet) needs { std.tasks.Tasks } {
     let times = filters.smooth
     if filters.soften { filter_bands(.Soften, limits, filters, w, h, mut s) }
     if times == 0 { return }
+    let active = for limit in limits { if limit >= LEAST_LIMIT { break true } } else { false }
+    if !active { return }
     if times == 3 { filter_bands(.Wide, limits, filters, w, h, mut s) }
     filter_bands(.Usual, limits, filters, w, h, mut s)
     if times >= 2 { filter_bands(.Narrow, limits, filters, w, h, mut s) }
@@ -57,7 +59,7 @@ priv const BAND_ROWS: u64 = 64
 priv const BAND_BATCH: u64 = 16
 
 /// Filters a whole picture in place, in bands. Later bands need what the last three rows before them were.
-priv fn filter_bands(filter: Filter, limits: Vec<f32>, filters: Filters, w: u64, h: u64, mut s: Sheet) needs { std.tasks.Tasks } {
+priv fn filter_bands(filter: Filter, limits: [f32], filters: Filters, w: u64, h: u64, mut s: Sheet) needs { std.tasks.Tasks } {
     let above: Vec<f32> = []
     let first: u64 = 0
     let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, BAND_BATCH)
@@ -76,9 +78,11 @@ priv fn filter_bands(filter: Filter, limits: Vec<f32>, filters: Filters, w: u64,
         let next = std.num.min(first + bands * BAND_ROWS, h)
         let kept: Vec<f32> = []
         if next < h {
+            let n = REACH * s.stride
+            kept = Vec.filled<f32>(3 * n, 0.0)
             for c in 0..3u64 {
                 let at = c * s.size + (next - REACH) * s.stride
-                kept.append_copy(s.px[at..at + REACH * s.stride].to_vec())
+                copy_samples(s.px, at, n, mut kept, c * n)
             }
         }
         for k in 0..bands {
@@ -90,9 +94,9 @@ priv fn filter_bands(filter: Filter, limits: Vec<f32>, filters: Filters, w: u64,
     }
 }
 
-/// Copies `n` samples, a multiple of 8.
+/// Copies `n` samples between separate buffers.
 priv fn copy_samples(px: [f32], from: u64, n: u64, mut out: [f32], to: u64) {
-    for i in 0..n / 8 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(px, from + i * 8), mut out, to + i * 8) }
+    let _ = std.slice.copy_from<f32>(mut out[to..to + n], px[from..from + n])
 }
 
 /// Copies the start of row `y` of plane `c`, as it was before any filtering, like [[copy_row]].
@@ -108,11 +112,12 @@ priv fn copy_old(s: Sheet, above: [f32], first: u64, c: u64, y: u64, w: u64, mut
 /// how alike the pixels at the steps `compared` from both are. The second half of `near` has the opposites of the
 /// first half, from the last to the first. So each difference between two pixels is needed many times, but only
 /// taken once.
-priv fn smooth_band(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)], scale: f32, filters: Filters, w: u64, h: u64, s: Sheet, above: [f32], b: Band) -> Vec<f32> {
+@overflow(wrap)
+priv fn smooth_band(limits: [f32], near: [(i64, i64)], compared: [(i64, i64)], scale: f32, filters: Filters, w: u64, h: u64, s: Sheet, above: [f32], b: Band) -> Vec<f32> {
     let stride = s.stride
     let plane = (b.to - b.from) * stride
-    let out = Vec.with_capacity<f32>(3 * plane)
-    for c in 0..3u64 { out.append_copy(s.px[c * s.size + b.from * stride..c * s.size + b.to * stride].to_vec()) }
+    let out = Vec.filled<f32>(3 * plane, 0.0)
+    for c in 0..3u64 { copy_samples(s.px, c * s.size + b.from * stride, plane, mut out, c * plane) }
     let wide = stride + ROOM
     // The rows around the current one as they were, with room on both sides.
     let rows = Vec.filled<f32>(3 * WINDOW_ROWS * wide, 0.0)
@@ -130,6 +135,7 @@ priv fn smooth_band(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
     let apart = Vec.filled<f32>(half * APART_ROWS * wide, 0.0)
     // Where the differences for each of `near` are, moved by each of `compared`.
     let at = Vec.filled<u64>(near.len() * compared.len(), 0)
+    let steps = Vec.filled<u64>(near.len(), 0)
     for y in b.from..b.to {
         if y + REACH < h { keep_row(s, above, b.first, w, y + REACH, mut rows) }
         let last = y.to_i64() + 1
@@ -151,6 +157,7 @@ priv fn smooth_band(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
         }
         if !filtered[y / 8] { continue }
         for n in 0..near.len() {
+            steps[n] = place(near[n], y.to_i64(), h, wide)
             // Those of the first half are the other way around, from where the step leads.
             let first = n < half
             let d = if first { half - 1 - n } else { n - half }
@@ -161,8 +168,6 @@ priv fn smooth_band(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
         }
         let border = if y % 8 == 0 || y % 8 == 7 { splat(edge) } else { std.simd.f32x8.from_array(middle) }
         let here = place((0, 0), y.to_i64(), h, wide)
-        let steps = Vec.with_capacity<u64>(near.len())
-        for step in near { steps.push(place(step, y.to_i64(), h, wide)) }
         for bx in 0..across {
             let limit = limits[y / 8 * (stride / 8) + bx]
             if limit < LEAST_LIMIT { continue }
@@ -171,8 +176,12 @@ priv fn smooth_band(limits: Vec<f32>, near: [(i64, i64)], compared: [(i64, i64)]
             let sums = [splat(0.0); 3]
             for c in 0..3u64 { sums[c] = std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + here) }
             for n in 0..near.len() {
-                let difference = splat(0.0)
-                for k in 0..compared.len() { difference = difference + std.simd.f32x8.load_slice(apart, at[n * compared.len() + k] + bx * 8) }
+                // Every pass compares the center; only the narrow pass omits the four neighbors.
+                let start = n * compared.len()
+                let difference = std.simd.f32x8.load_slice(apart, at[start] + bx * 8)
+                if compared.len() == CROSS.len() {
+                    for k in 1..5u64 { difference = difference + std.simd.f32x8.load_slice(apart, at[start + k] + bx * 8) }
+                }
                 let weight = larger(difference * strength + splat(1.0), splat(0.0))
                 total = total + weight
                 for c in 0..3u64 { sums[c] = sums[c] + weight * std.simd.f32x8.load_slice(rows, c * WINDOW_ROWS * wide + bx * 8 + steps[n]) }
@@ -199,7 +208,7 @@ priv fn keep_row(s: Sheet, above: [f32], first: u64, w: u64, y: u64, mut rows: V
 
 /// Copies `w` samples, and mirrors what a filter reaches past both ends.
 priv fn copy_row(px: [f32], from: u64, w: u64, mut rows: Vec<f32>, to: u64) {
-    for x in 0..w { rows[to + x] = px[from + x] }
+    copy_samples(px, from, w, mut rows, to)
     for i in 1..REACH + 1 {
         rows[to - i] = px[from + mirrored(-i.to_i64(), w)]
         rows[to + w - 1 + i] = px[from + mirrored((w - 1 + i).to_i64(), w)]

@@ -555,8 +555,10 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
                         for c in 0..3u64 { copy_samples(sheet.px, c * sheet.size + (end - top) * sheet.stride - n, n, mut kept, c * n) }
                     }
                     let start = top / 8 * field.bw
-                    smooth(limits[start..start + count_for(end - top, 8) * field.bw].to_vec(), frame.filters, w, end - top, mut sheet)
-                    draw_rows<T>(sheet, display, frame.ycc, w, first, mut rgba[(top + first) * w * 4..to * w * 4])
+                    smooth(limits[start..start + count_for(end - top, 8) * field.bw], frame.filters, w, end - top, mut sheet)
+                    std.tasks.par_for_chunks_mut<T>(mut rgba[(top + first) * w * 4..to * w * 4], DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
+                        draw_rows<T>(sheet, display, frame.ycc, w, first + k * DRAWN_ROWS, mut part)
+                    })
                     if !last {
                         let n = 2 * overlap * sheet.stride
                         for c in 0..3u64 { copy_samples(kept, c * n, n, mut sheet.px, c * sheet.size) }
@@ -685,7 +687,7 @@ priv fn put_group(px: [f32], thinned: [(u64, u64); 3], x: u64, y: u64, mut s: Sh
         let (w, h) = (std.num.min(GROUP, s.stride - x) >> across, std.num.min(GROUP, s.size / s.stride - y) >> down)
         for row in 0..h {
             let (from, to) = (c * PLANE + row * GROUP, c * s.size + ((y >> down) + row) * s.stride + (x >> across))
-            for i in 0..w / 8 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(px, from + i * 8), mut s.px, to + i * 8) }
+            copy_samples(px, from, w, mut s.px, to)
         }
     }
 }

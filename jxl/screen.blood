@@ -11,6 +11,8 @@ pub struct Unspace {
     priv roots: [f32; 3],
     /// Numbers for light from 2^-40 to 8, `LIGHT_STEPS` for each doubling, for red, then green, then blue.
     priv numbers: Vec<f32>,
+    /// For an sRGB transfer curve, the same interpolation rounded to bytes.
+    priv bytes: Vec<u32>,
     /// How fast they rise beyond that, as an exponent.
     priv rise: [f32; 3],
     /// For HLG: how much red, green and blue add to the brightness of a pixel, and the power of that by which
@@ -112,7 +114,27 @@ priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
         }
         mix = product(product(mix, srgb), after)
     }
-    let out = Unspace { mix: [0.0f32; 9], biases: header.biases, roots: [0.0f32; 3], numbers: move numbers, rise, scene }
+    let out = Unspace { mix: [0.0f32; 9], biases: header.biases, roots: [0.0f32; 3], numbers: move numbers, bytes: [], rise, scene }
+    if !own && m.curve is .Srgb && header.width * header.height >= PLANE {
+        // Each sRGB interval spans at most one byte boundary. Find the exact
+        // transition with the same float operations as the full-precision path.
+        let table = Vec.with_capacity<u32>(LIGHTS - 1)
+        for i in 0..LIGHTS - 1 {
+            let base = Sample.of<u8>(out.numbers[i])
+            let end = Sample.of<u8>(out.numbers[i + 1])
+            let (lo, hi) = (0u32, 65536u32)
+            if end != base {
+                let start = LEAST_LIGHT + (i.to_u32() << 16)
+                while lo + 1 < hi {
+                    let mid = (lo + hi) / 2
+                    if Sample.of<u8>(out.number(0, std.f32.from_bits(start + mid))) == base { lo = mid } else { hi = mid }
+                }
+            }
+            // Adding the low 16 bits of the light carries into the byte at `hi`.
+            table.push((base.to_u32() << 16) + 65536 - hi)
+        }
+        out.bytes = move table
+    }
     for i in 0..3u64 { out.roots[i] = std.f32.cbrt(header.biases[i]) }
     for i in 0..9u64 {
         // Gray is as bright as the color would be.
@@ -126,7 +148,7 @@ priv fn colors_for(header: Header, mut icc: Vec<u8>) -> Option<Unspace> {
 priv fn srgb_screen() -> Unspace {
     let numbers = named_numbers(.Srgb, 255.0)
     let rise = steepness(numbers)
-    Unspace { mix: [0.0f32; 9], biases: [0.0f32; 3], roots: [0.0f32; 3], numbers: move numbers, rise: [rise; 3], scene: .None }
+    Unspace { mix: [0.0f32; 9], biases: [0.0f32; 3], roots: [0.0f32; 3], numbers: move numbers, bytes: [], rise: [rise; 3], scene: .None }
 }
 
 /// Two changes of colors in one, the second one first.
