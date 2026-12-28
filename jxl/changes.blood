@@ -164,17 +164,35 @@ priv fn undo_changes(move set: Set) -> Vec<Channel> fails { DecodeError } {
                 }
             },
             .Halve(steps) => {
-                for k in 0..steps.len() {
-                    let s = steps[steps.len() - 1 - k]
+                let k = steps.len()
+                while k > 0 {
+                    k -= 1
+                    let s = steps[k]
                     let lost = if s.beside { s.from + s.count } else { set.channels.len() - s.count }
+                    // Progressive alpha halves the same channel vertically, then horizontally.
+                    // Both details sit at `lost` in turn. Widen straight into the even rows.
+                    let paired = s.width && s.beside && s.count == 1 && s.from >= set.palettes && k > 0
+                        && !steps[k - 1].width && steps[k - 1].beside && steps[k - 1].count == 1 && steps[k - 1].from == s.from
+                    if paired { k -= 1 }
                     if s.from < set.palettes { set.palettes -= s.count }
                     for i in 0..s.count {
                         let rest = take_channel(mut set, lost)?
                         let half = std.mem.replace<Vec<i32>>(mut set.channels[s.from + i].px, [])
                         let (w, h) = (set.channels[s.from + i].w, set.channels[s.from + i].h)
                         let whole_w = if s.width { w + rest.w } else { w }
-                        let whole_h = if s.width { h } else { h + rest.h }
-                        set.channels[s.from + i].px = if s.width { widen(half, rest.px, w, rest.w, h) } else { heighten(half, rest.px, w, h, rest.h) }
+                        let rows: Option<Channel> = if paired { .Some(take_channel(mut set, lost)?) } else { .None }
+                        let whole_h = if rows is .Some(r) { h + r.h } else if s.width { h } else { h + rest.h }
+                        let px = Vec.filled<i32>(whole_w * whole_h, 0)
+                        if s.width {
+                            widen(half, rest.px, w, rest.w, h, if paired { 2 * whole_w } else { whole_w }, mut px)
+                            if rows is .Some(r) { heighten(r.px, whole_w, h, r.h, mut px) }
+                        } else {
+                            for y in 0..h {
+                                for x in 0..w { px[2 * y * w + x] = half[y * w + x] }
+                            }
+                            heighten(rest.px, w, h, rest.h, mut px)
+                        }
+                        set.channels[s.from + i].px = move px
                         set.channels[s.from + i].w = whole_w
                         set.channels[s.from + i].h = whole_h
                     }
@@ -289,8 +307,7 @@ priv fn likely_difference(before: i64, mean: i64, after: i64) -> i64 {
 
 /// Rows of `w` means and `rest_w` differences back to rows of `w + rest_w` values.
 @overflow(wrap)
-priv fn widen(half: [i32], rest: [i32], w: u64, rest_w: u64, h: u64) -> Vec<i32> {
-    let out = Vec.with_capacity<i32>((w + rest_w) * h)
+priv fn widen(half: [i32], rest: [i32], w: u64, rest_w: u64, h: u64, stride: u64, mut out: [i32]) {
     for y in 0..h {
         let before = half[y * w].to_i64()
         for x in 0..rest_w {
@@ -300,31 +317,25 @@ priv fn widen(half: [i32], rest: [i32], w: u64, rest_w: u64, h: u64) -> Vec<i32>
             let first = mean + d / 2
             let second = (first - d).to_i32()
             before = second.to_i64()
-            out.push(first.to_i32())
-            out.push(second)
+            out[y * stride + 2 * x] = first.to_i32()
+            out[y * stride + 2 * x + 1] = second
         }
-        if w > rest_w { out.push(half[y * w + rest_w]) }
+        if w > rest_w { out[y * stride + 2 * rest_w] = half[y * w + rest_w] }
     }
-    out
 }
 
-/// The same for columns, of `h` means and `rest_h` differences.
+/// Reconstruct pairs of rows in place. Even rows hold means until the pair is written.
 @overflow(wrap)
-priv fn heighten(half: [i32], rest: [i32], w: u64, h: u64, rest_h: u64) -> Vec<i32> {
-    let out = Vec.filled<i32>(w * (h + rest_h), 0)
+priv fn heighten(rest: [i32], w: u64, h: u64, rest_h: u64, mut out: [i32]) {
     for y in 0..rest_h {
         for x in 0..w {
-            let mean = half[y * w + x].to_i64()
+            let mean = out[2 * y * w + x].to_i64()
             let before = if y > 0 { out[(2 * y - 1) * w + x].to_i64() } else { mean }
-            let after = if y + 1 < h { half[(y + 1) * w + x].to_i64() } else { mean }
+            let after = if y + 1 < h { out[2 * (y + 1) * w + x].to_i64() } else { mean }
             let d = rest[y * w + x].to_i64() + likely_difference(before, mean, after)
             let first = mean + d / 2
             out[2 * y * w + x] = first.to_i32()
             out[(2 * y + 1) * w + x] = (first - d).to_i32()
         }
     }
-    if h > rest_h {
-        for x in 0..w { out[2 * rest_h * w + x] = half[rest_h * w + x] }
-    }
-    out
 }

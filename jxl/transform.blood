@@ -196,7 +196,7 @@ priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
             let (top, bottom) = dct16(left, right)
             store16(transpose(top), transpose(bottom), mut out)
         }
-        .Square16 | .Tall32 | .Wide32 | .Square32 => forward_large(Block.of(shape.code().to_u64()), px, at, mut out),
+        .Square16 | .Tall32 | .Wide32 | .Square32 => forward_large(shape, px, at, mut out),
         .Pixels => pixel_steps(px, at, mut out),
         .Pairs => haar(px, at, mut out),
         .Stacked => {
@@ -216,24 +216,25 @@ priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
 }
 
 /// A DCT with sides of 16 or 32. [[undo_large]] undoes it.
-priv fn forward_large(b: Block, px: [f32], at: u64, mut out: [f32]) {
-    let (w, h) = (b.across * 8, b.down * 8)
+priv fn forward_large(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
+    let w: u64 = if shape == .Wide32 || shape == .Square32 { 32 } else { 16 }
+    let h: u64 = if shape == .Tall32 || shape == .Square32 { 32 } else { 16 }
     let scale = splat(1.0 / (w * h).to_f32())
-    let space = [0.0f32; 1024]
+    let rows = [[splat(0.0); 32]; 4]
     let v = [splat(0.0); 32]
-    for column in 0..b.across {
+    for column in 0..w / 8 {
         for i in 0..h { v[i] = std.simd.f32x8.load_slice(px, at + i * GROUP + column * 8) }
         dct_long(h, mut v)
-        for i in 0..h { std.simd.f32x8.store_slice(v[i] * scale, mut space, i * w + column * 8) }
-    }
-    for row in 0..b.down {
-        for i in 0..b.across {
-            let tile = transpose(rows8(space, row * 8 * w + i * 8, w))
-            for k in 0..8u64 { v[i * 8 + k] = tile[k] }
+        // Put each tile straight into the vectors for the horizontal transform.
+        for row in 0..h / 8 {
+            let tile = transpose(eight_of(v, row * 8))
+            for k in 0..8u64 { rows[row][column * 8 + k] = tile[k] * scale }
         }
-        dct_long(w, mut v)
-        for i in 0..b.across {
-            let tile = eight_of(v, i * 8)
+    }
+    for row in 0..h / 8 {
+        dct_long(w, mut rows[row])
+        for i in 0..w / 8 {
+            let tile = eight_of(rows[row], i * 8)
             // Coefficients are transposed if they are at least as high as wide.
             if h >= w { store8(tile, mut out, i * 8 * h + row * 8, h) } else { store8(transpose(tile), mut out, row * 8 * w + i * 8, w) }
         }

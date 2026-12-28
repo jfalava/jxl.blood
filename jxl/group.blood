@@ -174,7 +174,7 @@ priv fn plan_group(g: Group, inverse: [f32], p: Params, mut trial: Trial, mut pl
     }
     for ty in 0..(g.bh + TILE - 1) / TILE {
         for tx in 0..(g.bw + TILE - 1) / TILE {
-            let (x, b) = chroma_factors(g, inverse, tx, ty)
+            let (x, b) = chroma_factors(g, inverse, tx, ty, mut trial.squares)
             let tile = (g.by / TILE + ty) * plan.tw + g.bx / TILE + tx
             plan.chroma[tile] = x
             plan.chroma[plan.tw * plan.th + tile] = b

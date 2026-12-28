@@ -368,32 +368,28 @@ priv fn round_away(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to
 priv fn round8(v: simd<f32, 8>) -> simd<f32, 8> { (v + splat(12582912.0)) - splat(12582912.0) }
 
 /// Best multiples of Y to subtract from X and B in one tile, in 84ths.
-priv fn chroma_factors(g: Group, inverse: [f32], tx: u64, ty: u64) -> (i32, i32) {
+priv fn chroma_factors(g: Group, inverse: [f32], tx: u64, ty: u64, mut squares: [[f32; 64]]) -> (i32, i32) {
     let xx = splat(0.0)
     let xy = splat(0.0)
     let bb = splat(0.0)
     let by = splat(0.0)
     let n: f32 = 0.0
-    let cx = [0.0f32; 128]
-    let cy = [0.0f32; 128]
-    let cb = [0.0f32; 128]
     for row in ty * TILE..std.num.min((ty + 1) * TILE, g.bh) {
         for col in tx * TILE..std.num.min((tx + 1) * TILE, g.bw) {
             let at = row * 8 * GROUP + col * 8
-            forward(.Square, g.px, at, mut cx)
-            forward(.Square, g.px, PLANE + at, mut cy)
-            forward(.Square, g.px, 2 * PLANE + at, mut cb)
+            let base = 3 * (row % TILE * TILE + col % TILE)
+            for c in 0..3u64 { forward(.Square, g.px, c * PLANE + at, mut squares[base + c]) }
             for i in 0..8 {
                 // The weights of the DC coefficient are zero, so it drops out here.
                 let wx = std.simd.f32x8.load_slice(inverse, i * 8)
                 let wb = std.simd.f32x8.load_slice(inverse, 128 + i * 8)
-                let y = std.simd.f32x8.load_slice(cy, i * 8)
+                let y = std.simd.f32x8.load_slice(squares[base + 1], i * 8)
                 let ax = y * wx * splat(0.011904762)
                 let ab = y * wb * splat(0.011904762)
                 xx = xx + ax * ax
-                xy = xy - ax * std.simd.f32x8.load_slice(cx, i * 8) * wx
+                xy = xy - ax * std.simd.f32x8.load_slice(squares[base], i * 8) * wx
                 bb = bb + ab * ab
-                by = by + ab * (y - std.simd.f32x8.load_slice(cb, i * 8)) * wb
+                by = by + ab * (y - std.simd.f32x8.load_slice(squares[base + 2], i * 8)) * wb
             }
             n += 64.0
         }
@@ -445,9 +441,16 @@ priv const FLAT_PAIRS: f32 = 45.0
 priv const LEAST_EDGE: f32 = 0.006
 
 /// Room for the coefficients of the largest transform, of Y and of another channel.
-priv struct Trial { priv luma: Vec<f32>, priv coeffs: Vec<f32> }
+priv struct Trial {
+    priv luma: Vec<f32>,
+    priv coeffs: Vec<f32>,
+    /// Reuse the three 8x8 DCTs per block from chroma prediction until this tile is planned.
+    priv squares: Vec<[f32; 64]>,
+}
 
-priv fn new_trial() -> Trial { Trial { luma: Vec.filled<f32>(1024, 0.0), coeffs: Vec.filled<f32>(1024, 0.0) } }
+priv fn new_trial() -> Trial {
+    Trial { luma: Vec.filled<f32>(1024, 0.0), coeffs: Vec.filled<f32>(1024, 0.0), squares: Vec.filled<[f32; 64]>(3 * TILE * TILE, [0.0f32; 64]) }
+}
 
 priv const PLAIN_COST: f32 = 136.17096
 
@@ -492,7 +495,8 @@ priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u
         quant = std.f32.pow(eighths / blocks.to_f32(), 0.125)
         masking = (masking + std.f32.sqrt(squares / blocks.to_f32())) * 0.5
     }
-    forward(shape, g.px, PLANE + at, mut trial.luma)
+    let base = 3 * (row % TILE * TILE + col % TILE)
+    if shape != .Square { forward(shape, g.px, PLANE + at, mut trial.luma) }
     let q = splat(quant)
     let cost_of_1 = 1.0 + std.num.min(1.0, distance / 3.0) * 8.8703248
     let entropy: f32 = 0.0
@@ -500,13 +504,15 @@ priv fn block_cost(g: Group, inverse: [f32], distance: f32, shape: Shape, col: u
     let loss2 = splat(0.0)
     for c in [1u64, 0, 2] {
         let factor: f32 = if c == 0 { fx } else if c == 2 { fb } else { 0.0 }
-        if c != 1 { forward(shape, g.px, c * PLANE + at, mut trial.coeffs) }
+        if c != 1 && shape != .Square { forward(shape, g.px, c * PLANE + at, mut trial.coeffs) }
+        let ys = if shape == .Square { trial.squares[base + 1][..] } else { trial.luma[..] }
+        let cs = if shape == .Square { trial.squares[base + c][..] } else { trial.coeffs[..] }
         let w = weights_at(shape, c)
         let bits = splat(0.0)
         let nonzero = splat(0.0)
         for k in 0..blocks * 8 {
-            let luma = std.simd.f32x8.load_slice(trial.luma, k * 8)
-            let v = if c == 1 { luma } else { std.simd.f32x8.load_slice(trial.coeffs, k * 8) - luma * splat(factor) }
+            let luma = std.simd.f32x8.load_slice(ys, k * 8)
+            let v = if c == 1 { luma } else { std.simd.f32x8.load_slice(cs, k * 8) - luma * splat(factor) }
             let scaled = v * std.simd.f32x8.load_slice(inverse, w + k * 8) * q
             let near = round8(scaled)
             let miss = abs8(scaled - near)

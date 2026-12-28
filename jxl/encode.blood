@@ -355,12 +355,49 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     // Later frames of an animation replace one that is already there to see.
     let soon = if turn is .Some(t) { t.first } else { true }
     let grouped = w > GROUP || h > GROUP
-    let shades: Option<Shades> = if alpha && soon && w * h > SOON_LOADED && std.num.min(w, h) >= LEAST_HALVED { .Some(new_shades<T>(rgba, w, h)) } else { .None }
+    let across = count_for(w, GROUP)
+    let count = group_count(plan)
+    // Compress the detail passes before accumulating color tokens. Their codes don't depend on color.
+    let first: Vec<u32> = []
+    let coarse: Vec<Vec<u32>> = []
+    let fine: Vec<BitWriter> = []
+    let alpha_codes = Codes { cluster: [], codes: [] }
+    let shades: Option<Shades> = if alpha && soon && w * h > SOON_LOADED && std.num.min(w, h) >= LEAST_HALVED {
+        let s = new_shades<T>(rgba, w, h)
+        first = s.first_tokens()
+        let dc_across = count_for(w, GROUP * 8)
+        for i in 0..dc_across * count_for(h, GROUP * 8) {
+            coarse.push(s.square_tokens(i % dc_across * GROUP * 8, i / dc_across * GROUP * 8, GROUP * 8, HALVINGS, 3))
+        }
+        let streams: Vec<Vec<u32>> = []
+        for (most, least) in [(2u64, 1u64), (0u64, 0u64)] {
+            for k in 0..count { streams.push(s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, most, least)) }
+        }
+        s.channels = []
+        let histograms = Vec.filled<Histogram>(ALL_DC_CONTEXTS, no_counts())
+        count_tokens(first, mut histograms)
+        for tokens in coarse { count_tokens(tokens, mut histograms) }
+        for tokens in streams { count_tokens(tokens, mut histograms) }
+        let details = histograms[MEANS_CONTEXTS..].to_vec()
+        alpha_codes = build_codes(mut details)
+        // Tokens already use their final context numbers, after the block means.
+        let cluster = Vec.filled<u8>(MEANS_CONTEXTS, 0)
+        cluster.append_copy(alpha_codes.cluster)
+        fine = std.tasks.for_n_bounded<BitWriter>(streams.len(), streams.len(), |i| -> BitWriter {
+            let bits = BitWriter.new()
+            if streams[i].len() > 0 {
+                bits.write(4, 3) // shared tree, default weights, no transforms
+                write_ans(streams[i], alpha_codes.codes, cluster, mut bits)
+            }
+            bits
+        })
+        .Some(move s)
+    } else { .None }
     let ac: Vec<Vec<Vec<u32>>> = [[]]
     if shades is .Some(_) || grouped && !alpha { ac.push([]) }
     let passes = ac.len()
     let groups: Vec<u64> = []
-    for i in 0..group_count(plan) { groups.push(i) }
+    for i in 0..count { groups.push(i) }
     let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u32>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u32>>) {
         let g = new_group()
         move_to(plan, i, mut g)
@@ -386,25 +423,8 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         for n in 0..passes { ac[n].push(std.mem.replace<Vec<u32>>(mut coded_groups[i].1[n], [])) }
     }
 
-    // Transparency of all groups, for the global section and those of the means, then per pass.
-    let across = (w + GROUP - 1) / GROUP
-    let first: Vec<u32> = []
-    let coarse: Vec<Vec<u32>> = []
-    let fine: Vec<Vec<Vec<u32>>> = []
-    if shades is .Some(s) {
-        first = s.first_tokens()
-        let dc_across = count_for(w, GROUP * 8)
-        for i in 0..dc_across * count_for(h, GROUP * 8) {
-            coarse.push(s.square_tokens(i % dc_across * GROUP * 8, i / dc_across * GROUP * 8, GROUP * 8, HALVINGS, 3))
-        }
-        for (most, least) in [(2u64, 1u64), (0u64, 0u64)] {
-            let streams: Vec<Vec<u32>> = []
-            for k in 0..ac[0].len() { streams.push(s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, most, least)) }
-            fine.push(move streams)
-        }
-    }
     let (dc, weighted) = dc_streams(plan, coarse)
-    let dc_codes = if shades is .Some(_) { codes_with_alpha(dc, first, fine) } else { codes_for(dc, MEANS_CONTEXTS) }
+    let dc_codes = if shades is .Some(_) { codes_with_alpha(dc, move alpha_codes) } else { codes_for(dc, MEANS_CONTEXTS) }
     let ac_codes: Vec<Codes> = []
     for streams in mut ac { ac_codes.push(narrow(mut streams, AC_CONTEXTS, 20)) }
     let sections: Vec<BitWriter> = []
@@ -419,18 +439,13 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     }
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
-    sections.push(ac_global(ac[0].len(), ac_codes))
-    let count = ac[0].len()
+    sections.push(ac_global(count, ac_codes))
     let last = std.tasks.for_n_bounded<BitWriter>(ac.len() * count, ac.len() * count, |i| -> BitWriter {
         let (n, k) = (i / count, i % count)
         let s = BitWriter.new()
         write_ans(ac[n][k], ac_codes[n].codes, identity(256), mut s)
         if shades is .Some(_) {
-            // Without any pixels, not even a header follows.
-            if fine[n][k].len() > 0 {
-                s.write(4, 3) // shared tree, default weights, no transforms
-                write_ans(fine[n][k], dc_codes.codes, dc_codes.cluster, mut s)
-            }
+            s.append(fine[i])
         } else if alpha && grouped {
             write_alpha<T>(rgba, w, h, k % across, k / across, mut s)
         }
@@ -460,21 +475,15 @@ priv fn codes_for(sections: Vec<Vec<u32>>, contexts: u64) -> Codes {
     build_codes(mut histograms)
 }
 
-/// The same for the tokens of DC groups, and those of transparency. The two kinds don't share codes.
-priv fn codes_with_alpha(dc: Vec<Vec<u32>>, first: Vec<u32>, fine: Vec<Vec<Vec<u32>>>) -> Codes {
+/// The DC groups include coarse transparency, already counted in `more`. Keep the two code sets disjoint.
+priv fn codes_with_alpha(dc: Vec<Vec<u32>>, move more: Codes) -> Codes {
     let histograms = Vec.filled<Histogram>(ALL_DC_CONTEXTS, no_counts())
     for tokens in dc { count_tokens(tokens, mut histograms) }
-    count_tokens(first, mut histograms)
-    for streams in fine {
-        for tokens in streams { count_tokens(tokens, mut histograms) }
-    }
-    let others = histograms[MEANS_CONTEXTS..].to_vec()
     let kept = histograms[..MEANS_CONTEXTS].to_vec()
     let out = build_codes(mut kept)
-    let more = build_codes(mut others)
     let count = out.codes.len().to_u8()
     for c in more.cluster { out.cluster.push(c + count) }
-    for c in more.codes { out.codes.push(c.clone()) }
+    out.codes.append_move(move more.codes)
     out
 }
 
