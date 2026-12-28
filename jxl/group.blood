@@ -503,7 +503,7 @@ priv fn count_bucket(guess: u32) -> u64 {
 
 /// The context of a coefficient: `left` nonzeros are still to come, this one included, and
 /// `previous` is 1 if the last one wasn't zero. `log` is that of the number of blocks.
-@inline
+@inline(always)
 priv fn coefficient_context(left: u64, k: u64, log: u64, kind: u64, previous: u64) -> u64 {
     let near = NONZERO_CONTEXT[(left + (1u64 << log) - 1) >> log] + FREQUENCY_CONTEXT[k >> log]
     KINDS * 37 + 458 * kind + near.to_u64() * 2 + previous
@@ -522,11 +522,11 @@ priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Ve
     let size = order.len()
     let skipped = size / 64
     let log = skipped.trailing_zeros()
-    let zeros = splat(0.0)
+    let zeros: u64 = 0
     for i in 0..size / 8 {
-        zeros = zeros + std.simd.f32x8.select(std.simd.f32x8.load_slice(q, i * 8) == splat(0.0), splat(1.0), splat(0.0))
+        zeros += (std.simd.f32x8.load_slice(q, i * 8) == splat(0.0)).bitmask().popcount().to_u64()
     }
-    let left = size - zeros.reduce_add().to_u64()
+    let left = size - zeros
     let per_block = (left + skipped - 1) >> log
     push_ac(mut tokens, count_context(guess, kind), left.to_u32(), AC_BITS, AC_LONG)
     let previous: u64 = if left > size / 16 { 0 } else { 1 }

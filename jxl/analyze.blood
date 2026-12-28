@@ -91,10 +91,7 @@ priv fn load_wide<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut
     load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64() - 8, (g.by * 8).to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
     for c in 0..3u64 {
         for y in 0..g.bh * 8 {
-            for bx in 0..g.bw {
-                let v = std.simd.f32x8.load_slice(wide, c * WIDE_PLANE + (y + 2) * WIDE + 8 + bx * 8)
-                std.simd.f32x8.store_slice(v, mut g.px, c * PLANE + y * GROUP + bx * 8)
-            }
+            copy_samples(wide, c * WIDE_PLANE + (y + 2) * WIDE + 8, g.bw * 8, mut g.px, c * PLANE + y * GROUP)
         }
     }
 }
@@ -145,13 +142,16 @@ priv fn sharpen(wide: Vec<f32>, mut g: Group) {
     for c in 0..3u64 {
         for y in 0..g.bh * 8 {
             for bx in 0..g.bw {
-                let at = c * WIDE_PLANE + (y + 2) * WIDE + 8 + bx * 8
-                let near = around(wide, at, 1, 0)
-                let corners = around(wide, at, 1, 1)
-                let far = around(wide, at, 2, 0)
-                let knights = around(wide, at, 1, 2) + around(wide, at, 2, 1)
-                let far_corners = around(wide, at, 2, 2)
-                let sum = std.simd.f32x8.load_slice(wide, at) - near * splat(0.09495816) - corners * splat(0.041031725) +
+                // Bound the whole five-row neighborhood once for all 25 vector loads.
+                let start = c * WIDE_PLANE + y * WIDE + 6 + bx * 8
+                let px = wide[start..start + 4 * WIDE + 12]
+                let at = 2 * WIDE + 2
+                let near = around(px, at, 1, 0)
+                let corners = around(px, at, 1, 1)
+                let far = around(px, at, 2, 0)
+                let knights = around(px, at, 1, 2) + around(px, at, 2, 1)
+                let far_corners = around(px, at, 2, 2)
+                let sum = std.simd.f32x8.load_slice(px, at) - near * splat(0.09495816) - corners * splat(0.041031725) +
                     far * splat(0.013710005) + knights * splat(0.0065102061) - far_corners * splat(0.0014789063)
                 std.simd.f32x8.store_slice(sum * splat(1.7951822), mut g.px, c * PLANE + y * GROUP + bx * 8)
             }
@@ -185,7 +185,7 @@ priv fn gamma_slope(v: simd<f32, 8>) -> simd<f32, 8> {
 priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
     let out = [0.0f32; 264]
     out[0] = px[at]
-    for x in 0..w { out[x + 1] = px[at + x] }
+    copy_samples(px, at, w, mut out, 1)
     out[w + 1] = px[at + w - 1]
     out
 }
@@ -231,7 +231,8 @@ priv fn measure(mut g: Group, distance: f32, soft: bool) {
     // Mean local difference in each 4x4 cell.
     let cw = g.bw * 2
     let ch = g.bh * 2
-    let cells = [0.0f32; 4096]
+    // Repeat the edge cells so the three neighboring columns can be loaded together.
+    let cells = [0.0f32; 4224]
     let sums = [0.0f32; 256]
     for y in 0..h {
         let up = (if y > 0 { y - 1 } else { y }) * GROUP
@@ -255,19 +256,24 @@ priv fn measure(mut g: Group, distance: f32, soft: bool) {
             std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(sums, x) + root, mut sums, x)
         }
         if y % 4 == 3 {
+            let start = (y / 4) * 66
             for cx in 0..cw {
                 let x = cx * 4
-                cells[(y / 4) * 64 + cx] = (sums[x] + sums[x + 1] + sums[x + 2] + sums[x + 3]) * 0.25
+                cells[start + cx + 1] = (sums[x] + sums[x + 1] + sums[x + 2] + sums[x + 3]) * 0.25
             }
+            cells[start] = cells[start + 1]
+            cells[start + cw + 1] = cells[start + cw]
             sums = [0.0f32; 256]
         }
     }
     let scale = 0.8294 / distance
     let dampen = std.num.clamp(1.0 - (distance - 7.0) / 7.0, 0.0, 1.0)
     for by in 0..g.bh {
+        let top = eroded(cells, by * 2, cw, ch)
+        let bottom = eroded(cells, by * 2 + 1, cw, ch)
         for bx in 0..g.bw {
-            let calm: f32 = 0.0
-            for k in 0..4u64 { calm += eroded(cells, bx * 2 + k % 2, by * 2 + k / 2, cw, ch) }
+            let x = bx * 2
+            let calm = top[x] + top[x + 1] + bottom[x] + bottom[x + 1]
             let i = by * SIDE + bx
             g.masking[i] = 1.0 / (calm + 0.001)
             let e = modulation(g.px, by * 8 * GROUP + bx * 8, calm, distance)
@@ -296,21 +302,27 @@ priv fn is_smooth(px: [f32], at: u64) -> bool {
     true
 }
 
-/// The cell plus the four smallest of its 3x3 neighborhood, weighted.
-priv fn eroded(cells: [f32; 4096], cx: u64, cy: u64, cw: u64, ch: u64) -> f32 {
-    let low = [std.f32.MAX; 4]
-    let cols = [std.num.max(cx, 1) - 1, cx, std.num.min(cx + 1, cw - 1)]
-    for y in [std.num.max(cy, 1) - 1, cy, std.num.min(cy + 1, ch - 1)] {
-        for x in cols {
-            let v = cells[y * 64 + x]
-            for i in 0..4u64 {
-                let old = low[i]
-                low[i] = if v < old { v } else { old }
-                v = if v < old { old } else { v }
+/// Each cell plus the four smallest of its 3x3 neighborhood, weighted. Only the first `cw` lanes matter.
+priv fn eroded(cells: [f32; 4224], cy: u64, cw: u64, ch: u64) -> [f32; 64] {
+    let out = [0.0f32; 64]
+    let rows = [std.num.max(cy, 1) - 1, cy, std.num.min(cy + 1, ch - 1)]
+    for k in 0..(cw + 7) / 8 {
+        let x = k * 8
+        let low = [splat(std.f32.MAX); 4]
+        for y in rows {
+            for dx in 0..3u64 {
+                let v = std.simd.f32x8.load_slice(cells, y * 66 + x + dx)
+                for i in 0..4u64 {
+                    let old = low[i]
+                    low[i] = std.simd.f32x8.select(v < old, v, old)
+                    v = larger(old, v)
+                }
             }
         }
+        let center = std.simd.f32x8.load_slice(cells, cy * 66 + x + 1)
+        std.simd.f32x8.store_slice(splat(0.05) * (center + low[0] + low[1] + low[2] + low[3]), mut out, x)
     }
-    0.05 * (cells[cy * 64 + cx] + low[0] + low[1] + low[2] + low[3])
+    out
 }
 
 /// Log of how finely to quantize the block at `at`, from its masking, texture, color and tone.

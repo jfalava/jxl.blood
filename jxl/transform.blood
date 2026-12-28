@@ -136,9 +136,12 @@ priv fn dct_long(n: u64, mut v: [simd<f32, 8>; 32]) {
         return
     }
     let sums = [splat(0.0); 32]
-    for i in 0..16u64 {
-        sums[i] = v[i] + v[31 - i]
-        sums[i + 16] = (v[i] - v[31 - i]) * splat(WC32[i])
+    // Eight pairs at a time lets the compiler feed both DCTs without a scratch copy.
+    for k in 0..8u64 {
+        for i in [k, k + 8] {
+            sums[i] = v[i] + v[31 - i]
+            sums[i + 16] = (v[i] - v[31 - i]) * splat(WC32[i])
+        }
     }
     let (a, b) = dct16(eight_of(sums, 0), eight_of(sums, 8))
     let (c, d) = dct16(eight_of(sums, 16), eight_of(sums, 24))
@@ -223,7 +226,10 @@ priv fn forward_large(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
     let rows = [[splat(0.0); 32]; 4]
     let v = [splat(0.0); 32]
     for column in 0..w / 8 {
-        for i in 0..h { v[i] = std.simd.f32x8.load_slice(px, at + i * GROUP + column * 8) }
+        for row in 0..h / 8 {
+            let tile = load8(px, at + row * 8 * GROUP + column * 8)
+            for i in 0..8u64 { v[row * 8 + i] = tile[i] }
+        }
         dct_long(h, mut v)
         // Put each tile straight into the vectors for the horizontal transform.
         for row in 0..h / 8 {
