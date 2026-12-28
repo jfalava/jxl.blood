@@ -68,13 +68,12 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
     const file = encode(module, rgba, 2400, 1600);
     const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
     if (mib > limit) throw new Error(`Encoding a ${kind} canvas took ${mib} MiB of WebAssembly memory, expected at most ${limit}`);
-    if (!decodeLimit) return;
     const back = decode(module, file).rgba;
     const used = last.exports.memory.buffer.byteLength / 2 ** 20;
     if (used > decodeLimit) throw new Error(`Decoding a ${kind} canvas took ${used} MiB of WebAssembly memory, expected at most ${decodeLimit}`);
     for (let i = 3; i < rgba.length; i += 4) if (back[i] !== rgba[i]) throw new Error(`${kind} canvas changed alpha at pixel ${i >> 2}`);
   }
-  checkCanvas("solid", 40);
+  checkCanvas("solid", 40, 94);
   const saved = state;
   state = 13;
   for (let i = 0; i < rgba.length; i++) if (i % 4 !== 3) rgba[i] = random(256);
@@ -82,7 +81,12 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
   checkCanvas("noisy", 80, 76);
   // A ramp that shifts each row exercises both directions of progressive alpha reconstruction.
   for (let i = 3; i < rgba.length; i += 4) rgba[i] = (i >> 2) & 255;
-  checkCanvas("transparent noisy", 82, 93);
+  checkCanvas("transparent noisy", 82, 79);
+  // Random alpha leaves much more compressed data live alongside the color planes.
+  state = 13;
+  for (let i = 0; i < rgba.length; i++) rgba[i] = random(256);
+  state = saved;
+  checkCanvas("random RGBA", 92, 79);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));

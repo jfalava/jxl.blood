@@ -393,9 +393,19 @@ pub fn Content.empty() -> Content {
 @derive(Copy, Eq)
 priv enum Aim { Picture, Part, Blocks }
 
-/// Reads a frame. `stored` holds those kept for their parts, and `means` those of the blocks if they came
-/// before. Of a file that isn't all there, only groups can be missing.
-priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> Content needs { std.tasks.Tasks } fails { DecodeError } {
+/// Whole numbers left to read after the blocks: extra channels, or the entire picture for a modular frame.
+priv struct Modular {
+    priv set: Set,
+    priv small: u64,
+    priv shared: Option<Tree>,
+    priv sections: Vec<BitReader>,
+    priv ready: Vec<u64>,
+    priv steps: [f32; 3],
+}
+
+/// Reads a frame up to its modular passes. `stored` holds those kept for their parts, and `means` those
+/// of the blocks if they came before. Of a file that isn't all there, only groups can be missing.
+priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> (Content, Modular) needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h, side) = (frame.width, frame.height, frame.side)
     let across = count_for(w, side)
     let groups = across * count_for(h, side)
@@ -404,6 +414,8 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     let dc_across = count_for(w, side * 8)
     let dc_groups = dc_across * count_for(h, side * 8)
     let Sections { readers: sections, there } = read_sections(section_count(frame), aim == .Part, mut r)?
+    // The sections now own all the bytes the last picture needs.
+    if frame.role is .Picture && frame.last { r.bytes = [] }
     let one = sections.len() == 1
     for i in 0..(if one { 1 } else { 1 + dc_groups }) {
         if !there[i] { fail .Malformed }
@@ -457,8 +469,9 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     }
     // Small channels come whole, and groups hold squares of the others.
     let small = read_set(mut set, side, 0, shared, mut sections[0])?
+    // Only channels halved at least three times both ways have squares in the DC groups.
     for c in mut set.channels {
-        if c.px.len() == 0 { c.px = Vec.filled<i32>(c.w * c.h, 0) }
+        if c.px.len() == 0 && c.across >= 3 && c.down >= 3 { c.px = Vec.filled<i32>(c.w * c.h, 0) }
     }
     for i in 0..dc_groups {
         let n: u64 = if one { 0 } else { 1 + i }
@@ -524,6 +537,24 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
         }
         limits = edge_limits(field, s.scale, frame.filters)
     }
+    out.sheet = move sheet
+    out.limits = move limits
+    (out, Modular { set, small, shared, sections, ready, steps })
+}
+
+priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut out: Content) needs { std.tasks.Tasks } fails { DecodeError } {
+    let Modular { set, small, shared, sections, ready, steps } = move modular
+    if set.channels.len() == 0 { return }
+    let side = frame.side
+    let across = count_for(frame.width, side)
+    let groups = ready.len()
+    let dc_groups = count_for(frame.width, side * 8) * count_for(frame.height, side * 8)
+    let one = sections.len() == 1
+    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
+    // Allocate together before group scratch space can fragment the heap. Missing passes leave zeros.
+    for c in mut set.channels {
+        if c.px.len() == 0 { c.px = Vec.filled<i32>(c.w * c.h, 0) }
+    }
     for pass in 0..frame.passes.len() {
         let p = frame.passes[pass]
         let from: u64 = 0
@@ -554,18 +585,16 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
     }
     let channels = undo_changes(move set)?
     if frame.whole {
-        sheet = sheet_of(header, frame, channels, steps)
-        limits = Vec.filled<f32>(sheet.size / 64, -1.1715729 / frame.filters.sigma)
+        out.sheet = sheet_of(header, frame, channels, steps)
+        out.limits = Vec.filled<f32>(out.sheet.size / 64, -1.1715729 / frame.filters.sigma)
     }
-    out.sheet = move sheet
-    out.limits = move limits
+    let extra = header.extras.len()
     for i in 0..extra {
         let c = channels[channels.len() - extra + i]
         let px = Vec.filled<f32>(c.px.len(), 0.0)
         to_fractions(c.px, 0, c.px.len(), header.extras[i].depth, mut px, 0)
         out.extras.push(Shade { px: move px, w: c.w, h: c.h })
     }
-    out
 }
 
 /// Reads one group: of each channel from `first` on, the part in the square of the picture at `x`, `y`,

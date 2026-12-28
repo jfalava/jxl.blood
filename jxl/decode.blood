@@ -176,8 +176,17 @@ priv fn next_as<T: Sample + Copy + std.Storable>(mut f: Frames) -> Option<(Vec<T
         let means: Vec<f32> = if frame.means_apart {
             corner(f.means[level], count_for(f.header.width, 8u64 << 3 * level), count_for(frame.width, 8), count_for(frame.height, 8))?
         } else { [] }
-        let content = read_frame(f.header, frame, f.stored, move means, if f.partial { .Part } else { .Picture }, mut f.r)?
+        let (content, modular) = read_frame(f.header, frame, f.stored, move means, if f.partial { .Part } else { .Picture }, mut f.r)?
         f.r.align()?
+        // A whole picture with independent alpha can finish its colors before reading the alpha passes.
+        let kept = frame.kept && !frame.early
+        let direct = !kept && !frame.layered && is_whole(f.header)
+        let later: Option<Modular> = if ends && direct && !frame.kept && !frame.whole && !frame.patches && f.header.alpha is .Some(_) {
+            .Some(move modular)
+        } else {
+            read_modular(f.header, frame, move modular, mut content)?
+            .None
+        }
         draw_all(f.header, frame, f.stored, f.count, mut content)?
         let gaps = content.gaps.clone()
         match frame.role {
@@ -204,9 +213,8 @@ priv fn next_as<T: Sample + Copy + std.Storable>(mut f: Frames) -> Option<(Vec<T
                     f.pictures[frame.place] = Canvas.empty()
                     f.stored[frame.place] = copy_of(content)
                 }
-                let kept = frame.kept && !frame.early
-                if !kept && !frame.layered && is_whole(f.header) {
-                    if ends { rgba = draw_whole<T>(f.header, frame, f.colors, content) }
+                if direct {
+                    if ends { rgba = draw_whole<T>(f.header, frame, f.colors, move content, move later)? }
                 } else {
                     let picture = values_of(f.header, frame, f.colors, move content)
                     if frame.layered {
@@ -384,7 +392,7 @@ impl Sample for u16 {
 priv const DRAWN_ROWS: u64 = 64
 
 /// Turns a frame that is the whole picture into samples.
-priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, colors: Option<Unspace>, content: Content) -> Vec<T> needs { std.tasks.Tasks } {
+priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, colors: Option<Unspace>, move content: Content, move later: Option<Modular>) -> Vec<T> needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h) = (header.width, header.height)
     let rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
     let sheet = content.sheet
@@ -415,11 +423,18 @@ priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
                 x += 1
             }
         }
-        if header.alpha is .Some(n) {
-            let alpha = content.extras[n]
-            for i in 0..part.len() / 4 { part[i * 4 + 3] = Sample.of<T>(alpha.px[k * DRAWN_ROWS * w + i]) }
-        }
     })
+    if later is .Some(modular) {
+        content.sheet.px = []
+        read_modular(header, frame, move modular, mut content)?
+        enlarge_extras(header, frame, mut content)
+    }
+    if header.alpha is .Some(n) {
+        let alpha = content.extras[n]
+        std.tasks.par_for_chunks_mut<T>(mut rgba, DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
+            for i in 0..part.len() / 4 { part[i * 4 + 3] = Sample.of<T>(alpha.px[k * DRAWN_ROWS * w + i]) }
+        })
+    }
     rgba
 }
 
