@@ -532,20 +532,23 @@ priv fn narrow(streams: Vec<Vec<u16>>, contexts: u64, bits: u32, long: u32) -> C
             histograms[h].total += 1
         }
     }
-    let codes = build_codes(mut histograms)
+    let (cluster, groups) = clusters(mut histograms)
+    // The usual split already counts values below 16 exactly. Only the others need recounting.
     let counts: Vec<Vec<u32>> = []
-    for _ in codes.codes { counts.push([]) }
+    for h in groups { counts.push(h.counts[..16].to_vec()) }
     for tokens in streams {
         let end = tokens.len()
         while end > 0 {
             let (h, value) = pop_ac(tokens, bits, long, mut end)
-            let (c, v) = (codes.cluster[h].to_u64(), value.to_u64())
+            if value < 16 { continue }
+            let (c, v) = (cluster[h].to_u64(), value.to_u64())
             while counts[c].len() <= v { counts[c].push(0) }
             counts[c][v] += 1
         }
     }
-    for c in 0..counts.len() { codes.codes[c] = fit_code(counts[c]) }
-    codes
+    let codes = Vec.with_capacity<Code>(groups.len())
+    for values in counts { codes.push(fit_code(values)) }
+    Codes { cluster, codes }
 }
 
 priv fn coded(tokens: Vec<u32>, codes: Codes) -> BitWriter {
