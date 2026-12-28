@@ -370,10 +370,9 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
             coarse.push(s.square_tokens(i % dc_across * GROUP * 8, i / dc_across * GROUP * 8, GROUP * 8, HALVINGS, 3))
         }
         let streams: Vec<Vec<u32>> = []
-        for (most, least) in [(2u64, 1u64), (0u64, 0u64)] {
-            for k in 0..count { streams.push(s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, most, least)) }
-        }
+        for k in 0..count { streams.push(s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, 2, 1)) }
         s.channels = []
+        for k in 0..count { streams.push(finest_tokens<T>(s, rgba, w, h, k % across * GROUP, k / across * GROUP)) }
         let histograms = Vec.filled<Histogram>(ALL_DC_CONTEXTS, no_counts())
         count_tokens(first, mut histograms)
         for tokens in coarse { count_tokens(tokens, mut histograms) }

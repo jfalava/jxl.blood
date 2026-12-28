@@ -40,15 +40,22 @@ pub struct Shades {
     priv shift: u32,
 }
 
-/// Halves the transparency of a picture.
+/// Halves the transparency of a picture. The finest details always come in groups:
+/// compute them from RGBA later instead of holding a second half-plane here.
 priv fn new_shades<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Shades {
-    let px = Vec.with_capacity<i32>(w * h)
-    for i in 0..w * h { px.push(Sample.level<T>(rgba[i * 4 + 3]).to_i32()) }
-    let left = Plane { w, h, px: move px }
+    let px = Vec.with_capacity<i32>(w * ((h + 1) / 2))
+    for y in 0..h / 2 {
+        for x in 0..w {
+            let at = (2 * y * w + x) * 4 + 3
+            px.push(pair_mean(Sample.level<T>(rgba[at]).to_i32(), Sample.level<T>(rgba[at + w * 4]).to_i32()))
+        }
+    }
+    if h % 2 == 1 { for x in 0..w { px.push(Sample.level<T>(rgba[((h - 1) * w + x) * 4 + 3]).to_i32()) } }
+    let left = Plane { w, h: (h + 1) / 2, px: move px }
     let lost: Vec<Plane> = []
     let halved: Vec<(u64, u64)> = []
-    let (across, down) = (0u64, 0u64)
-    for i in 0..HALVINGS {
+    let (across, down) = (0u64, 1u64)
+    for i in 1..HALVINGS {
         let width = i % 2 == 1
         if width { across += 1 } else { down += 1 }
         let (half, rest) = halve(left, width)
@@ -58,10 +65,10 @@ priv fn new_shades<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Shades {
     }
     let channels: Vec<Plane> = [move left]
     let places: Vec<(u64, u64)> = [(across, down)]
-    for back in 1..HALVINGS + 1 {
+    for back in 1..HALVINGS {
         let blank = Plane { w: 0, h: 0, px: [] }
-        channels.push(std.mem.replace<Plane>(mut lost[HALVINGS - back], move blank))
-        places.push(halved[HALVINGS - back])
+        channels.push(std.mem.replace<Plane>(mut lost[HALVINGS - 1 - back], move blank))
+        places.push(halved[HALVINGS - 1 - back])
     }
     let small: u64 = 0
     while small < channels.len() && channels[small].w <= GROUP && channels[small].h <= GROUP { small += 1 }
@@ -70,6 +77,9 @@ priv fn new_shades<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Shades {
     let root = lost_twigs(shift, mut twigs)
     Shades { channels: move channels, halved: move places, small, twigs: move twigs, root, shift }
 }
+
+@inline(always)
+priv fn pair_mean(first: i32, second: i32) -> i32 { (first + second + (if first > second { 1 } else { 0 })) >> 1 }
 
 /// The means of every two values in a row or, if not `width`, in a column, and how much more than expected the
 /// first is than the second. [[widen]] and [[heighten]] undo it.
@@ -83,7 +93,7 @@ priv fn halve(p: Plane, width: bool) -> (Plane, Plane) {
             let first = p.px[at]
             if x < rest_w && y < rest_h {
                 let second = p.px[at + step]
-                means.push((first + second + (if first > second { 1 } else { 0 })) >> 1)
+                means.push(pair_mean(first, second))
             } else {
                 means.push(first)
             }
@@ -128,6 +138,33 @@ pub fn Shades.square_tokens(s: Shades, x: u64, y: u64, side: u64, most: u64, lea
     tokens
 }
 
+/// The first vertical split uses neighbors across group boundaries, even though
+/// the token contexts below restart in each group. The last row can be unpaired.
+priv fn finest_tokens<T: Sample + Copy>(s: Shades, rgba: [T], w: u64, h: u64, x0: u64, y0: u64) -> Vec<u32> {
+    let cols = std.num.min(GROUP, w - x0)
+    let rows = std.num.min(GROUP, h - y0) / 2
+    let px = Vec.with_capacity<i32>(cols * rows)
+    let step = w * 4
+    for y in 0..rows {
+        let row = y0 + 2 * y
+        for x in 0..cols {
+            let at = (row * w + x0 + x) * 4 + 3
+            let a = Sample.level<T>(rgba[at]).to_i32()
+            let b = Sample.level<T>(rgba[at + step]).to_i32()
+            let mean = pair_mean(a, b)
+            let before = if row == 0 { mean } else { Sample.level<T>(rgba[at - step]).to_i32() }
+            let after = if row + 2 >= h { mean } else {
+                let next = Sample.level<T>(rgba[at + 2 * step]).to_i32()
+                if row + 3 == h { next } else { pair_mean(next, Sample.level<T>(rgba[at + 3 * step]).to_i32()) }
+            }
+            px.push(a - b - likely_difference(before.to_i64(), mean.to_i64(), after.to_i64()).to_i32())
+        }
+    }
+    let tokens = Vec.with_capacity<u32>(cols * rows)
+    s.code_detail(Plane { w: cols, h: rows, px: move px }, mut tokens)
+    tokens
+}
+
 /// Appends the tokens of a part of a channel.
 priv fn Shades.code(s: Shades, i: u64, x0: u64, y0: u64, w: u64, h: u64, mut tokens: Vec<u32>) {
     let px = Vec.with_capacity<i32>(w * h)
@@ -142,6 +179,11 @@ priv fn Shades.code(s: Shades, i: u64, x0: u64, y0: u64, w: u64, h: u64, mut tok
         code_weighted(p, left_steps(), s.shift, contexts, mut tokens)
         return
     }
+    s.code_detail(p, mut tokens)
+}
+
+priv fn Shades.code_detail(s: Shades, p: Plane, mut tokens: Vec<u32>) {
+    let (w, h) = (p.w, p.h)
     for y in 0..h {
         for x in 0..w {
             let at = y * w + x

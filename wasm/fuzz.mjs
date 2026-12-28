@@ -1,6 +1,7 @@
 // Damages small files in thousands of ways, and checks that the module refuses or reads each without a crash, soon and
 // in little memory. The same seed always makes the same files.
 // Usage: node wasm/fuzz.mjs out/jxl.wasm [RUNS, default 6000] [SEED, default 1], with cjxl installed
+import { deepStrictEqual } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -64,31 +65,45 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
 // coding, where the constant channels should need no per-pixel tokens. Noise fills the AC streams.
 {
   const rgba = new Uint8ClampedArray(2400 * 1600 * 4).fill(255);
-  function checkCanvas(kind, limit, decodeLimit, quality = 90) {
-    const file = encode(module, rgba, 2400, 1600, { quality });
+  function checkCanvas(kind, limit, decodeLimit, quality = 90, pixels = rgba, width = 2400) {
+    const file = encode(module, pixels, width, pixels.length / (4 * width), { quality });
     const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
     if (mib > limit) throw new Error(`Encoding a ${kind} canvas took ${mib} MiB of WebAssembly memory, expected at most ${limit}`);
     const back = decode(module, file).rgba;
     const used = last.exports.memory.buffer.byteLength / 2 ** 20;
     if (used > decodeLimit) throw new Error(`Decoding a ${kind} canvas took ${used} MiB of WebAssembly memory, expected at most ${decodeLimit}`);
-    for (let i = 3; i < rgba.length; i += 4) if (back[i] !== rgba[i]) throw new Error(`${kind} canvas changed alpha at pixel ${i >> 2}`);
+    for (let i = 3; i < pixels.length; i += 4) if (back[i] !== pixels[i]) throw new Error(`${kind} canvas changed alpha at pixel ${i >> 2}`);
+    return { file, back };
   }
   checkCanvas("solid", 40, 94);
   const saved = state;
   state = 13;
   for (let i = 0; i < rgba.length; i++) if (i % 4 !== 3) rgba[i] = random(256);
   state = saved;
-  checkCanvas("noisy", 80, 76);
+  checkCanvas("noisy", 80, 48);
   // A ramp that shifts each row exercises both directions of progressive alpha reconstruction.
   for (let i = 3; i < rgba.length; i += 4) rgba[i] = (i >> 2) & 255;
-  checkCanvas("transparent noisy", 82, 79);
+  const { file, back } = checkCanvas("transparent noisy", 56, 48);
+  // With every pass present the full-sheet preview and the strip decoder must agree, even at joins.
+  deepStrictEqual(back, decodePart(module, file).rgba, "Strip and full-sheet colors differ");
   // Random alpha leaves much more compressed data live alongside the color planes.
   state = 13;
   for (let i = 0; i < rgba.length; i++) rgba[i] = random(256);
   state = saved;
-  checkCanvas("random RGBA", 56, 75);
+  checkCanvas("random RGBA", 56, 48);
   // Almost lossless fills both coefficient passes and keeps a much larger file live during decode.
-  checkCanvas("quality-99 random RGBA", 79, 79, 99);
+  checkCanvas("quality-99 random RGBA", 79, 56, 99);
+
+  // The JS canvas alone takes another 31.64 MiB at 4K.
+  const gradient = new Uint8ClampedArray(3840 * 2160 * 4);
+  for (let y = 0; y < 2160; y++) for (let x = 0; x < 3840; x++) {
+    const i = (y * 3840 + x) * 4;
+    gradient[i] = x & 255;
+    gradient[i + 1] = y & 255;
+    gradient[i + 2] = (x + y) & 255;
+    gradient[i + 3] = (x + 3 * y) & 255;
+  }
+  checkCanvas("4K transparent", 79, 79, 90, gradient, 3840);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));
