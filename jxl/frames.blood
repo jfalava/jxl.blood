@@ -391,7 +391,7 @@ pub fn Content.empty() -> Content {
 
 /// What to read a frame for: its pixels, those that a file has so far, or the coefficients of a JPEG file.
 @derive(Copy, Eq)
-priv enum Aim { Picture, Part, Blocks }
+priv enum Aim { Picture, Strips, Part, Blocks }
 
 /// Whole numbers left to read after the blocks: extra channels, or the entire picture for a modular frame.
 priv struct Modular {
@@ -405,7 +405,7 @@ priv struct Modular {
 
 /// Reads a frame up to its modular passes. `stored` holds those kept for their parts, and `means` those
 /// of the blocks if they came before. Of a file that isn't all there, only groups can be missing.
-priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> (Content, Modular) needs { std.tasks.Tasks } fails { DecodeError } {
+priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, display: Option<Unspace>, mut rgba: Vec<T>, mut r: BitReader) -> (Content, Modular) needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h, side) = (frame.width, frame.height, frame.side)
     let across = count_for(w, side)
     let groups = across * count_for(h, side)
@@ -488,6 +488,13 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
             // Only one that isn't thinned out can be.
             if !frame.thin { smooth_means(s.means, mut field) }
         }
+        // Soften, wide, usual and narrow reach 1 + 3 + 2 + 1 rows. Keep a block
+        // either side of the join so the filter's block boundaries don't move.
+        let overlap: u64 = 8
+        if aim == .Strips {
+            rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
+            sheet.size = sheet.stride * (GROUP + 2 * overlap)
+        }
         if aim != .Blocks { sheet.px = Vec.filled<f32>(3 * sheet.size, 0.0) }
         let (none, some) = (ready.contains(0), one || there[1 + dc_groups])
         if none {
@@ -501,6 +508,7 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
             let .Some(c) = coder else { fail .Malformed }
             out.blocks = Coefficients.new(field, frame, c.steps[0])?
         }
+        limits = edge_limits(field, s.scale, frame.filters)
         if coder is .Some(coder) {
             for i in 0..(if aim == .Blocks { groups } else { 0 }) {
                 if ready[i] == 0 { continue }
@@ -511,8 +519,9 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
                 for n in 0..readers.len() { sections[if one { 0 } else { 2 + dc_groups + groups * n + i }] = readers[n].clone() }
             }
             let from: u64 = if aim == .Blocks { groups } else { 0 }
+            let top: u64 = 0
             while from < groups {
-                let batch = std.num.min(parallel, groups - from)
+                let batch = std.num.min(parallel, if aim == .Strips { across - from % across } else { groups - from })
                 let drawn = std.tasks.for_n_bounded<std.Result<(Vec<f32>, Vec<BitReader>), DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<(Vec<f32>, Vec<BitReader>), DecodeError> {
                     let i = from + k
                     let readers: Vec<BitReader> = []
@@ -526,25 +535,46 @@ priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move mean
                     match drawn[k] {
                         .Err(e) => fail e,
                         .Ok((px, readers)) => {
-                            if px.len() > 0 { put_group(px, frame.thinned, i % across * GROUP, i / across * GROUP, mut sheet) }
+                            if px.len() > 0 { put_group(px, frame.thinned, i % across * GROUP, i / across * GROUP - top, mut sheet) }
                             // Transparency follows.
                             for n in 0..readers.len() { sections[if one { 0 } else { 2 + dc_groups + groups * n + i }] = readers[n].clone() }
                         },
                     }
                 }
                 from += batch
+                if aim == .Strips && from % across == 0 {
+                    let end = std.num.min(h, from / across * GROUP)
+                    let last = end == h
+                    let first = if top == 0 { 0 } else { overlap }
+                    let to = if last { h } else { end - overlap }
+                    // Defer the last block row until the next group row is decoded.
+                    let kept: Vec<f32> = []
+                    if !last {
+                        let n = 2 * overlap * sheet.stride
+                        kept = Vec.filled<f32>(3 * n, 0.0)
+                        for c in 0..3u64 { copy_samples(sheet.px, c * sheet.size + (end - top) * sheet.stride - n, n, mut kept, c * n) }
+                    }
+                    let start = top / 8 * field.bw
+                    smooth(limits[start..start + count_for(end - top, 8) * field.bw].to_vec(), frame.filters, w, end - top, mut sheet)
+                    draw_rows<T>(sheet, display, frame.ycc, w, first, mut rgba[(top + first) * w * 4..to * w * 4])
+                    if !last {
+                        let n = 2 * overlap * sheet.stride
+                        for c in 0..3u64 { copy_samples(kept, c * n, n, mut sheet.px, c * sheet.size) }
+                        top = end - 2 * overlap
+                    }
+                }
             }
         }
-        limits = edge_limits(field, s.scale, frame.filters)
+        if aim == .Strips { sheet.px = []; limits = [] }
     }
     out.sheet = move sheet
     out.limits = move limits
     (out, Modular { set, small, shared, sections, ready, steps })
 }
 
-priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut out: Content) needs { std.tasks.Tasks } fails { DecodeError } {
-    let Modular { set, small, shared, sections, ready, steps } = move modular
-    if set.channels.len() == 0 { return }
+priv fn read_channels(frame: Frame, move modular: Modular, mut out: Content) -> Vec<Channel> needs { std.tasks.Tasks } fails { DecodeError } {
+    let Modular { set, small, shared, sections, ready, .. } = move modular
+    if set.channels.len() == 0 { return [] }
     let side = frame.side
     let across = count_for(frame.width, side)
     let groups = ready.len()
@@ -552,8 +582,10 @@ priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut ou
     let one = sections.len() == 1
     let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
     // Allocate together before group scratch space can fragment the heap. Missing passes leave zeros.
-    for c in mut set.channels {
-        if c.px.len() == 0 { c.px = Vec.filled<i32>(c.w * c.h, 0) }
+    // The largest alpha detail is last. Give it first use of the released strip.
+    for i in 0..set.channels.len() {
+        let n = if frame.whole { i } else { set.channels.len() - 1 - i }
+        if set.channels[n].px.len() == 0 { set.channels[n].px = Vec.filled<i32>(set.channels[n].w * set.channels[n].h, 0) }
     }
     for pass in 0..frame.passes.len() {
         let p = frame.passes[pass]
@@ -583,7 +615,12 @@ priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut ou
         } else { false }
         for i in 0..groups { if ready[i] == 0 && !halved { out.gaps.push((i % across * side, i / across * side)) } }
     }
-    let channels = undo_changes(move set)?
+    undo_changes(move set)?
+}
+
+priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut out: Content) needs { std.tasks.Tasks } fails { DecodeError } {
+    let steps = modular.steps
+    let channels = read_channels(frame, move modular, mut out)?
     if frame.whole {
         out.sheet = sheet_of(header, frame, channels, steps)
         out.limits = Vec.filled<f32>(out.sheet.size / 64, -1.1715729 / frame.filters.sigma)

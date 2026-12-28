@@ -305,6 +305,15 @@ priv fn likely_difference(before: i64, mean: i64, after: i64) -> i64 {
     0
 }
 
+/// Recover the pair before rounding or clamping either sample for display.
+@inline(always)
+@overflow(wrap)
+priv fn unhalve(before: i64, mean: i64, after: i64, rest: i32) -> (i32, i32) {
+    let d = rest.to_i64() + likely_difference(before, mean, after)
+    let first = mean + d / 2
+    (first.to_i32(), (first - d).to_i32())
+}
+
 /// Rows of `w` means and `rest_w` differences back to rows of `w + rest_w` values.
 @overflow(wrap)
 priv fn widen(half: [i32], rest: [i32], w: u64, rest_w: u64, h: u64, stride: u64, mut out: [i32]) {
@@ -313,11 +322,9 @@ priv fn widen(half: [i32], rest: [i32], w: u64, rest_w: u64, h: u64, stride: u64
         for x in 0..rest_w {
             let mean = half[y * w + x].to_i64()
             let after = if x + 1 < w { half[y * w + x + 1].to_i64() } else { mean }
-            let d = rest[y * rest_w + x].to_i64() + likely_difference(before, mean, after)
-            let first = mean + d / 2
-            let second = (first - d).to_i32()
+            let (first, second) = unhalve(before, mean, after, rest[y * rest_w + x])
             before = second.to_i64()
-            out[y * stride + 2 * x] = first.to_i32()
+            out[y * stride + 2 * x] = first
             out[y * stride + 2 * x + 1] = second
         }
         if w > rest_w { out[y * stride + 2 * rest_w] = half[y * w + rest_w] }
@@ -332,10 +339,9 @@ priv fn heighten(rest: [i32], w: u64, h: u64, rest_h: u64, mut out: [i32]) {
             let mean = out[2 * y * w + x].to_i64()
             let before = if y > 0 { out[(2 * y - 1) * w + x].to_i64() } else { mean }
             let after = if y + 1 < h { out[2 * (y + 1) * w + x].to_i64() } else { mean }
-            let d = rest[y * w + x].to_i64() + likely_difference(before, mean, after)
-            let first = mean + d / 2
-            out[2 * y * w + x] = first.to_i32()
-            out[(2 * y + 1) * w + x] = (first - d).to_i32()
+            let (first, second) = unhalve(before, mean, after, rest[y * w + x])
+            out[2 * y * w + x] = first
+            out[(2 * y + 1) * w + x] = second
         }
     }
 }

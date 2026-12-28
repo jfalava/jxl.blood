@@ -101,7 +101,8 @@ pub fn decode_jpeg(file: [u8], max_pixels: u64) -> Option<Vec<u8>> needs { std.t
     // Anything else can't come from a JPEG file.
     if header.lossy || frame.whole || !frame.last || !(frame.role is .Picture) || frame.means_apart { fail .Malformed }
     if frame.width != w || frame.height != h || w > 65_535 || h > 65_535 { fail .Malformed }
-    let (content, modular) = read_frame(header, frame, [], [], .Blocks, mut r)?
+    let rgba: Vec<u8> = []
+    let (content, modular) = read_frame<u8>(header, frame, [], [], .Blocks, .None, mut rgba, mut r)?
     read_modular(header, frame, move modular, mut content)?
     let blocks = content.blocks
     .Some(write_jpeg(original, Grid { width: w, height: h, ycc: frame.ycc, unit: frame.unit, thinned: frame.thinned }, blocks)?)
