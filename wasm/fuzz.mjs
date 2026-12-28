@@ -64,8 +64,8 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
 // coding, where the constant channels should need no per-pixel tokens. Noise fills the AC streams.
 {
   const rgba = new Uint8ClampedArray(2400 * 1600 * 4).fill(255);
-  function checkCanvas(kind, limit, decodeLimit) {
-    const file = encode(module, rgba, 2400, 1600);
+  function checkCanvas(kind, limit, decodeLimit, quality = 90) {
+    const file = encode(module, rgba, 2400, 1600, { quality });
     const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
     if (mib > limit) throw new Error(`Encoding a ${kind} canvas took ${mib} MiB of WebAssembly memory, expected at most ${limit}`);
     const back = decode(module, file).rgba;
@@ -86,7 +86,9 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
   state = 13;
   for (let i = 0; i < rgba.length; i++) rgba[i] = random(256);
   state = saved;
-  checkCanvas("random RGBA", 92, 79);
+  checkCanvas("random RGBA", 56, 75);
+  // Almost lossless fills both coefficient passes and keeps a much larger file live during decode.
+  checkCanvas("quality-99 random RGBA", 79, 79, 99);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));

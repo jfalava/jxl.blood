@@ -462,32 +462,59 @@ priv fn write_tokens(tokens: Vec<u32>, codes: Codes, mut w: BitWriter) {
 /// Writes one stream, whose contexts `cluster` maps to codes. The decoder's state starts out right for the
 /// first token, so coding runs from the last.
 priv fn write_ans(tokens: [u32], codes: [Code], cluster: [u8], mut w: BitWriter) {
-    // Bits of each token, with how many in the top byte.
-    let bits = Vec.filled<u64>(tokens.len(), 0)
-    let state: u32 = 0x13_0000
+    let bits = Backward.new()
     for back in 0..tokens.len() {
         let i = tokens.len() - 1 - back
         let code = codes[cluster[(tokens[i] >> 24).to_u64()].to_u64()]
         let value = tokens[i] & 0xff_ffff
-        let c = if value >= COPY { encode_uint(value) } else { split_value(code.split, value) }
-        let count = code.counts[c.token]
-        // The only symbol takes no bits, and leaves the state as it is.
-        if count == 4096 {
-            bits[i] = c.bits.to_u64() | (c.nbits.to_u64() << 56)
-            continue
-        }
-        let low: u64 = 0
-        let n: u32 = 0
-        if state >> 20 >= count {
-            low = (state & 0xffff).to_u64()
-            n = 16
-            state >>= 16
-        }
-        state = (state / count << 12) + code.slots[(code.starts[c.token] + state % count).to_u64()].to_u32()
-        bits[i] = low | (c.bits.to_u64() << n) | ((n + c.nbits).to_u64() << 56)
+        bits.put(code, value)
     }
-    w.write(32, state.to_u64())
-    for b in bits { w.write(b >> 56, b & 0xff_ffff_ffff_ffff) }
+    bits.finish(mut w)
+}
+
+/// Writes compact AC tokens without expanding them into a second stream.
+priv fn write_ac(tokens: [u16], codes: Codes, width: u32, long: u32, mut w: BitWriter) {
+    let bits = Backward.new()
+    let end = tokens.len()
+    while end > 0 {
+        let (h, value) = pop_ac(tokens, width, long, mut end)
+        bits.put(codes.codes[codes.cluster[h].to_u64()], value)
+    }
+    bits.finish(mut w)
+}
+
+/// ANS produces the last bits first. Pack them from the back in whole words, keeping only
+/// the leading partial word in pending, rather than storing a u64 per token.
+priv struct Backward { priv words: Vec<u16>, priv pending: u64, priv used: u64, priv state: u32 }
+
+priv fn Backward.new() -> Backward { Backward { words: [], pending: 0, used: 0, state: 0x13_0000 } }
+
+@inline(always)
+priv fn Backward.put(mut b: Backward, code: Code, value: u32) {
+    let c = if value >= COPY { encode_uint(value) } else { split_value(code.split, value) }
+    let count = code.counts[c.token]
+    b.pending = (b.pending << c.nbits) | c.bits.to_u64()
+    b.used += c.nbits.to_u64()
+    // The only symbol takes no bits, and leaves the state as it is.
+    if count != 4096 {
+        if b.state >> 20 >= count {
+            b.pending = (b.pending << 16) | (b.state & 0xffff).to_u64()
+            b.used += 16
+            b.state >>= 16
+        }
+        b.state = (b.state / count << 12) + code.slots[(code.starts[c.token] + b.state % count).to_u64()].to_u32()
+    }
+    while b.used >= 16 {
+        b.used -= 16
+        b.words.push((b.pending >> b.used).to_u16())
+    }
+}
+
+priv fn Backward.finish(b: Backward, mut w: BitWriter) {
+    w.bytes.reserve(4 + b.words.len() * 2 + (w.used + b.used) / 8)
+    w.write(32, b.state.to_u64())
+    w.write(b.used, b.pending & ((1u64 << b.used) - 1))
+    for i in 0..b.words.len() { w.write(16, b.words[b.words.len() - 1 - i].to_u64()) }
 }
 
 /// Starts the description of codes for tokens with copies among them.

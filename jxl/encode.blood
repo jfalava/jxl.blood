@@ -393,12 +393,12 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         })
         .Some(move s)
     } else { .None }
-    let ac: Vec<Vec<Vec<u32>>> = [[]]
+    let ac: Vec<Vec<Vec<u16>>> = [[]]
     if shades is .Some(_) || grouped && !alpha { ac.push([]) }
     let passes = ac.len()
     let groups: Vec<u64> = []
     for i in 0..count { groups.push(i) }
-    let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u32>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u32>>) {
+    let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u16>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u16>>) {
         let g = new_group()
         move_to(plan, i, mut g)
         let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
@@ -411,22 +411,50 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         g.by = 0
         let own = new_plan(g.bw * 8, g.bh * 8)
         let trial = new_trial()
-        let streams: Vec<Vec<u32>> = []
+        let streams: Vec<Vec<u16>> = []
         for _ in 0..passes { streams.push([]) }
         plan_group(g, weights.inverse, p, mut trial, mut own)
         code_group(g, weights, orders, p, mut own, mut streams)
+        // Don't retain the spare capacity of every group while building the shared codes.
+        for tokens in mut streams { tokens = tokens.view_of().to_vec() }
         (own, streams)
     })
     for i in 0..coded_groups.len() {
         move_to(plan, i, mut g)
         put_plan(coded_groups[i].0, g.bx, g.by, mut plan)
-        for n in 0..passes { ac[n].push(std.mem.replace<Vec<u32>>(mut coded_groups[i].1[n], [])) }
+        for n in 0..passes { ac[n].push(std.mem.replace<Vec<u16>>(mut coded_groups[i].1[n], [])) }
+    }
+
+    // Finish and release each pass before trying both predictors for the block means.
+    let ac_codes: Vec<Codes> = []
+    let details: Vec<BitWriter> = []
+    let parallel = std.num.max(std.tasks.Tasks.width(), 1)
+    for streams in move ac {
+        let n = ac_codes.len()
+        let codes = narrow(streams, AC_CONTEXTS, AC_BITS, AC_LONG)
+        let from: u64 = 0
+        while from < count {
+            let batch = std.num.min(parallel, count - from)
+            let last = std.tasks.for_n_bounded<BitWriter>(batch, batch, |i| -> BitWriter {
+                let k = from + i
+                let s = BitWriter.new()
+                write_ac(streams[k], codes, AC_BITS, AC_LONG, mut s)
+                if shades is .Some(_) {
+                    s.append(fine[n * count + k])
+                } else if alpha && grouped {
+                    write_alpha<T>(rgba, w, h, k % across, k / across, mut s)
+                }
+                s
+            })
+            for k in from..from + batch { streams[k] = [] }
+            details.append_move(move last)
+            from += batch
+        }
+        ac_codes.push(move codes)
     }
 
     let (dc, weighted) = dc_streams(plan, coarse)
     let dc_codes = if shades is .Some(_) { codes_with_alpha(dc, move alpha_codes) } else { codes_for(dc, MEANS_CONTEXTS) }
-    let ac_codes: Vec<Codes> = []
-    for streams in mut ac { ac_codes.push(narrow(mut streams, AC_CONTEXTS, 20)) }
     let sections: Vec<BitWriter> = []
     let global = BitWriter.new()
     if parts is .Some(found) { found.write_places(alpha, mut global) }
@@ -440,20 +468,9 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
     sections.push(ac_global(count, ac_codes))
-    let last = std.tasks.for_n_bounded<BitWriter>(ac.len() * count, ac.len() * count, |i| -> BitWriter {
-        let (n, k) = (i / count, i % count)
-        let s = BitWriter.new()
-        write_ans(ac[n][k], ac_codes[n].codes, identity(256), mut s)
-        if shades is .Some(_) {
-            s.append(fine[i])
-        } else if alpha && grouped {
-            write_alpha<T>(rgba, w, h, k % across, k / across, mut s)
-        }
-        s
-    })
-    sections.append_move(move last)
+    sections.append_move(move details)
 
-    write_lossy_header(p, ac.len(), alpha, shades is .Some(_), parts is .Some(_), turn, mut out)
+    write_lossy_header(p, passes, alpha, shades is .Some(_), parts is .Some(_), turn, mut out)
     write_sections(move sections, mut out)
 }
 
@@ -464,8 +481,13 @@ priv fn write_sections(move sections: Vec<BitWriter>, mut out: BitWriter) {
         for s in sections { joined.append(s) }
         sections = [move joined]
     }
-    for s in mut sections { s.align() }
+    let size: u64 = 0
+    for s in mut sections {
+        s.align()
+        size += s.bytes.len()
+    }
     write_sizes(sections, mut out)
+    out.bytes.reserve(size)
     for s in sections { out.bytes.append_copy(s.bytes) }
 }
 
@@ -487,27 +509,40 @@ priv fn codes_with_alpha(dc: Vec<Vec<u32>>, move more: Codes) -> Codes {
     out
 }
 
-/// Groups the contexts of AC tokens that are alike, and replaces them by the number of their group. The value
-/// is in the low `bits` of a token.
-priv fn narrow(mut streams: Vec<Vec<u32>>, contexts: u64, bits: u32) -> Codes {
+/// Reads a compact token in the order ANS consumes it, from the end of the stream.
+@inline(always)
+priv fn pop_ac(tokens: [u16], bits: u32, long: u32, mut end: u64) -> (u64, u32) {
+    end -= 1
+    let t = tokens[end].to_u32()
+    let v = t & ((1u32 << bits) - 1)
+    if v >= long {
+        end -= 1
+        v = (v - long) << 16 | tokens[end].to_u32()
+    }
+    ((t >> bits).to_u64(), v)
+}
+
+/// Groups AC contexts that are alike, then fits each code to the values in its group.
+priv fn narrow(streams: Vec<Vec<u16>>, contexts: u64, bits: u32, long: u32) -> Codes {
     let histograms = Vec.filled<Histogram>(contexts, no_counts())
-    let low = (1u32 << bits) - 1
     for tokens in streams {
-        for t in tokens {
-            let h = (t >> bits).to_u64()
-            histograms[h].counts[encode_uint(t & low).token] += 1
+        let end = tokens.len()
+        while end > 0 {
+            let (h, v) = pop_ac(tokens, bits, long, mut end)
+            histograms[h].counts[encode_uint(v).token] += 1
             histograms[h].total += 1
         }
     }
     let codes = build_codes(mut histograms)
     let counts: Vec<Vec<u32>> = []
     for _ in codes.codes { counts.push([]) }
-    for tokens in mut streams {
-        for t in mut tokens {
-            let (c, v) = (codes.cluster[(t >> bits).to_u64()].to_u64(), (t & low).to_u64())
+    for tokens in streams {
+        let end = tokens.len()
+        while end > 0 {
+            let (h, value) = pop_ac(tokens, bits, long, mut end)
+            let (c, v) = (codes.cluster[h].to_u64(), value.to_u64())
             while counts[c].len() <= v { counts[c].push(0) }
             counts[c][v] += 1
-            t = word(c.to_u32(), v.to_u32())
         }
     }
     for c in 0..counts.len() { codes.codes[c] = fit_code(counts[c]) }
@@ -838,13 +873,13 @@ priv fn dc_streams(plan: Plan, alpha: Vec<Vec<u32>>) -> (Vec<Vec<u32>>, bool) {
     let choice = false
     for weighted in [false, true] {
         let streams: Vec<Vec<u32>> = []
-        let all: Vec<u32> = []
+        let histograms = Vec.filled<Histogram>(ALL_DC_CONTEXTS, no_counts())
         for i in 0..across * count_for(plan.bh, DC_SIDE) {
             let tokens = dc_tokens(plan, i % across * DC_SIDE, i / across * DC_SIDE, weighted, if i < alpha.len() { alpha[i][..] } else { none[..] })
-            all.append_copy(tokens)
+            count_tokens(tokens, mut histograms)
             streams.push(move tokens)
         }
-        let size = size_of(all, ALL_DC_CONTEXTS)
+        let size = bytes_of(histograms)
         if size < least {
             least = size
             best = move streams

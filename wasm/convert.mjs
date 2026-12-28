@@ -284,10 +284,10 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } 
   const { width, height, profile, profileSize, animated, sourceBits } = measure(wasm, alloc, input, file.length, maxPixels);
   const Samples = samplesOf(bits);
   const slot = alloc(8);
-  const kept = bits === 16
-    ? wasm.jxl_begin_decode16(input, file.length, maxPixels, slot, 1, profile, profileSize)
-    : wasm.jxl_begin_decode(input, file.length, maxPixels, false, slot, 1, profile, profileSize);
-  checked(kept, DECODE_FAILURES);
+  const kept = checked(wasm.jxl_open_frames(input, file.length, maxPixels, slot, 1, profile, profileSize), DECODE_FAILURES);
+  wasm.blood_free(input, file.length);
+  const reader = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
+  checked(wasm.jxl_first_frame(reader, bits === 16, slot, 1), DECODE_FAILURES);
   return {
     width,
     height,

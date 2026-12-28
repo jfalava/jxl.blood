@@ -394,40 +394,28 @@ priv const DRAWN_ROWS: u64 = 64
 /// Turns a frame that is the whole picture into samples.
 priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, colors: Option<Unspace>, move content: Content, move later: Option<Modular>) -> Vec<T> needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h) = (header.width, header.height)
-    let rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
     let sheet = content.sheet
-    std.tasks.par_for_chunks_mut<T>(mut rgba, DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
-        for i in 0..part.len() / (w * 4) {
-            let y = k * DRAWN_ROWS + i
-            let (row, out) = (y * sheet.stride, i * w * 4)
-            let x: u64 = 0
-            if colors is .Some(space) {
-                // The same as below, for eight pixels at a time.
-                while x + 8 <= w && space.scene is .None {
-                    let light = eight_lights(sheet, space, row + x)
-                    for c in 0..3u64 {
-                        for n in 0..8u64 { part[out + (x + n) * 4 + c] = Sample.of<T>(space.number(c, light[c * 8 + n])) }
-                    }
-                    x += 8
-                }
-            }
-            while x < w {
-                let to = out + x * 4
-                if colors is .Some(space) {
-                    let light = light_at(sheet, space, row + x)
-                    for c in 0..3u64 { part[to + c] = Sample.of<T>(space.number(c, light[c])) }
-                } else {
-                    let color = plain_color(sheet, frame.ycc, row + x)
-                    for c in 0..3u64 { part[to + c] = Sample.of<T>(color[c]) }
-                }
-                x += 1
-            }
-        }
-    })
+    let rgba: Vec<T> = []
     if later is .Some(modular) {
+        // While the alpha sections are live, small bands can reuse the space left by the
+        // codestream. Wait for the color planes to go away before joining them.
+        let count = count_for(h, DRAWN_ROWS)
+        let bands = std.tasks.for_n_bounded<Vec<T>>(count, count, |k| -> Vec<T> {
+            let rows = std.num.min(DRAWN_ROWS, h - k * DRAWN_ROWS)
+            let part = Vec.filled<T>(rows * w * 4, Sample.of<T>(1.0))
+            draw_rows<T>(sheet, colors, frame.ycc, w, k * DRAWN_ROWS, mut part)
+            part
+        })
         content.sheet.px = []
+        rgba.reserve(w * h * 4)
+        for band in move bands { rgba.append_copy(band) }
         read_modular(header, frame, move modular, mut content)?
         enlarge_extras(header, frame, mut content)
+    } else {
+        rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
+        std.tasks.par_for_chunks_mut<T>(mut rgba, DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
+            draw_rows<T>(sheet, colors, frame.ycc, w, k * DRAWN_ROWS, mut part)
+        })
     }
     if header.alpha is .Some(n) {
         let alpha = content.extras[n]
@@ -436,6 +424,34 @@ priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
         })
     }
     rgba
+}
+
+priv fn draw_rows<T: Sample + Copy>(sheet: Sheet, colors: Option<Unspace>, ycc: bool, w: u64, first: u64, mut part: [T]) {
+    for i in 0..part.len() / (w * 4) {
+        let (row, out) = ((first + i) * sheet.stride, i * w * 4)
+        let x: u64 = 0
+        if colors is .Some(space) {
+            // The same as below, for eight pixels at a time.
+            while x + 8 <= w && space.scene is .None {
+                let light = eight_lights(sheet, space, row + x)
+                for c in 0..3u64 {
+                    for n in 0..8u64 { part[out + (x + n) * 4 + c] = Sample.of<T>(space.number(c, light[c * 8 + n])) }
+                }
+                x += 8
+            }
+        }
+        while x < w {
+            let to = out + x * 4
+            if colors is .Some(space) {
+                let light = light_at(sheet, space, row + x)
+                for c in 0..3u64 { part[to + c] = Sample.of<T>(space.number(c, light[c])) }
+            } else {
+                let color = plain_color(sheet, ycc, row + x)
+                for c in 0..3u64 { part[to + c] = Sample.of<T>(color[c]) }
+            }
+            x += 1
+        }
+    }
 }
 
 /// The colors of a frame of any size as they are shown, and its other channels, without rounding or limits.

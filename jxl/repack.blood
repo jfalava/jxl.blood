@@ -650,11 +650,11 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
     let orders: Vec<Vec<u64>> = []
     for c in 0..3u64 { orders.push(fit_order(usual, values[c * 64 * count..(c + 1) * 64 * count])) }
 
-    let ac: Vec<Vec<u32>> = []
+    let ac: Vec<Vec<u16>> = []
     for i in 0..group_count(plan) {
         let across = count_for(plan.bw, SIDE)
         let (bx, by) = (i % across * SIDE, i / across * SIDE)
-        let tokens: Vec<u32> = []
+        let tokens: Vec<u16> = []
         let nonzeros = [0u32; 3072]
         for row in 0..std.num.min(SIDE, plan.bh - by) {
             for col in 0..std.num.min(SIDE, plan.bw - bx) {
@@ -677,7 +677,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
 
     let (dc, weighted) = dc_streams(plan, [])
     let dc_codes = codes_for(dc, 45)
-    let ac_codes = narrow(mut ac, kinds * ALL_CONTEXTS, VALUE_BITS)
+    let ac_codes = narrow(ac, kinds * ALL_CONTEXTS, JPEG_BITS, JPEG_LONG)
 
     let sections: Vec<BitWriter> = []
     let global = BitWriter.new()
@@ -718,7 +718,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
     sections.push(move shared)
     for tokens in ac {
         let s = BitWriter.new()
-        write_ans(tokens, ac_codes.codes, identity(256), mut s)
+        write_ac(tokens, ac_codes, JPEG_BITS, JPEG_LONG, mut s)
         sections.push(move s)
     }
 
@@ -775,14 +775,15 @@ priv fn write_orders(usual: Vec<u64>, orders: Vec<Vec<u64>>, mut w: BitWriter) {
     write_coded(tokens, identity(8), mut w)
 }
 
-/// How many bits of a token hold the value. There can be up to 16 times 495 contexts.
-priv const VALUE_BITS: u32 = 19
+/// Up to 16 times 495 contexts leave three bits. A folded i16 always fits in one more word.
+priv const JPEG_BITS: u32 = 3
+priv const JPEG_LONG: u32 = 7
 
 /// Appends the tokens of a block, and returns how many of its values aren't 0.
-priv fn code_values(order: Vec<u64>, q: [i16], kind: u64, kinds: u64, guess: u32, mut tokens: Vec<u32>) -> u32 {
+priv fn code_values(order: Vec<u64>, q: [i16], kind: u64, kinds: u64, guess: u32, mut tokens: Vec<u16>) -> u32 {
     let count: u64 = 0
     for k in 1..64u64 { count += if q[k] != 0 { 1 } else { 0 } }
-    tokens.push((count_bucket(guess) * kinds + kind).to_u32() << VALUE_BITS | count.to_u32())
+    push_ac(mut tokens, count_bucket(guess) * kinds + kind, count.to_u32(), JPEG_BITS, JPEG_LONG)
     let first = kinds * COUNT_CONTEXTS + 458 * kind
     let previous: u64 = if count > 4 { 0 } else { 1 }
     let left = count
@@ -790,7 +791,7 @@ priv fn code_values(order: Vec<u64>, q: [i16], kind: u64, kinds: u64, guess: u32
     while left > 0 {
         let v = q[order[k]].to_i32()
         let near = NONZERO_CONTEXT[left] + FREQUENCY_CONTEXT[k]
-        tokens.push((first + near.to_u64() * 2 + previous).to_u32() << VALUE_BITS | pack_signed(v))
+        push_ac(mut tokens, first + near.to_u64() * 2 + previous, pack_signed(v), JPEG_BITS, JPEG_LONG)
         previous = if v != 0 { 1 } else { 0 }
         left -= previous
         k += 1

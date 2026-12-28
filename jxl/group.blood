@@ -396,7 +396,7 @@ priv fn new_orders() -> Orders {
 }
 
 /// Writes a planned group's AC tokens, one stream per pass, and stores its quantized block means.
-priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut plan: Plan, mut ac: Vec<Vec<u32>>) {
+priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, mut plan: Plan, mut ac: Vec<Vec<u16>>) {
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros = [[0u32; 3072]; 2]
     let blocks = plan.bw * plan.bh
@@ -476,9 +476,21 @@ priv const KINDS: u64 = 2
 /// How many contexts there are for them.
 priv const AC_CONTEXTS: u64 = 495 * KINDS
 
-/// A token word with room for that many contexts, until [[narrow]] puts each in a group.
-@inline
-priv fn wide_word(context: u64, value: u32) -> u32 { (context.to_u32() << 20) | value }
+/// With 990 contexts there are six bits left. Values below 48 fit in one word. The other 16
+/// prefixes carry the high four bits of a 20-bit value. Write the low word first as ANS reads backwards.
+priv const AC_BITS: u32 = 6
+priv const AC_LONG: u32 = 48
+
+@inline(always)
+priv fn push_ac(mut tokens: Vec<u16>, context: u64, value: u32, bits: u32, long: u32) {
+    let prefix = context.to_u32() << bits
+    if value < long {
+        tokens.push((prefix | value).to_u16())
+    } else {
+        tokens.push(value.to_u16())
+        tokens.push((prefix | (long + (value >> 16))).to_u16())
+    }
+}
 
 /// The context of a block's nonzero count.
 @inline
@@ -506,7 +518,7 @@ priv fn store_dc(scale: f32, blocks: u64, at: u64, x: f32, y: f32, b: f32, mut p
 
 /// Appends one channel of a block: its nonzero count, then coefficients in `order` up to the last nonzero.
 /// Returns the count per 8x8 block, rounded up.
-priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Vec<u32>) -> u32 {
+priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Vec<u16>) -> u32 {
     let size = order.len()
     let skipped = size / 64
     let log = skipped.trailing_zeros()
@@ -516,12 +528,12 @@ priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Ve
     }
     let left = size - zeros.reduce_add().to_u64()
     let per_block = (left + skipped - 1) >> log
-    tokens.push(wide_word(count_context(guess, kind), left.to_u32()))
+    push_ac(mut tokens, count_context(guess, kind), left.to_u32(), AC_BITS, AC_LONG)
     let previous: u64 = if left > size / 16 { 0 } else { 1 }
     let k = skipped
     while left > 0 {
         let v = q[order[k]]
-        tokens.push(wide_word(coefficient_context(left, k, log, kind, previous), pack_signed(v.to_i32())))
+        push_ac(mut tokens, coefficient_context(left, k, log, kind, previous), pack_signed(v.to_i32()), AC_BITS, AC_LONG)
         previous = if v != 0.0 { 1 } else { 0 }
         left -= previous
         k += 1

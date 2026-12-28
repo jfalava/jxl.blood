@@ -166,6 +166,43 @@ pub fn c_probe(file: [u8], max_pixels: u32, mut info: [u32]) -> i32 {
     0
 }
 
+/// The reader owns the codestream. The caller can free the input before drawing the picture.
+@export("jxl_open_frames")
+pub fn c_open_frames(file: [u8], max_pixels: u32, mut handle: [u64], mut icc: [u8]) -> i32 {
+    let frames = try { jxl.frames(file, max_pixels.to_u64())? } catch {
+        jxl.DecodeError.Malformed => return -1,
+        jxl.DecodeError.Unsupported => return -2,
+        jxl.DecodeError.TooLarge => return -3,
+    }
+    let kept = frames.icc.len()
+    if kept > icc.len() { return -2 }
+    std.slice.copy_bytes(mut icc, frames.icc)
+    handle[0] = std.hot.box_new<jxl.Frames>(move frames)
+    kept.to_i32()
+}
+
+/// Consumes the reader and returns a handle to its first picture for `jxl_take_file` or `jxl_take_pixels16`.
+@export("jxl_first_frame")
+pub fn c_first_frame(reader: u64, deep: bool, mut handle: [u64]) -> i32 {
+    let .Some(frames) = std.hot.try_box_into_inner<jxl.Frames>(reader) else { return -2 }
+    try {
+        provide { std.tasks.PoolTasks } {
+            if deep {
+                let .Some(first) = frames.next16()? else { return -1 }
+                handle[0] = std.hot.box_new<Vec<u16>>(move first.rgba)
+            } else {
+                let .Some(first) = frames.next()? else { return -1 }
+                handle[0] = std.hot.box_new<Vec<u8>>(move first.rgba)
+            }
+        }
+        0
+    } catch {
+        jxl.DecodeError.Malformed => -1,
+        jxl.DecodeError.Unsupported => -2,
+        jxl.DecodeError.TooLarge => -3,
+    }
+}
+
 /// `jxl.decode` for JavaScript, after `jxl_probe` has told how large `rgba` and `icc` have to be.
 /// Returns the length of the profile, which is 0 if the pixels turned out as sRGB, or a number below
 /// 0 as `jxl_probe` does.
