@@ -340,13 +340,12 @@ priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u6
 /// Appends a frame of quantized DCT coefficients.
 priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, weights: Weights, orders: Orders, mut out: BitWriter) needs { std.tasks.Tasks } {
     let plan = new_plan(w, h)
-    let g = new_group()
     let parts = find_parts<T>(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
     // Blur would only hurt the sharp edges of drawn pages.
     let (drawn, soft) = if parts is .None {
-        let sum = contrast_of<T>(rgba, w, h, space, mut g.px)
+        let sum = contrast_of<T>(rgba, w, h, space)
         (is_hard_edged(sum), !is_hard_edged(sum) && is_soft(sum))
     } else { (false, false) }
     let p = params(distance, parts is .None && !drawn, drawn, soft)
@@ -398,8 +397,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     let groups: Vec<u64> = []
     for i in 0..count { groups.push(i) }
     let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u16>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u16>>) {
-        let g = new_group()
-        move_to(plan, i, mut g)
+        let g = new_group(plan, i, across)
         let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
         if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
         if parts is .Some(found) { found.take_out(i, mut g) }
@@ -419,8 +417,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         (own, streams)
     })
     for i in 0..coded_groups.len() {
-        move_to(plan, i, mut g)
-        put_plan(coded_groups[i].0, g.bx, g.by, mut plan)
+        put_plan(coded_groups[i].0, i % across * SIDE, i / across * SIDE, mut plan)
         for n in 0..passes { ac[n].push(std.mem.replace<Vec<u16>>(mut coded_groups[i].1[n], [])) }
     }
 

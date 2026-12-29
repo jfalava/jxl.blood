@@ -22,10 +22,12 @@ priv struct Group {
     priv masking: [f32; 1024],
 }
 
-priv fn new_group() -> Group {
+priv fn new_group(plan: Plan, index: u64, across: u64) -> Group {
+    let bx = index % across * SIDE
+    let by = index / across * SIDE
     Group {
         px: Vec.filled<f32>(3 * PLANE, 0.0),
-        bx: 0, by: 0, bw: 0, bh: 0,
+        bx, by, bw: std.num.min(SIDE, plan.bw - bx), bh: std.num.min(SIDE, plan.bh - by),
         field: [0.0f32; 1024], masking: [0.0f32; 1024],
     }
 }
@@ -72,15 +74,6 @@ priv fn xyb_of(space: Space, color: u32) -> [f32; 3] {
     [out[0].to_array()[0], out[1].to_array()[0], out[2].to_array()[0]]
 }
 
-/// Moves `g` to group `index`.
-priv fn move_to(plan: Plan, index: u64, mut g: Group) {
-    let across = (plan.bw + SIDE - 1) / SIDE
-    g.bx = index % across * SIDE
-    g.by = index / across * SIDE
-    g.bw = std.num.min(SIDE, plan.bw - g.bx)
-    g.bh = std.num.min(SIDE, plan.bh - g.by)
-}
-
 /// Fills `g` with its pixels, repeating the last row and column of the image up to whole blocks.
 priv fn load_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut g: Group) {
     load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64(), (g.by * 8).to_i64(), g.bw, g.bh * 8, mut g.px, GROUP, PLANE)
@@ -100,8 +93,9 @@ priv fn load_wide<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut
 /// then Y, then B. Outside the image, they are like the nearest ones inside.
 @overflow(wrap)
 priv fn load_pixels<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, x0: i64, y0: i64, blocks: u64, rows: u64, mut px: [f32], stride: u64, plane: u64) {
-    let linear = space.linear
-    let levels = linear.len() / 3
+    // Bound the three byte tables once, so any RGB byte can index them directly.
+    let levels: u64 = if is_deep<T>() { space.linear.len() / 3 } else { 256 }
+    let linear = space.linear[..3 * levels]
     let mix = space.mix
     for y in 0..rows {
         let row = std.num.clamp(y0 + y.to_i64(), 0, h.to_i64() - 1).to_u64() * w
@@ -110,13 +104,22 @@ priv fn load_pixels<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, x
             let gr = [0.0f32; 8]
             let b = [0.0f32; 8]
             let x = x0 + (bx * 8).to_i64()
-            let inside = x >= 0 && x + 8 <= w.to_i64()
-            for i in 0..8 {
-                let col = if inside { x.to_u64() + i } else { std.num.clamp(x + i.to_i64(), 0, w.to_i64() - 1).to_u64() }
-                let at = (row + col) * 4
-                r[i] = linear[Sample.level<T>(rgba[at])]
-                gr[i] = linear[levels + Sample.level<T>(rgba[at + 1])]
-                b[i] = linear[2 * levels + Sample.level<T>(rgba[at + 2])]
+            if x >= 0 && x + 8 <= w.to_i64() {
+                let start = (row + x.to_u64()) * 4
+                let pixels = rgba[start..start + 32]
+                for i in 0..8 {
+                    r[i] = linear[Sample.level<T>(pixels[i * 4])]
+                    gr[i] = linear[levels + Sample.level<T>(pixels[i * 4 + 1])]
+                    b[i] = linear[2 * levels + Sample.level<T>(pixels[i * 4 + 2])]
+                }
+            } else {
+                for i in 0..8 {
+                    let col = std.num.clamp(x + i.to_i64(), 0, w.to_i64() - 1).to_u64()
+                    let at = (row + col) * 4
+                    r[i] = linear[Sample.level<T>(rgba[at])]
+                    gr[i] = linear[levels + Sample.level<T>(rgba[at + 1])]
+                    b[i] = linear[2 * levels + Sample.level<T>(rgba[at + 2])]
+                }
             }
             if space.scene is .Some((shares, power)) {
                 for i in 0..8 {
@@ -195,21 +198,23 @@ priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
 @derive(Copy)
 priv struct Contrast { priv all: f32, priv hard: f32, priv uneven: u64, priv smooth: u64 }
 
-/// Goes by every other row of blocks. `px` is room for a group.
-priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut px: Vec<f32>) -> Contrast {
+/// Goes by every other row of blocks. Only one block row is needed at a time.
+priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space) -> Contrast {
+    let plane = 8 * GROUP
+    let px = Vec.filled<f32>(3 * plane, 0.0)
     let sum = Contrast { all: 0.0, hard: 0.0, uneven: 0, smooth: 0 }
     let bw = (w + 7) / 8
     for row in 0..(h + 15) / 16 {
         for first in 0..(bw + SIDE - 1) / SIDE {
             let blocks = std.num.min(SIDE, bw - first * SIDE)
-            load_pixels<T>(rgba, w, h, space, (first * GROUP).to_i64(), (row * 16).to_i64(), blocks, 8, mut px, GROUP, PLANE)
+            load_pixels<T>(rgba, w, h, space, (first * GROUP).to_i64(), (row * 16).to_i64(), blocks, 8, mut px, GROUP, plane)
             for col in 0..blocks {
-                let (is_hard, squares) = hard_edge(px, PLANE + col * 8)
+                let (is_hard, squares) = hard_edge(px, plane + col * 8)
                 sum.all += squares
                 if is_hard { sum.hard += squares }
                 if squares > 0.0 {
                     sum.uneven += 1
-                    if is_smooth(px, col * 8) { sum.smooth += 1 }
+                    if is_smooth(px, col * 8, plane) { sum.smooth += 1 }
                 }
             }
         }
@@ -278,7 +283,7 @@ priv fn measure(mut g: Group, distance: f32, soft: bool) {
             g.masking[i] = 1.0 / (calm + 0.001)
             let e = modulation(g.px, by * 8 * GROUP + bx * 8, calm, distance)
             g.field[i] = std.f32.exp2(e * 1.442695) * scale * dampen + (1.0 - dampen) * 0.5 * scale
-            if soft && is_smooth(g.px, by * 8 * GROUP + bx * 8) { g.field[i] *= SMOOTH_SHARE }
+            if soft && is_smooth(g.px, by * 8 * GROUP + bx * 8, PLANE) { g.field[i] *= SMOOTH_SHARE }
         }
     }
 }
@@ -288,9 +293,9 @@ priv fn measure(mut g: Group, distance: f32, soft: bool) {
 priv const SMOOTH_SHARE: f32 = 0.35
 
 /// Whether a block's colors change so evenly that rounding to 8 bits can explain all bends, of X, Y and B.
-priv fn is_smooth(px: [f32], at: u64) -> bool {
+priv fn is_smooth(px: [f32], at: u64, plane: u64) -> bool {
     for c in 0..3u64 {
-        let rows = load8(px, c * PLANE + at)
+        let rows = load8(px, c * plane + at)
         let turned = transpose(rows)
         let largest = splat(0.0)
         for i in 1..7u64 {
