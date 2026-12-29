@@ -337,9 +337,29 @@ priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u6
     write_planes(move planes, 0, shift, std.u64.MAX, mut out)
 }
 
+/// A single worker can fill the frame plan directly. Parallel workers own local plans.
+priv fn lossy_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, parts: Option<Parts>, p: Params,
+    weights: Weights, orders: Orders, passes: u64, i: u64, move g: Group, local: bool, mut plan: Plan,
+) -> Vec<Vec<u16>> {
+    let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
+    if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
+    if parts is .Some(found) { found.take_out(i, mut g) }
+    measure(mut g, p.distance, p.soft)
+    if p.blur { sharpen(wide, mut g) }
+    if local {
+        g.bx = 0
+        g.by = 0
+    }
+    let trial = new_trial(move wide)
+    let streams: Vec<Vec<u16>> = []
+    for _ in 0..passes { streams.push([]) }
+    plan_group(g, weights.inverse, p, mut trial, mut plan)
+    code_group(g, weights, orders, p, trial, mut plan, mut streams)
+    streams
+}
+
 /// Appends a frame of quantized DCT coefficients.
 priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, weights: Weights, orders: Orders, mut out: BitWriter) needs { std.tasks.Tasks } {
-    let plan = new_plan(w, h)
     let parts = find_parts<T>(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
@@ -355,7 +375,8 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     let soon = if turn is .Some(t) { t.first } else { true }
     let grouped = w > GROUP || h > GROUP
     let across = count_for(w, GROUP)
-    let count = group_count(plan)
+    let count = across * count_for(h, GROUP)
+    let parallel = std.num.max(std.tasks.Tasks.width(), 1)
     // Compress the detail passes before accumulating color tokens. Their codes don't depend on color.
     let first: Vec<u32> = []
     let coarse: Vec<Vec<u32>> = []
@@ -368,73 +389,83 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         for i in 0..dc_across * count_for(h, GROUP * 8) {
             coarse.push(s.square_tokens(i % dc_across * GROUP * 8, i / dc_across * GROUP * 8, GROUP * 8, HALVINGS, 3))
         }
-        let streams: Vec<Vec<u32>> = []
-        for k in 0..count { streams.push(s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, 2, 1)) }
-        s.channels = []
-        for k in 0..count { streams.push(finest_tokens<T>(s, rgba, w, h, k % across * GROUP, k / across * GROUP)) }
         let histograms = Vec.filled<Histogram>(ALL_DC_CONTEXTS, no_counts())
         count_tokens(first, mut histograms)
         for tokens in coarse { count_tokens(tokens, mut histograms) }
-        for tokens in streams { count_tokens(tokens, mut histograms) }
+        let streams: Vec<Vec<u16>> = []
+        for k in 0..count {
+            let tokens = s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, 2, 1)
+            streams.push(pack_detail(tokens, mut histograms))
+        }
+        s.channels = []
+        for k in 0..count {
+            let tokens = finest_tokens<T>(s, rgba, w, h, k % across * GROUP, k / across * GROUP)
+            streams.push(pack_detail(tokens, mut histograms))
+        }
         let details = histograms[MEANS_CONTEXTS..].to_vec()
         alpha_codes = build_codes(mut details)
-        // Tokens already use their final context numbers, after the block means.
-        let cluster = Vec.filled<u8>(MEANS_CONTEXTS, 0)
-        cluster.append_copy(alpha_codes.cluster)
-        fine = std.tasks.for_n_bounded<BitWriter>(streams.len(), streams.len(), |i| -> BitWriter {
-            let bits = BitWriter.new()
-            if streams[i].len() > 0 {
-                bits.write(4, 3) // shared tree, default weights, no transforms
-                write_ans(streams[i], alpha_codes.codes, cluster, mut bits)
-            }
-            bits
-        })
+        let from: u64 = 0
+        while from < streams.len() {
+            let batch = std.num.min(parallel, streams.len() - from)
+            let last = std.tasks.for_n_bounded<BitWriter>(batch, batch, |i| -> BitWriter {
+                let bits = BitWriter.new()
+                let tokens = streams[from + i]
+                if tokens.len() > 0 {
+                    bits.write(4, 3) // shared tree, default weights, no transforms
+                    write_ac(tokens, alpha_codes, DETAIL_BITS, DETAIL_LONG, mut bits)
+                    // Retain only the encoded bytes while building the color streams.
+                    bits.bytes = bits.bytes.view_of().to_vec()
+                }
+                bits
+            })
+            for k in from..from + batch { streams[k] = [] }
+            fine.append_move(move last)
+            from += batch
+        }
         .Some(move s)
     } else { .None }
+    let plan = new_plan(w, h)
     let ac: Vec<Vec<Vec<u16>>> = [[]]
     if shades is .Some(_) || grouped && !alpha { ac.push([]) }
     let passes = ac.len()
-    let groups: Vec<u64> = []
-    for i in 0..count { groups.push(i) }
-    let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u16>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u16>>) {
-        let g = new_group(plan, i, across)
-        let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
-        if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
-        if parts is .Some(found) { found.take_out(i, mut g) }
-        measure(mut g, distance, p.soft)
-        if p.blur { sharpen(wide, mut g) }
-        // From here on, the group is a picture of its own.
-        g.bx = 0
-        g.by = 0
-        let own = new_plan(g.bw * 8, g.bh * 8)
-        let trial = new_trial(move wide)
-        let streams: Vec<Vec<u16>> = []
-        for _ in 0..passes { streams.push([]) }
-        plan_group(g, weights.inverse, p, mut trial, mut own)
-        code_group(g, weights, orders, p, trial, mut own, mut streams)
-        // Don't retain the spare capacity of every group while building the shared codes.
-        for tokens in mut streams { tokens = tokens.view_of().to_vec() }
-        (own, streams)
-    })
-    for i in 0..coded_groups.len() {
-        put_plan(coded_groups[i].0, i % across * SIDE, i / across * SIDE, mut plan)
-        for n in 0..passes { ac[n].push(std.mem.replace<Vec<u16>>(mut coded_groups[i].1[n], [])) }
+    if parallel == 1 {
+        for i in 0..count {
+            let g = new_group(plan, i, across)
+            let streams = lossy_group<T>(rgba, w, h, space, parts, p, weights, orders, passes, i, move g, false, mut plan)
+            for n in 0..passes { ac[n].push(streams[n].view_of().to_vec()) }
+        }
+    } else {
+        let groups: Vec<u64> = []
+        for i in 0..count { groups.push(i) }
+        let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u16>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u16>>) {
+            let g = new_group(plan, i, across)
+            let own = new_plan(g.bw * 8, g.bh * 8)
+            let streams = lossy_group<T>(rgba, w, h, space, parts, p, weights, orders, passes, i, move g, true, mut own)
+            for tokens in mut streams { tokens = tokens.view_of().to_vec() }
+            (own, streams)
+        })
+        for i in 0..coded_groups.len() {
+            put_plan(coded_groups[i].0, i % across * SIDE, i / across * SIDE, mut plan)
+            for n in 0..passes { ac[n].push(std.mem.replace<Vec<u16>>(mut coded_groups[i].1[n], [])) }
+        }
     }
 
-    // Finish and release each pass before trying both predictors for the block means.
+    // The two passes of each group were allocated together. Release them together
+    // so the final file can reuse contiguous space, but keep the file in pass order.
     let ac_codes: Vec<Codes> = []
-    let details: Vec<BitWriter> = []
-    let parallel = std.num.max(std.tasks.Tasks.width(), 1)
-    for streams in move ac {
-        let n = ac_codes.len()
-        let codes = narrow(streams, AC_CONTEXTS, AC_BITS, AC_LONG)
-        let from: u64 = 0
-        while from < count {
-            let batch = std.num.min(parallel, count - from)
+    let details: Vec<Vec<BitWriter>> = []
+    for streams in ac {
+        ac_codes.push(narrow(streams, AC_CONTEXTS, AC_BITS, AC_LONG))
+        details.push([])
+    }
+    let from: u64 = 0
+    while from < count {
+        let batch = std.num.min(parallel, count - from)
+        for n in 0..passes {
             let last = std.tasks.for_n_bounded<BitWriter>(batch, batch, |i| -> BitWriter {
                 let k = from + i
                 let s = BitWriter.new()
-                write_ac(streams[k], codes, AC_BITS, AC_LONG, mut s)
+                write_ac(ac[n][k], ac_codes[n], AC_BITS, AC_LONG, mut s)
                 if shades is .Some(_) {
                     s.append(fine[n * count + k])
                 } else if alpha && grouped {
@@ -442,11 +473,13 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
                 }
                 s
             })
-            for k in from..from + batch { streams[k] = [] }
-            details.append_move(move last)
-            from += batch
+            for k in from..from + batch {
+                ac[n][k] = []
+                if shades is .Some(_) { fine[n * count + k] = BitWriter.new() }
+            }
+            details[n].append_move(move last)
         }
-        ac_codes.push(move codes)
+        from += batch
     }
 
     let (dc, weighted) = dc_streams(plan, coarse)
@@ -464,7 +497,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     sections.push(move global)
     for tokens in dc { sections.push(coded(tokens, dc_codes)) }
     sections.push(ac_global(count, ac_codes))
-    sections.append_move(move details)
+    for pass in move details { sections.append_move(move pass) }
 
     write_lossy_header(p, passes, alpha, shades is .Some(_), parts is .Some(_), turn, mut out)
     write_sections(move sections, mut out)

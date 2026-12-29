@@ -17,6 +17,23 @@ priv const LEFT_CONTEXTS: u64 = 10
 priv const LOST_CONTEXTS: u64 = 49
 priv const ALL_DC_CONTEXTS: u64 = 104
 
+/// Relative to the alpha tree, all 59 contexts fit in six bits. Reserve four prefixes
+/// for the high two bits of a folded difference from 16-bit input.
+priv const DETAIL_BITS: u32 = 10
+priv const DETAIL_LONG: u32 = 1020
+
+priv fn pack_detail(tokens: Vec<u32>, mut histograms: Vec<Histogram>) -> Vec<u16> {
+    let packed = Vec.with_capacity<u16>(tokens.len())
+    for t in tokens {
+        let context = (t >> 24).to_u64()
+        let value = t & 0xff_ffff
+        histograms[context].counts[encode_uint(value).token] += 1
+        histograms[context].total += 1
+        push_ac(mut packed, context - MEANS_CONTEXTS, value, DETAIL_BITS, DETAIL_LONG)
+    }
+    packed
+}
+
 /// More properties a tree can split on: how the pixels around differ from each other.
 priv const CORNER_TOP: u32 = 11
 priv const TOP_RIGHT: u32 = 12
@@ -43,22 +60,27 @@ pub struct Shades {
 /// Halves the transparency of a picture. The finest details always come in groups:
 /// compute them from RGBA later instead of holding a second half-plane here.
 priv fn new_shades<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Shades {
-    let px = Vec.with_capacity<i32>(w * ((h + 1) / 2))
-    for y in 0..h / 2 {
+    // Split each row of vertical means immediately, before moving to the next pair.
+    let rows = (h + 1) / 2
+    let row = Plane { w, h: 1, px: Vec.filled<i32>(w, 0) }
+    let (left, detail) = split_planes(w, rows, true)
+    for y in 0..rows {
+        let first = 2 * y * w * 4
+        let second = std.num.min(2 * y + 1, h - 1) * w * 4
         for x in 0..w {
-            let at = (2 * y * w + x) * 4 + 3
-            px.push(pair_mean(Sample.level<T>(rgba[at]).to_i32(), Sample.level<T>(rgba[at + w * 4]).to_i32()))
+            let at = x * 4 + 3
+            row.px[x] = pair_mean(Sample.level<T>(rgba[first + at]).to_i32(), Sample.level<T>(rgba[second + at]).to_i32())
         }
+        halve(row, true, mut left, mut detail)
     }
-    if h % 2 == 1 { for x in 0..w { px.push(Sample.level<T>(rgba[((h - 1) * w + x) * 4 + 3]).to_i32()) } }
-    let left = Plane { w, h: (h + 1) / 2, px: move px }
-    let lost: Vec<Plane> = []
-    let halved: Vec<(u64, u64)> = []
-    let (across, down) = (0u64, 1u64)
-    for i in 1..HALVINGS {
+    let lost: Vec<Plane> = [move detail]
+    let halved: Vec<(u64, u64)> = [(1, 1)]
+    let (across, down) = (1u64, 1u64)
+    for i in 2..HALVINGS {
         let width = i % 2 == 1
         if width { across += 1 } else { down += 1 }
-        let (half, rest) = halve(left, width)
+        let (half, rest) = split_planes(left.w, left.h, width)
+        halve(left, width, mut half, mut rest)
         left = move half
         lost.push(move rest)
         halved.push((across, down))
@@ -81,38 +103,43 @@ priv fn new_shades<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Shades {
 @inline(always)
 priv fn pair_mean(first: i32, second: i32) -> i32 { (first + second + (if first > second { 1 } else { 0 })) >> 1 }
 
+/// An unpaired sample belongs to the means, with no corresponding detail.
+priv fn split_planes(w: u64, h: u64, width: bool) -> (Plane, Plane) {
+    let (mw, mh) = if width { ((w + 1) / 2, h) } else { (w, (h + 1) / 2) }
+    let (rw, rh) = if width { (w / 2, h) } else { (w, h / 2) }
+    (Plane { w: mw, h: mh, px: Vec.with_capacity<i32>(mw * mh) }, Plane { w: rw, h: rh, px: Vec.with_capacity<i32>(rw * rh) })
+}
+
 /// The means of every two values in a row or, if not `width`, in a column, and how much more than expected the
 /// first is than the second. [[widen]] and [[heighten]] undo it.
-priv fn halve(p: Plane, width: bool) -> (Plane, Plane) {
-    let (step, w, h) = if width { (1u64, (p.w + 1) / 2, p.h) } else { (p.w, p.w, (p.h + 1) / 2) }
-    let (rest_w, rest_h) = if width { (p.w / 2, p.h) } else { (p.w, p.h / 2) }
-    let means = Vec.with_capacity<i32>(w * h)
+priv fn halve(p: Plane, width: bool, mut means: Plane, mut rest: Plane) {
+    let (step, h, rest_h) = if width { (1u64, p.h, p.h) } else { (p.w, means.h, rest.h) }
+    let w = means.w
+    let start = means.px.len()
     for y in 0..h {
         for x in 0..w {
             let at = if width { y * p.w + 2 * x } else { 2 * y * p.w + x }
             let first = p.px[at]
-            if x < rest_w && y < rest_h {
+            if x < rest.w && y < rest_h {
                 let second = p.px[at + step]
-                means.push(pair_mean(first, second))
+                means.px.push(pair_mean(first, second))
             } else {
-                means.push(first)
+                means.px.push(first)
             }
         }
     }
-    let rest = Vec.with_capacity<i32>(rest_w * rest_h)
     let next = if width { 1 } else { w }
     for y in 0..rest_h {
-        for x in 0..rest_w {
+        for x in 0..rest.w {
             let at = if width { y * p.w + 2 * x } else { 2 * y * p.w + x }
-            let i = y * w + x
+            let i = start + y * w + x
             let (n, count) = if width { (x, w) } else { (y, h) }
-            let mean = means[i].to_i64()
+            let mean = means.px[i].to_i64()
             let before = if n > 0 { p.px[at - step].to_i64() } else { mean }
-            let after = if n + 1 < count { means[i + next].to_i64() } else { mean }
-            rest.push((p.px[at].to_i64() - p.px[at + step].to_i64() - likely_difference(before, mean, after)).to_i32())
+            let after = if n + 1 < count { means.px[i + next].to_i64() } else { mean }
+            rest.px.push((p.px[at].to_i64() - p.px[at + step].to_i64() - likely_difference(before, mean, after)).to_i32())
         }
     }
-    (Plane { w, h, px: move means }, Plane { w: rest_w, h: rest_h, px: move rest })
 }
 
 /// The tokens of all channels that come before the groups.
@@ -161,38 +188,48 @@ priv fn finest_tokens<T: Sample + Copy>(s: Shades, rgba: [T], w: u64, h: u64, x0
         }
     }
     let tokens = Vec.with_capacity<u32>(cols * rows)
-    s.code_detail(Plane { w: cols, h: rows, px: move px }, mut tokens)
+    s.code_detail(px, cols, rows, cols, mut tokens)
     tokens
 }
 
 /// Appends the tokens of a part of a channel.
 priv fn Shades.code(s: Shades, i: u64, x0: u64, y0: u64, w: u64, h: u64, mut tokens: Vec<u32>) {
-    let px = Vec.with_capacity<i32>(w * h)
     let from = s.channels[i]
+    if i != 0 {
+        s.code_detail(from.px[y0 * from.w + x0..], w, h, from.w, mut tokens)
+        return
+    }
+    let px = Vec.with_capacity<i32>(w * h)
     for y in y0..y0 + h {
         for v in from.px[y * from.w + x0..y * from.w + x0 + w] { px.push(v) }
     }
     let p = Plane { w, h, px: move px }
-    if i == 0 {
-        let contexts: Vec<u32> = []
-        for k in 0..LEFT_CONTEXTS { contexts.push((MEANS_CONTEXTS + k).to_u32()) }
-        code_weighted(p, left_steps(), s.shift, contexts, mut tokens)
-        return
-    }
-    s.code_detail(p, mut tokens)
+    let contexts: Vec<u32> = []
+    for k in 0..LEFT_CONTEXTS { contexts.push((MEANS_CONTEXTS + k).to_u32()) }
+    code_weighted(p, left_steps(), s.shift, contexts, mut tokens)
 }
 
-priv fn Shades.code_detail(s: Shades, p: Plane, mut tokens: Vec<u32>) {
-    let (w, h) = (p.w, p.h)
+priv fn Shades.code_detail(s: Shades, px: [i32], w: u64, h: u64, stride: u64, mut tokens: Vec<u32>) {
     for y in 0..h {
+        let row = px[y * stride..y * stride + w]
+        let prev = if y > 0 { px[(y - 1) * stride..(y - 1) * stride + w] } else { row }
         for x in 0..w {
-            let at = y * w + x
-            let left: i32 = if x > 0 { p.px[at - 1] } else if y > 0 { p.px[at - w] } else { 0 }
-            let top = if y > 0 { p.px[at - w] } else { left }
-            let corner = if x > 0 && y > 0 { p.px[at - w - 1] } else { left }
-            let right = if x + 1 < w && y > 0 { p.px[at - w + 1] } else { top }
-            let further_up = if y > 1 { p.px[at - 2 * w] } else { top }
-            let further_left = if x > 1 { p.px[at - 2] } else { left }
+            let left: i32 = if x > 0 { row[x - 1] } else if y > 0 { prev[x] } else { 0 }
+            let top = if y > 0 { prev[x] } else { left }
+            let right = if x + 1 < w && y > 0 { prev[x + 1] } else { top }
+            let corner = left
+            let further_up = top
+            let further_left = left
+            // Only the central branch of lost_twigs needs the three more distant neighbors.
+            if (left | top) == 0 {
+                if x > 0 && y > 0 { corner = prev[x - 1] }
+                if y > 1 { further_up = px[(y - 2) * stride + x] }
+                if x > 1 { further_left = row[x - 2] }
+                if (corner | right | further_up | further_left) == 0 {
+                    tokens.push(word((MEANS_CONTEXTS + LEFT_CONTEXTS).to_u32(), pack_signed(row[x])))
+                    continue
+                }
+            }
             let n = s.root
             while s.twigs[n].values[0] > 0 {
                 let t = s.twigs[n]
@@ -206,7 +243,7 @@ priv fn Shades.code_detail(s: Shades, p: Plane, mut tokens: Vec<u32>) {
                 }
                 n = if v > unpack_signed(t.values[1]) { t.high } else { t.low }
             }
-            tokens.push(word(s.twigs[n].context.to_u32(), pack_signed(p.px[at])))
+            tokens.push(word(s.twigs[n].context.to_u32(), pack_signed(row[x])))
         }
     }
 }
