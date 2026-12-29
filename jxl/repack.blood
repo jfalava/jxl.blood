@@ -677,7 +677,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
 
     let (dc, weighted) = dc_streams(plan, [])
     let dc_codes = codes_for(dc, 45)
-    let ac_codes = narrow(ac, kinds * ALL_CONTEXTS, JPEG_BITS, JPEG_LONG)
+    let ac_codes = narrow(ac, kinds * ALL_CONTEXTS, JPEG_BITS, JPEG_LONG, [])
 
     let sections: Vec<BitWriter> = []
     let global = BitWriter.new()

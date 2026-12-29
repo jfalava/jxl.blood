@@ -367,12 +367,6 @@ priv fn quantize(coeffs: [f32], inverse: [f32], shape: Shape, c: u64, step: f32,
 /// What a quantized coefficient of 1 stands for in X, Y and B.
 priv const RESTORED_ONE: [f32; 3] = [0.94534993, 0.9299455, 0.9500649]
 
-/// The value the decoder restores for a quantized coefficient, before weighting.
-@inline
-priv fn restored(q: f32, one: f32) -> f32 {
-    if q == 0.0 { 0.0 } else if q == 1.0 { one } else if q == -1.0 { -one } else { q - 0.145 / q }
-}
-
 /// Which bucket a coefficient's position, and the number of nonzeros left, fall into.
 priv const FREQUENCY_CONTEXT: [u32; 64] = [
     0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
@@ -414,7 +408,7 @@ priv fn new_orders() -> Orders {
 priv struct AcTokens { priv full: Vec<u16>, priv small: Vec<u16> }
 
 /// Writes a planned group's AC tokens, one stream per pass, and stores its quantized block means.
-priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, trial: Trial, mut plan: Plan, mut ac: Vec<AcTokens>) {
+priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, trial: Trial, mut plan: Plan, mut ac: Vec<AcTokens>, mut counts: [u32]) {
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros = [[0u32; 3072]; 2]
     let blocks = plan.bw * plan.bh
@@ -448,10 +442,13 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, trial:
             // Chroma is predicted from the Y the decoder will see.
             quantize(coeffs[1], weights.inverse, shape, 1, step, mut quantized[1])
             let first = weights_at(shape, 1)
-            for i in 0..size {
-                let y = restored(quantized[1][i], RESTORED_ONE[1]) * weights.steps[first + i] / step
-                coeffs[0][i] -= fx * y
-                coeffs[2][i] -= fb * y
+            for i in 0..size / 8 {
+                let q = std.simd.f32x8.load_slice(quantized[1], i * 8)
+                let y = restored8(q, RESTORED_ONE[1], 0.145) * std.simd.f32x8.load_slice(weights.steps, first + i * 8) / splat(step)
+                let x = std.simd.f32x8.load_slice(coeffs[0], i * 8) - splat(fx) * y
+                let b = std.simd.f32x8.load_slice(coeffs[2], i * 8) - splat(fb) * y
+                std.simd.f32x8.store_slice(x, mut coeffs[0], i * 8)
+                std.simd.f32x8.store_slice(b, mut coeffs[2], i * 8)
             }
             quantize(coeffs[0], weights.inverse, shape, 0, step * x_boost, mut quantized[0])
             quantize(coeffs[2], weights.inverse, shape, 2, step, mut quantized[2])
@@ -461,15 +458,16 @@ priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, trial:
                 for c in 0..3u64 { split_passes(size, mut quantized[c], mut coeffs[c]) }
             }
             for n in 0..ac.len() {
+                let bins = if counts.len() == 0 { 0 } else { SMALL_BINS }
                 for c in [1u64, 0, 2] {
                     let here = c * 1024 + row * SIDE + col
                     let guess = guess_nonzeros(nonzeros[n], here, col, row)
                     let order = orders.of_class[b.class]
                     let kind: u64 = if c == 1 { 0 } else { 1 }
                     let count = if n == 0 {
-                        code_block(order, kind, quantized[c], guess, mut ac[n])
+                        code_block(order, kind, quantized[c], guess, mut ac[n], mut counts[..bins])
                     } else {
-                        code_block(order, kind, coeffs[c], guess, mut ac[n])
+                        code_block(order, kind, coeffs[c], guess, mut ac[n], mut counts[bins..])
                     }
                     // Kept for the guesses to come.
                     for i in 0..shape.blocks() { nonzeros[n][here + i / b.across * SIDE + i % b.across] = count }
@@ -498,6 +496,7 @@ priv const BLOCK_KINDS: [u8; 39] = [
 priv const KINDS: u64 = 2
 /// How many contexts there are for them.
 priv const AC_CONTEXTS: u64 = 495 * KINDS
+priv const SMALL_BINS: u64 = AC_CONTEXTS * 8
 
 /// With 990 contexts there are six bits left. Values below 48 fit in one word. The other 16
 /// prefixes carry the high four bits of a 20-bit value. Write the low word first as ANS reads backwards.
@@ -543,7 +542,7 @@ priv fn store_dc(scale: f32, blocks: u64, at: u64, x: f32, y: f32, b: f32, mut p
 /// Appends one channel of a block in `order` up to the last nonzero, then its count.
 /// Returns the count per 8x8 block, rounded up.
 @overflow(wrap)
-priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: AcTokens) -> u32 {
+priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: AcTokens, mut counts: [u32]) -> u32 {
     let size = order.len()
     let skipped = size / 64
     let log = skipped.trailing_zeros()
@@ -569,6 +568,8 @@ priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Ac
         if v >= 7 {
             push_ac(mut tokens.full, coefficient_context(left, k, log, kind, previous), v, AC_BITS, AC_LONG)
             v = 7
+        } else if counts.len() > 0 {
+            counts[coefficient_context(left, k, log, kind, previous) * 8 + v.to_u64()] += 1
         }
         packed |= (previous << 3 | v.to_u64()) << (scanned % 4 * 4)
         previous = if v != 0 { 1 } else { 0 }

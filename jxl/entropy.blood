@@ -529,22 +529,26 @@ priv fn Backward.new() -> Backward { Backward { words: [], pending: 0, used: 0, 
 @overflow(wrap)
 priv fn Backward.put(mut b: Backward, code: Code, c: Coded) {
     let symbol = code.symbols[c.token]
-    b.pending = (b.pending << c.nbits) | c.bits.to_u64()
-    b.used += c.nbits.to_u64()
+    // Most coefficients are plain symbols. Only verbatim bits change the alignment.
+    if c.nbits != 0 {
+        b.pending = (b.pending << c.nbits) | c.bits.to_u64()
+        b.used += c.nbits.to_u64()
+        while b.used >= 16 {
+            b.used -= 16
+            b.words.push((b.pending >> b.used).to_u16())
+        }
+    }
     // The only symbol takes no bits, and leaves the state as it is.
     if symbol.count != SLOTS {
         if b.state >> 20 >= symbol.count {
+            // Renormalizing always emits exactly one word, even with pending bits.
             b.pending = (b.pending << 16) | (b.state & 0xffff).to_u64()
-            b.used += 16
+            b.words.push((b.pending >> b.used).to_u16())
             b.state >>= 16
         }
         let quotient = (b.state.to_u64() * symbol.scale >> 44).to_u32()
         let remainder = b.state - quotient * symbol.count
         b.state = quotient << 12 | code.slots[(symbol.start + remainder).to_u64()].to_u32()
-    }
-    while b.used >= 16 {
-        b.used -= 16
-        b.words.push((b.pending >> b.used).to_u16())
     }
 }
 

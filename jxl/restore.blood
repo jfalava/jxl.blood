@@ -571,7 +571,7 @@ priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Cod
     px
 }
 
-/// [[restored]] for eight values.
+/// Values restored from eight quantized coefficients, before weighting.
 @inline
 priv fn restored8(q: simd<f32, 8>, one: f32, off: f32) -> simd<f32, 8> {
     let size = abs8(q)
