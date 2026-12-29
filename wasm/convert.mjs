@@ -55,14 +55,12 @@ function checked(status, failures) {
   return status;
 }
 
-/** Encode once, then reuse the module's copy of the input for the result whenever it fits. */
-function encoded(module, bytes, maxBytes, failures, run) {
-  const { wasm, alloc, input } = start(module, bytes);
-  const slot = alloc(8);
-  const size = checked(run(wasm, input, slot), failures);
+/** Reuse the module's copy of the input for the result whenever it fits. */
+function takeFile({ wasm, alloc, input }, slot, size, capacity, maxBytes, failures) {
+  checked(size, failures);
   if (!(size <= maxBytes)) checked(-3, failures);
   const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
-  const output = size <= bytes.length ? input : alloc(size);
+  const output = size <= capacity ? input : alloc(size);
   checked(wasm.jxl_take_file(handle, output, size), failures);
   return new Uint8Array(wasm.memory.buffer, output, size).slice();
 }
@@ -79,9 +77,10 @@ function encoded(module, bytes, maxBytes, failures, run) {
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 256 * 1024 * 1024, maxBytes = 32 * 1024 * 1024 } = {}) {
-  return encoded(module, file, maxBytes, CONVERT_FAILURES, (wasm, input, slot) =>
-    wasm.jxl_begin_convert(input, file.length, maxSide, rated(quality), limited(maxPixels), slot, 1),
-  );
+  const instance = start(module, file);
+  const slot = instance.alloc(8);
+  const size = instance.wasm.jxl_begin_convert(instance.input, file.length, maxSide, rated(quality), limited(maxPixels), slot, 1);
+  return takeFile(instance, slot, size, file.length, maxBytes, CONVERT_FAILURES);
 }
 
 /**
@@ -97,10 +96,36 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 2
  */
 export function encode(module, rgba, width, height, { quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
   const bytes = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-  return encoded(module, bytes, maxBytes, ENCODE_FAILURES, (wasm, input, slot) => {
-    const run = rgba instanceof Uint16Array ? wasm.jxl_begin_encode16 : wasm.jxl_begin_encode;
-    return run(input, rgba.length, width, height, rated(quality), slot, 1);
-  });
+  const instance = start(module, bytes);
+  const { wasm, alloc, input } = instance;
+  const slot = alloc(8);
+  const run = rgba instanceof Uint16Array ? wasm.jxl_begin_encode16 : wasm.jxl_begin_canvas;
+  let size = run(input, rgba.length, width, height, rated(quality), slot, 1);
+  if (size !== 0) return takeFile(instance, slot, size, bytes.length, maxBytes, ENCODE_FAILURES);
+
+  // Global analysis is done. Feed one group row at a time with two rows of sharpening context.
+  wasm.blood_free(input, bytes.length);
+  const stride = (width >>> 0) * 4;
+  const group = 256;
+  const capacity = Math.min(bytes.length, (group + 4) * stride);
+  const band = alloc(capacity);
+  for (let y = 0; size === 0; y += group) {
+    const rows = bytes.subarray(Math.max(0, y - 2) * stride, (y + group + 2) * stride);
+    new Uint8Array(wasm.memory.buffer, band, rows.length).set(rows);
+    const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
+    size = checked(wasm.jxl_canvas_rows(handle, band, rows.length, slot, 1), ENCODE_FAILURES);
+  }
+
+  // Assemble the sections in JS, reusing the band's storage for the transfer.
+  if (!(size <= maxBytes)) checked(-3, ENCODE_FAILURES);
+  const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
+  const file = new Uint8Array(size);
+  for (let at = 0; at < size; at += capacity) {
+    const n = Math.min(size - at, capacity);
+    checked(wasm.jxl_read_canvas(handle, band, n), ENCODE_FAILURES);
+    file.set(new Uint8Array(wasm.memory.buffer, band, n), at);
+  }
+  return file;
 }
 
 /** Pixels per side of the tiles that lossless files consist of. It is `EXACT_GROUP` in jxl/encode.blood. */

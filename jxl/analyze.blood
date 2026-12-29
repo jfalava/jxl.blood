@@ -75,13 +75,13 @@ priv fn xyb_of(space: Space, color: u32) -> [f32; 3] {
 }
 
 /// Fills `g` with its pixels, repeating the last row and column of the image up to whole blocks.
-priv fn load_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut g: Group) {
-    load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64(), (g.by * 8).to_i64(), g.bw, g.bh * 8, mut g.px, GROUP, PLANE)
+priv fn load_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, y: u64, space: Space, mut g: Group) {
+    load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64(), y.to_i64(), g.bw, g.bh * 8, mut g.px, GROUP, PLANE)
 }
 
 /// The same, with a block more to the left and right and two rows more above and below in `wide`.
-priv fn load_wide<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, mut wide: Vec<f32>, mut g: Group) {
-    load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64() - 8, (g.by * 8).to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
+priv fn load_wide<T: Sample + Copy>(rgba: [T], w: u64, h: u64, y: u64, space: Space, mut wide: Vec<f32>, mut g: Group) {
+    load_pixels<T>(rgba, w, h, space, (g.bx * 8).to_i64() - 8, y.to_i64() - 2, g.bw + 2, g.bh * 8 + 4, mut wide, WIDE, WIDE_PLANE)
     for c in 0..3u64 {
         for y in 0..g.bh * 8 {
             copy_samples(wide, c * WIDE_PLANE + (y + 2) * WIDE + 8, g.bw * 8, mut g.px, c * PLANE + y * GROUP)

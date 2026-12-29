@@ -64,14 +64,24 @@ priv fn encode_deep(rgba: [u16], width: u32, height: u32, distance: f32, icc: [u
 priv fn encode_any<T: Sample + Copy>(rgba: [T], width: u32, height: u32, distance: f32, icc: [u8], meaning: Option<Meaning>) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     let w = width.to_u64()
     let h = height.to_u64()
+    let (alpha, trial) = inspect_pixels<T>(rgba, w, h, distance)?
+    encode_still<T>(rgba, w, h, distance, icc, meaning, alpha, trial)
+}
+
+/// Both encoders need to know whether to store alpha and whether to try exact coding.
+priv fn inspect_pixels<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32) -> (bool, bool) fails { Error } {
     if w == 0 || h == 0 || w > 65_535 || h > 65_535 || rgba.len() != w * h * 4 { fail Error.BadSize }
     if !(distance == 0.0 || distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
     let opaque = Sample.level<T>(Sample.of<T>(1.0))
     let alpha = for i in 0..w * h {
         if Sample.level<T>(rgba[i * 4 + 3]) != opaque { break true }
     } else { false }
+    (alpha, distance > 0.0 && has_few_colors<T>(rgba))
+}
+
+priv fn encode_still<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, icc: [u8], meaning: Option<Meaning>, alpha: bool, trial: bool) -> Vec<u8> needs { std.tasks.Tasks } {
     let out = encode_as<T>(rgba, w, h, distance, icc, meaning, alpha, std.u64.MAX) ?? []
-    if distance > 0.0 && has_few_colors<T>(rgba) && !is_smaller<T>(rgba, w, h, distance, meaning, alpha) {
+    if trial && !is_smaller<T>(rgba, w, h, distance, meaning, alpha) {
         // Screenshots and drawings are often smaller when they are exact.
         if encode_as<T>(rgba, w, h, 0.0, icc, meaning, alpha, out.len()) is .Some(exact) { return exact }
     }
@@ -340,10 +350,11 @@ priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u6
 /// A single worker can fill the frame plan directly. Parallel workers own local plans.
 priv fn lossy_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, parts: Option<Parts>, p: Params,
     weights: Weights, orders: Orders, passes: u64, i: u64, move g: Group, local: bool, mut plan: Plan,
-    mut counts: [u32],
+    mut counts: [u32], top: u64,
 ) -> Vec<AcTokens> {
     let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
-    if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
+    let y = g.by * 8 - top
+    if p.blur { load_wide<T>(rgba, w, h, y, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, y, space, mut g) }
     if parts is .Some(found) { found.take_out(i, mut g) }
     measure(mut g, p.distance, p.soft)
     if p.blur { sharpen(wide, mut g) }
@@ -363,8 +374,14 @@ priv fn lossy_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, p
     streams
 }
 
-/// Appends a frame of quantized DCT coefficients.
-priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, weights: Weights, orders: Orders, mut out: BitWriter) needs { std.tasks.Tasks } {
+/// The frame-wide decisions, compressed alpha and color groups. No borrowed pixels.
+priv struct Lossy {
+    priv parts: Option<Parts>, priv p: Params, priv shades: Option<Shades>, priv alpha_codes: Codes,
+    priv first: Vec<u32>, priv coarse: Vec<Vec<u32>>, priv fine: Vec<BitWriter>,
+    priv plan: Plan, priv ac: Vec<Vec<AcTokens>>, priv counts: [u32; 15840],
+}
+
+priv fn prepare_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, mut out: BitWriter) -> Lossy needs { std.tasks.Tasks } {
     let parts = find_parts<T>(rgba, w, h, space, distance)
     if parts is .Some(p) { p.write_frame(alpha, mut out) }
 
@@ -432,27 +449,88 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     let plan = new_plan(w, h)
     let ac: Vec<Vec<AcTokens>> = [[]]
     if shades is .Some(_) || grouped && !alpha { ac.push([]) }
-    let passes = ac.len()
-    // One small histogram per pass, shared across all groups on a single worker.
-    let counts = [0u32; 15840] // 2 * SMALL_BINS
-    if parallel == 1 {
-        for i in 0..count {
-            let g = new_group(plan, i, across)
-            let streams = lossy_group<T>(rgba, w, h, space, parts, p, weights, orders, passes, i, move g, false, mut plan, mut counts)
-            for n in 0..passes { ac[n].push(std.mem.replace<AcTokens>(mut streams[n], AcTokens { full: [], small: [] })) }
-        }
+    Lossy { parts, p, shades, alpha_codes, first, coarse, fine, plan, ac, counts: [0u32; 15840] } // 2 * SMALL_BINS
+}
+
+/// A full image or a band starting at `top`. Group coordinates stay relative to the frame.
+priv fn Lossy.add<T: Sample + Copy>(mut f: Lossy, rgba: [T], w: u64, h: u64, top: u64, end: u64, space: Space, weights: Weights, orders: Orders) {
+    let across = count_for(w, GROUP)
+    let passes = f.ac.len()
+    for i in f.ac[0].len()..end {
+        let g = new_group(f.plan, i, across)
+        let streams = lossy_group<T>(rgba, w, h, space, f.parts, f.p, weights, orders, passes, i, move g, false, mut f.plan, mut f.counts, top)
+        for n in 0..passes { f.ac[n].push(std.mem.replace<AcTokens>(mut streams[n], AcTokens { full: [], small: [] })) }
+    }
+}
+
+/// A large 8-bit sRGB image whose caller can supply the pixels again in bands.
+pub struct CanvasEncoder {
+    priv w: u64, priv h: u64, priv space: Space, priv weights: Weights, priv orders: Orders,
+    priv frame: Lossy, priv out: BitWriter,
+}
+
+/// Analyze the whole image and compress its alpha. Return the finished file instead
+/// of a band encoder if the image is small or exact coding needs the original pixels.
+pub fn CanvasEncoder.start(rgba: [u8], width: u32, height: u32, distance: f32) -> (Option<CanvasEncoder>, Vec<u8>) needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let (alpha, trial) = inspect_pixels<u8>(rgba, w, h, distance)?
+    if distance == 0.0 || trial || w * h <= SOON_LOADED || w < LEAST_HALVED || h <= GROUP {
+        return (.None, encode_still<u8>(rgba, w, h, distance, b"", .None, alpha, trial))
+    }
+    let (space, colors) = looks(b"", .None, distance, false)
+    let out = BitWriter.new()
+    write_image_header(width, height, true, alpha, false, colors, .None, mut out)
+    out.align()
+    let frame = prepare_lossy<u8>(rgba, w, h, distance, space, alpha, .None, mut out)
+    (.Some(CanvasEncoder { w, h, space, weights: weights(), orders: new_orders(), frame, out }), [])
+}
+
+/// Supply the next 256 rows with two extra rows on either side for sharpening,
+/// clipped to the image. Return true after the last band.
+pub fn CanvasEncoder.add(mut c: CanvasEncoder, rows: [u8]) -> bool fails { Error } {
+    let across = count_for(c.w, GROUP)
+    let done = c.frame.ac[0].len()
+    let y = done / across * GROUP
+    if y >= c.h { fail Error.BadSize }
+    let top = if y == 0 { 0 } else { y - 2 }
+    let height = std.num.min(c.h, y + GROUP + 2) - top
+    if rows.len() != height * c.w * 4 { fail Error.BadSize }
+    c.frame.add<u8>(rows, c.w, height, top, done + across, c.space, c.weights, c.orders)
+    y + GROUP >= c.h
+}
+
+/// Return the header and sections in file order. The caller can copy them straight
+/// to the destination without reserving a second file-sized buffer here.
+pub fn CanvasEncoder.finish(move c: CanvasEncoder) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { Error } {
+    if c.frame.ac[0].len() != group_count(c.frame.plan) { fail Error.BadSize }
+    let alpha = c.frame.shades is .Some(_)
+    let sections = finish_lossy<u8>(move c.frame, b"", c.w, c.h, alpha, .None, mut c.out)
+    let _ = section_sizes(mut sections, mut c.out)
+    let chunks = [c.out.finish()]
+    for s in move sections { chunks.push(move s.bytes) }
+    chunks
+}
+
+/// Appends a frame of quantized DCT coefficients.
+priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32, space: Space, alpha: bool, turn: Option<Turn>, weights: Weights, orders: Orders, mut out: BitWriter) needs { std.tasks.Tasks } {
+    let frame = prepare_lossy<T>(rgba, w, h, distance, space, alpha, turn, mut out)
+    let across = count_for(w, GROUP)
+    let count = group_count(frame.plan)
+    if std.tasks.Tasks.width() <= 1 {
+        frame.add<T>(rgba, w, h, 0, count, space, weights, orders)
     } else {
+        let passes = frame.ac.len()
         let groups: Vec<u64> = []
         for i in 0..count { groups.push(i) }
         let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<AcTokens>)>(groups, 1, |i| -> (Plan, Vec<AcTokens>) {
-            let g = new_group(plan, i, across)
+            let g = new_group(frame.plan, i, across)
             let own = new_plan(g.bw * 8, g.bh * 8)
             let empty: Vec<u32> = []
-            let streams = lossy_group<T>(rgba, w, h, space, parts, p, weights, orders, passes, i, move g, true, mut own, mut empty)
+            let streams = lossy_group<T>(rgba, w, h, space, frame.parts, frame.p, weights, orders, passes, i, move g, true, mut own, mut empty, 0)
             (own, streams)
         })
         for i in 0..coded_groups.len() {
-            put_plan(coded_groups[i].0, i % across * SIDE, i / across * SIDE, mut plan)
+            put_plan(coded_groups[i].0, i % across * SIDE, i / across * SIDE, mut frame.plan)
             // Parallel groups cannot share counters. Count their packed values here
             // instead of allocating a separate pair of histograms per group.
             for n in 0..passes {
@@ -462,14 +540,25 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
                     let block = pop_block(tokens.small, mut end)
                     while block.scanned > 0 {
                         let (h, v) = next_coefficient(mut block, tokens.small, end)
-                        counts[n * SMALL_BINS + h * 8 + v.to_u64()] += 1
+                        frame.counts[n * SMALL_BINS + h * 8 + v.to_u64()] += 1
                     }
                 }
-                ac[n].push(move tokens)
+                frame.ac[n].push(move tokens)
             }
         }
     }
+    let sections = finish_lossy<T>(move frame, rgba, w, h, alpha, turn, mut out)
+    write_sections(move sections, mut out)
+}
 
+/// Only non-progressive alpha still needs the original pixels here.
+priv fn finish_lossy<T: Sample + Copy>(move frame: Lossy, rgba: [T], w: u64, h: u64, alpha: bool, turn: Option<Turn>, mut out: BitWriter) -> Vec<BitWriter> needs { std.tasks.Tasks } {
+    let Lossy { parts, p, shades, alpha_codes, first, coarse, fine, plan, ac, counts } = move frame
+    let across = count_for(w, GROUP)
+    let count = group_count(plan)
+    let grouped = count > 1
+    let passes = ac.len()
+    let parallel = std.num.max(std.tasks.Tasks.width(), 1)
     // The two passes of each group were allocated together. Release them together
     // so the final file can reuse contiguous space, but keep the file in pass order.
     let ac_codes: Vec<Codes> = []
@@ -520,10 +609,10 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
     for pass in move details { sections.append_move(move pass) }
 
     write_lossy_header(p, passes, alpha, shades is .Some(_), parts is .Some(_), turn, mut out)
-    write_sections(move sections, mut out)
+    sections
 }
 
-priv fn write_sections(move sections: Vec<BitWriter>, mut out: BitWriter) {
+priv fn section_sizes(mut sections: Vec<BitWriter>, mut out: BitWriter) -> u64 {
     if sections.len() == 4 {
         // A single group is one section, joined without padding.
         let joined = BitWriter.new()
@@ -536,6 +625,11 @@ priv fn write_sections(move sections: Vec<BitWriter>, mut out: BitWriter) {
         size += s.bytes.len()
     }
     write_sizes(sections, mut out)
+    size
+}
+
+priv fn write_sections(move sections: Vec<BitWriter>, mut out: BitWriter) {
+    let size = section_sizes(mut sections, mut out)
     out.bytes.reserve(size)
     for s in sections { out.bytes.append_copy(s.bytes) }
 }

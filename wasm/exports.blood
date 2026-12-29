@@ -57,6 +57,61 @@ pub fn c_begin_encode(rgba: [u8], width: u32, height: u32, quality: f32, mut han
     keep_file(move bytes, mut handle)
 }
 
+/// Zero means the caller can release the image and feed back one band at a time.
+@export("jxl_begin_canvas")
+pub fn c_begin_canvas(rgba: [u8], width: u32, height: u32, quality: f32, mut handle: [u64]) -> i32 {
+    let (canvas, file) = try { provide { std.tasks.PoolTasks } { jxl.CanvasEncoder.start(rgba, width, height, jxl.distance_for_quality(quality))? } } catch {
+        jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
+    }
+    let .Some(c) = move canvas else { return keep_file(move file, mut handle) }
+    handle[0] = std.hot.box_new<jxl.CanvasEncoder>(move c)
+    0
+}
+
+priv struct CanvasFile { priv chunks: Vec<Vec<u8>>, priv index: u64, priv offset: u64 }
+
+/// Replace the canvas handle with a section reader when the last band arrives.
+@export("jxl_canvas_rows")
+pub fn c_canvas_rows(handle: u64, rows: [u8], mut slot: [u64]) -> i32 {
+    let .Some(c) = std.hot.try_box_into_inner<jxl.CanvasEncoder>(handle) else { return -2 }
+    try {
+        if !c.add(rows)? {
+            slot[0] = std.hot.box_new<jxl.CanvasEncoder>(move c)
+            return 0
+        }
+        let chunks = provide { std.tasks.PoolTasks } { c.finish()? }
+        let size: u64 = 0
+        for chunk in chunks { size += chunk.len() }
+        if size > std.i32.MAX.to_u64() { return -3 }
+        slot[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0 })
+        size.to_i32()
+    } catch {
+        jxl.Error.BadSize | jxl.Error.BadDistance => -2,
+    }
+}
+
+/// Fill the caller's band buffer with the next bytes, crossing section boundaries.
+@export("jxl_read_canvas")
+pub fn c_read_canvas(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(file) = std.hot.try_box_take<CanvasFile>(handle) else { return -2 }
+    let at: u64 = 0
+    while at < out.len() && file.index < file.chunks.len() {
+        let chunk = file.chunks[file.index]
+        let n = std.num.min(out.len() - at, chunk.len() - file.offset)
+        let _ = std.slice.copy_bytes(mut out[at..at + n], chunk[file.offset..file.offset + n])
+        at += n
+        file.offset += n
+        if file.offset == chunk.len() {
+            file.index += 1
+            file.offset = 0
+        }
+    }
+    let done = file.index == file.chunks.len()
+    if std.hot.try_box_put<CanvasFile>(handle, move file) is .Some(_) { return -2 }
+    if done && !std.hot.try_box_drop<CanvasFile>(handle) { return -2 }
+    if at == out.len() { 0 } else { -2 }
+}
+
 /// The same with `jxl.encode16`.
 @export("jxl_encode16")
 pub fn c_encode16(rgba: [u16], width: u32, height: u32, quality: f32, mut out: [u8]) -> i32 {

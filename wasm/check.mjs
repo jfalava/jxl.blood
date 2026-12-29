@@ -424,8 +424,9 @@ for (const [colors, channels, h, limit] of [[2, 3, 300, 30_000], [300, 4, 300, 8
 }
 
 // Pixels, as a canvas has them, make the same file as a PNG of them. Sizes that don't fit fail.
-for (const quality of [100, 80]) {
-  const { w, h, pixels, file } = picture(300, 170, { clear: true });
+// The last case crosses two band boundaries with just one row left to encode.
+for (const [quality, w, h, texture] of [[100, 300, 170, 0], [80, 300, 170, 0], [99, 517, 513, 24]]) {
+  const { pixels, file } = picture(w, h, { clear: true, texture });
   const rgba = new Uint8ClampedArray(pixels);
   check(`pixels at quality ${quality}`, Buffer.compare(encode(module, rgba, w, h, { quality }), convert(module, file, { quality })) && "a different file");
 }
