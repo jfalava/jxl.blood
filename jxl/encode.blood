@@ -340,7 +340,7 @@ priv fn write_alpha<T: Sample + Copy>(rgba: [T], w: u64, h: u64, gx: u64, gy: u6
 /// A single worker can fill the frame plan directly. Parallel workers own local plans.
 priv fn lossy_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, parts: Option<Parts>, p: Params,
     weights: Weights, orders: Orders, passes: u64, i: u64, move g: Group, local: bool, mut plan: Plan,
-) -> Vec<Vec<u16>> {
+) -> Vec<AcTokens> {
     let wide: Vec<f32> = if p.blur { Vec.filled<f32>(3 * WIDE_PLANE, 0.0) } else { [] }
     if p.blur { load_wide<T>(rgba, w, h, space, mut wide, mut g) } else { load_group<T>(rgba, w, h, space, mut g) }
     if parts is .Some(found) { found.take_out(i, mut g) }
@@ -351,10 +351,14 @@ priv fn lossy_group<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, p
         g.by = 0
     }
     let trial = new_trial(move wide)
-    let streams: Vec<Vec<u16>> = []
-    for _ in 0..passes { streams.push([]) }
+    let streams: Vec<AcTokens> = []
+    for _ in 0..passes { streams.push(AcTokens { full: [], small: [] }) }
     plan_group(g, weights.inverse, p, mut trial, mut plan)
     code_group(g, weights, orders, p, trial, mut plan, mut streams)
+    for s in mut streams {
+        s.full = s.full.view_of().to_vec()
+        s.small = s.small.view_of().to_vec()
+    }
     streams
 }
 
@@ -425,28 +429,27 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
         .Some(move s)
     } else { .None }
     let plan = new_plan(w, h)
-    let ac: Vec<Vec<Vec<u16>>> = [[]]
+    let ac: Vec<Vec<AcTokens>> = [[]]
     if shades is .Some(_) || grouped && !alpha { ac.push([]) }
     let passes = ac.len()
     if parallel == 1 {
         for i in 0..count {
             let g = new_group(plan, i, across)
             let streams = lossy_group<T>(rgba, w, h, space, parts, p, weights, orders, passes, i, move g, false, mut plan)
-            for n in 0..passes { ac[n].push(streams[n].view_of().to_vec()) }
+            for n in 0..passes { ac[n].push(std.mem.replace<AcTokens>(mut streams[n], AcTokens { full: [], small: [] })) }
         }
     } else {
         let groups: Vec<u64> = []
         for i in 0..count { groups.push(i) }
-        let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<Vec<u16>>)>(groups, 1, |i| -> (Plan, Vec<Vec<u16>>) {
+        let coded_groups = std.tasks.par_map_dynamic<u64, (Plan, Vec<AcTokens>)>(groups, 1, |i| -> (Plan, Vec<AcTokens>) {
             let g = new_group(plan, i, across)
             let own = new_plan(g.bw * 8, g.bh * 8)
             let streams = lossy_group<T>(rgba, w, h, space, parts, p, weights, orders, passes, i, move g, true, mut own)
-            for tokens in mut streams { tokens = tokens.view_of().to_vec() }
             (own, streams)
         })
         for i in 0..coded_groups.len() {
             put_plan(coded_groups[i].0, i % across * SIDE, i / across * SIDE, mut plan)
-            for n in 0..passes { ac[n].push(std.mem.replace<Vec<u16>>(mut coded_groups[i].1[n], [])) }
+            for n in 0..passes { ac[n].push(std.mem.replace<AcTokens>(mut coded_groups[i].1[n], AcTokens { full: [], small: [] })) }
         }
     }
 
@@ -465,7 +468,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
             let last = std.tasks.for_n_bounded<BitWriter>(batch, batch, |i| -> BitWriter {
                 let k = from + i
                 let s = BitWriter.new()
-                write_ac(ac[n][k], ac_codes[n], AC_BITS, AC_LONG, mut s)
+                write_coefficients(ac[n][k], ac_codes[n], mut s)
                 if shades is .Some(_) {
                     s.append(fine[n * count + k])
                 } else if alpha && grouped {
@@ -474,7 +477,7 @@ priv fn encode_lossy<T: Sample + Copy>(rgba: [T], w: u64, h: u64, distance: f32,
                 s
             })
             for k in from..from + batch {
-                ac[n][k] = []
+                ac[n][k] = AcTokens { full: [], small: [] }
                 if shades is .Some(_) { fine[n * count + k] = BitWriter.new() }
             }
             details[n].append_move(move last)
@@ -551,13 +554,47 @@ priv fn pop_ac(tokens: [u16], bits: u32, long: u32, mut end: u64) -> (u64, u32) 
     ((t >> bits).to_u64(), v)
 }
 
+priv struct PackedBlock { priv kind: u64, priv log: u64, priv scanned: u64, priv left: u64 }
+
+/// Pop the trailer and skip the packed values, leaving `end` at their start.
+@inline(always)
+priv fn pop_block(tokens: [u16], mut end: u64) -> PackedBlock {
+    end -= 1
+    let header = tokens[end].to_u64()
+    let scanned = header & 1023
+    end -= (scanned + 3) / 4
+    PackedBlock { kind: header >> 13, log: header >> 10 & 7, scanned, left: 0 }
+}
+
+/// In reverse, the nonzeros seen so far are exactly those left in the forward scan.
+@inline(always)
+@overflow(wrap)
+priv fn next_coefficient(mut b: PackedBlock, tokens: [u16], start: u64) -> (u64, u32) {
+    b.scanned -= 1
+    let nibble = tokens[start + b.scanned / 4].to_u64() >> (b.scanned % 4 * 4) & 15
+    let v = nibble & 7
+    if v != 0 { b.left += 1 }
+    let k = (1u64 << b.log) + b.scanned
+    (coefficient_context(b.left, k, b.log, b.kind, nibble >> 3), v.to_u32())
+}
+
 /// Groups AC contexts that are alike, then fits each code to the values in its group.
-priv fn narrow(streams: Vec<Vec<u16>>, contexts: u64, bits: u32, long: u32) -> Codes {
+priv fn narrow(streams: Vec<AcTokens>, contexts: u64, bits: u32, long: u32) -> Codes {
     let histograms = Vec.filled<Histogram>(contexts, no_counts())
     for tokens in streams {
-        let end = tokens.len()
+        let end = tokens.small.len()
         while end > 0 {
-            let (h, v) = pop_ac(tokens, bits, long, mut end)
+            let block = pop_block(tokens.small, mut end)
+            while block.scanned > 0 {
+                let (h, v) = next_coefficient(mut block, tokens.small, end)
+                if v == 7 { continue } // Counted with the full tokens below.
+                histograms[h].counts[v] += 1
+                histograms[h].total += 1
+            }
+        }
+        end = tokens.full.len()
+        while end > 0 {
+            let (h, v) = pop_ac(tokens.full, bits, long, mut end)
             histograms[h].counts[encode_uint(v).token] += 1
             histograms[h].total += 1
         }
@@ -567,9 +604,9 @@ priv fn narrow(streams: Vec<Vec<u16>>, contexts: u64, bits: u32, long: u32) -> C
     let counts: Vec<Vec<u32>> = []
     for h in groups { counts.push(h.counts[..16].to_vec()) }
     for tokens in streams {
-        let end = tokens.len()
+        let end = tokens.full.len()
         while end > 0 {
-            let (h, value) = pop_ac(tokens, bits, long, mut end)
+            let (h, value) = pop_ac(tokens.full, bits, long, mut end)
             if value < 16 { continue }
             let (c, v) = (cluster[h].to_u64(), value.to_u64())
             while counts[c].len() <= v { counts[c].push(0) }

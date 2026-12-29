@@ -498,6 +498,27 @@ priv fn write_ac(tokens: [u16], codes: Codes, width: u32, long: u32, mut w: BitW
     bits.finish(mut w)
 }
 
+priv fn write_coefficients(tokens: AcTokens, codes: Codes, mut w: BitWriter) {
+    let bits = Backward.new()
+    let end = tokens.full.len()
+    let start = tokens.small.len()
+    while end > 0 {
+        let (context, count) = pop_ac(tokens.full, AC_BITS, AC_LONG, mut end)
+        if count > 0 {
+            let block = pop_block(tokens.small, mut start)
+            while block.scanned > 0 {
+                let (h, v) = next_coefficient(mut block, tokens.small, start)
+                let value = if v == 7 { pop_ac(tokens.full, AC_BITS, AC_LONG, mut end).1 } else { v }
+                let code = codes.codes[codes.cluster[h].to_u64()]
+                bits.put(code, split_value(code.split, value))
+            }
+        }
+        let code = codes.codes[codes.cluster[context].to_u64()]
+        bits.put(code, split_value(code.split, count))
+    }
+    bits.finish(mut w)
+}
+
 /// ANS produces the last bits first. Pack them from the back in whole words, keeping only
 /// the leading partial word in pending, rather than storing a u64 per token.
 priv struct Backward { priv words: Vec<u16>, priv pending: u64, priv used: u64, priv state: u32 }

@@ -410,8 +410,11 @@ priv fn new_orders() -> Orders {
     out
 }
 
+/// Counts and large coefficients retain their context. Four small coefficients share a word.
+priv struct AcTokens { priv full: Vec<u16>, priv small: Vec<u16> }
+
 /// Writes a planned group's AC tokens, one stream per pass, and stores its quantized block means.
-priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, trial: Trial, mut plan: Plan, mut ac: Vec<Vec<u16>>) {
+priv fn code_group(g: Group, weights: Weights, orders: Orders, p: Params, trial: Trial, mut plan: Plan, mut ac: Vec<AcTokens>) {
     // Nonzeros per block and channel, which predict the next blocks' counts.
     let nonzeros = [[0u32; 3072]; 2]
     let blocks = plan.bw * plan.bh
@@ -524,6 +527,7 @@ priv fn count_bucket(guess: u32) -> u64 {
 /// The context of a coefficient: `left` nonzeros are still to come, this one included, and
 /// `previous` is 1 if the last one wasn't zero. `log` is that of the number of blocks.
 @inline(always)
+@overflow(wrap)
 priv fn coefficient_context(left: u64, k: u64, log: u64, kind: u64, previous: u64) -> u64 {
     let near = NONZERO_CONTEXT[(left + (1u64 << log) - 1) >> log] + FREQUENCY_CONTEXT[k >> log]
     KINDS * 37 + 458 * kind + near.to_u64() * 2 + previous
@@ -536,9 +540,10 @@ priv fn store_dc(scale: f32, blocks: u64, at: u64, x: f32, y: f32, b: f32, mut p
     plan.dc[2 * blocks + at] = round_away(b * 256.0 * scale - luma.to_f32() * 0.5)
 }
 
-/// Appends one channel of a block: its nonzero count, then coefficients in `order` up to the last nonzero.
+/// Appends one channel of a block in `order` up to the last nonzero, then its count.
 /// Returns the count per 8x8 block, rounded up.
-priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Vec<u16>) -> u32 {
+@overflow(wrap)
+priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: AcTokens) -> u32 {
     let size = order.len()
     let skipped = size / 64
     let log = skipped.trailing_zeros()
@@ -547,16 +552,36 @@ priv fn code_block(order: [u64], kind: u64, q: [f32], guess: u32, mut tokens: Ve
         zeros += (std.simd.f32x8.load_slice(q, i * 8) == splat(0.0)).bitmask().popcount().to_u64()
     }
     let left = size - zeros
-    let per_block = (left + skipped - 1) >> log
-    push_ac(mut tokens, count_context(guess, kind), left.to_u32(), AC_BITS, AC_LONG)
-    let previous: u64 = if left > size / 16 { 0 } else { 1 }
-    let k = skipped
-    while left > 0 {
-        let v = q[order[k]]
-        push_ac(mut tokens, coefficient_context(left, k, log, kind, previous), pack_signed(v.to_i32()), AC_BITS, AC_LONG)
-        previous = if v != 0.0 { 1 } else { 0 }
-        left -= previous
-        k += 1
+    let context = count_context(guess, kind)
+    if left == 0 {
+        push_ac(mut tokens.full, context, 0, AC_BITS, AC_LONG)
+        return 0
     }
-    per_block.to_u32()
+    // LATE_BITS = 2: every second-pass value folds to 0..6. Use 7 for larger
+    // first-pass values, and the fourth bit for the preceding nonzero flag.
+    let count = left
+    let previous: u64 = if left > size / 16 { 0 } else { 1 }
+    let scanned: u64 = 0
+    let packed: u64 = 0
+    while left > 0 {
+        let k = skipped + scanned
+        let v = pack_signed(q[order[k]].to_i32())
+        if v >= 7 {
+            push_ac(mut tokens.full, coefficient_context(left, k, log, kind, previous), v, AC_BITS, AC_LONG)
+            v = 7
+        }
+        packed |= (previous << 3 | v.to_u64()) << (scanned % 4 * 4)
+        previous = if v != 0 { 1 } else { 0 }
+        left -= previous
+        scanned += 1
+        if scanned % 4 == 0 {
+            tokens.small.push(packed.to_u16())
+            packed = 0
+        }
+    }
+    if scanned % 4 != 0 { tokens.small.push(packed.to_u16()) }
+    // At most 16 * 63 AC positions. ANS reads the count before popping these words.
+    tokens.small.push((kind << 13 | log << 10 | scanned).to_u16())
+    push_ac(mut tokens.full, context, count.to_u32(), AC_BITS, AC_LONG)
+    ((count + skipped - 1) >> log).to_u32()
 }

@@ -650,7 +650,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
     let orders: Vec<Vec<u64>> = []
     for c in 0..3u64 { orders.push(fit_order(usual, values[c * 64 * count..(c + 1) * 64 * count])) }
 
-    let ac: Vec<Vec<u16>> = []
+    let ac: Vec<AcTokens> = []
     for i in 0..group_count(plan) {
         let across = count_for(plan.bw, SIDE)
         let (bx, by) = (i % across * SIDE, i / across * SIDE)
@@ -672,7 +672,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
                 }
             }
         }
-        ac.push(move tokens)
+        ac.push(AcTokens { full: move tokens, small: [] })
     }
 
     let (dc, weighted) = dc_streams(plan, [])
@@ -718,7 +718,7 @@ priv fn encode_blocks(j: Parsed, mut out: BitWriter) fails { DecodeError } {
     sections.push(move shared)
     for tokens in ac {
         let s = BitWriter.new()
-        write_ac(tokens, ac_codes, JPEG_BITS, JPEG_LONG, mut s)
+        write_ac(tokens.full, ac_codes, JPEG_BITS, JPEG_LONG, mut s)
         sections.push(move s)
     }
 
