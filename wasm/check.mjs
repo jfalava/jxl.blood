@@ -428,7 +428,13 @@ for (const [colors, channels, h, limit] of [[2, 3, 300, 30_000], [300, 4, 300, 8
 for (const [quality, w, h, texture] of [[100, 300, 170, 0], [80, 300, 170, 0], [99, 517, 513, 24]]) {
   const { pixels, file } = picture(w, h, { clear: true, texture });
   const rgba = new Uint8ClampedArray(pixels);
-  check(`pixels at quality ${quality}`, Buffer.compare(encode(module, rgba, w, h, { quality }), convert(module, file, { quality })) && "a different file");
+  const encoded = encode(module, rgba, w, h, { quality });
+  check(`pixels at quality ${quality}`, Buffer.compare(encoded, convert(module, file, { quality })) && "a different file");
+  // Odd height leaves an unpaired final row at both levels of progressive alpha.
+  if (h % 2) {
+    const back = decodeInWasm(module, encoded).rgba;
+    check("alpha across odd canvas bands", rgba.some((v, i) => i % 4 === 3 && back[i] !== v) && "alpha changed");
+  }
 }
 // The output can be larger than the input. maxBytes is inclusive, even on that path.
 {

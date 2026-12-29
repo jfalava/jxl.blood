@@ -118,14 +118,18 @@ export function encode(module, rgba, width, height, { quality = 90, maxBytes = 3
 
   // Assemble the sections in JS, reusing the band's storage for the transfer.
   if (!(size <= maxBytes)) checked(-3, ENCODE_FAILURES);
+  return readCanvas(wasm, slot, band, capacity, new Uint8Array(size), ENCODE_FAILURES);
+}
+
+/** Copy encoded sections or decoded rows in order through one reusable window. */
+function readCanvas(wasm, slot, band, capacity, result, failures) {
   const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
-  const file = new Uint8Array(size);
-  for (let at = 0; at < size; at += capacity) {
-    const n = Math.min(size - at, capacity);
-    checked(wasm.jxl_read_canvas(handle, band, n), ENCODE_FAILURES);
-    file.set(new Uint8Array(wasm.memory.buffer, band, n), at);
+  for (let at = 0; at < result.length; at += capacity) {
+    const n = Math.min(result.length - at, capacity);
+    checked(wasm.jxl_read_canvas(handle, band, n), failures);
+    result.set(new Uint8Array(wasm.memory.buffer, band, n), at);
   }
-  return file;
+  return result;
 }
 
 /** Pixels per side of the tiles that lossless files consist of. It is `EXACT_GROUP` in jxl/encode.blood. */
@@ -318,11 +322,20 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } 
   const kept = checked(wasm.jxl_open_frames(input, file.length, maxPixels, slot, 1, profile, profileSize), DECODE_FAILURES);
   wasm.blood_free(input, file.length);
   const reader = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
-  checked(wasm.jxl_first_frame(reader, bits === 16, slot, 1), DECODE_FAILURES);
+  const size = width * height * 4;
+  let rgba;
+  if (bits === 16) {
+    checked(wasm.jxl_first_frame(reader, true, slot, 1), DECODE_FAILURES);
+    rgba = takePixels(wasm, alloc, slot, size, Samples);
+  } else {
+    checked(wasm.jxl_first_bands(reader, slot, 1), DECODE_FAILURES);
+    const capacity = Math.min(size, 65536);
+    rgba = readCanvas(wasm, slot, alloc(capacity), capacity, new Uint8ClampedArray(size), DECODE_FAILURES);
+  }
   return {
     width,
     height,
-    rgba: takePixels(wasm, alloc, slot, width * height * 4, Samples),
+    rgba,
     icc: new Uint8Array(wasm.memory.buffer, profile, kept).slice(),
     animated,
     sourceBits,

@@ -108,9 +108,10 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
   state = 13;
   for (let i = 0; i < gradient.length; i++) gradient[i] = random(256);
   state = saved;
-  checkCanvas("4K random RGBA", 64, 82, 90, gradient, 3840);
-  // At Q99 the result alone takes 24 MiB. The encoder must not join it in Wasm as well.
-  checkCanvas("4K quality-99 random RGBA", 64, 96, 99, gradient, 3840);
+  checkCanvas("4K random RGBA", 64, 64, 90, gradient, 3840);
+  // At Q99 the file and canvas take 55.6 MiB in JS. Neither direction can afford
+  // to join the finished sections or rows into another full buffer in Wasm.
+  checkCanvas("4K quality-99 random RGBA", 64, 64, 99, gradient, 3840);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));

@@ -389,9 +389,9 @@ pub fn Content.empty() -> Content {
     }
 }
 
-/// What to read a frame for: its pixels, those that a file has so far, or the coefficients of a JPEG file.
+/// Strips filter one group row at a time. Bands also keep the resulting rows separate.
 @derive(Copy, Eq)
-priv enum Aim { Picture, Strips, Part, Blocks }
+priv enum Aim { Picture, Strips, Bands, Part, Blocks }
 
 /// Whole numbers left to read after the blocks: extra channels, or the entire picture for a modular frame.
 priv struct Modular {
@@ -410,8 +410,9 @@ priv struct PassData {
 
 /// Reads a frame up to its modular passes. `stored` holds those kept for their parts, and `means` those
 /// of the blocks if they came before. Of a file that isn't all there, only groups can be missing.
-priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, display: Option<Unspace>, mut rgba: Vec<T>, mut r: BitReader) -> (Content, Modular) needs { std.tasks.Tasks } fails { DecodeError } {
+priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, display: Option<Unspace>, mut bands: Vec<Vec<T>>, mut r: BitReader) -> (Content, Modular) needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h, side) = (frame.width, frame.height, frame.side)
+    let strips = aim == .Strips || aim == .Bands
     let across = count_for(w, side)
     let groups = across * count_for(h, side)
     // Each result owns its pixels until the batch is copied into the frame. Wasm runs one at a time.
@@ -482,7 +483,7 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
         let n: u64 = if one { 0 } else { 1 + i }
         let (x, y) = (i % dc_across * side * 8, i / dc_across * side * 8)
         if scales is .Some(s) && !frame.means_apart { read_means(frame, s, shared, 1 + i, x / 8, y / 8, mut field, mut sections[n])? }
-        put_squares(squares_of(set, small, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[n])?, 0, mut set)
+        put_squares(squares_of(set, small, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[n])?, mut set)
         if !frame.whole { read_field(frame, shared, 1 + 2 * dc_groups + i, x / 8, y / 8, mut field, mut sections[n])? }
     }
 
@@ -496,10 +497,8 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
         // Soften, wide, usual and narrow reach 1 + 3 + 2 + 1 rows. Keep a block
         // either side of the join so the filter's block boundaries don't move.
         let overlap: u64 = 8
-        if aim == .Strips {
-            rgba = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
-            sheet.size = sheet.stride * (GROUP + 2 * overlap)
-        }
+        if aim == .Strips { bands.push(Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))) }
+        if strips { sheet.size = sheet.stride * (GROUP + 2 * overlap) }
         if aim != .Blocks { sheet.px = Vec.filled<f32>(3 * sheet.size, 0.0) }
         let (none, some) = (ready.contains(0), one || there[1 + dc_groups])
         if none {
@@ -526,7 +525,7 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
             let from: u64 = if aim == .Blocks { groups } else { 0 }
             let top: u64 = 0
             while from < groups {
-                let batch = std.num.min(parallel, if aim == .Strips { across - from % across } else { groups - from })
+                let batch = std.num.min(parallel, if strips { across - from % across } else { groups - from })
                 let drawn = std.tasks.for_n_bounded<std.Result<(Vec<f32>, Vec<BitReader>), DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<(Vec<f32>, Vec<BitReader>), DecodeError> {
                     let i = from + k
                     let readers: Vec<BitReader> = []
@@ -541,13 +540,24 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
                         .Err(e) => fail e,
                         .Ok((px, readers)) => {
                             if px.len() > 0 { put_group(px, frame.thinned, i % across * GROUP, i / across * GROUP - top, mut sheet) }
-                            // Transparency follows.
-                            for n in 0..readers.len() { sections[if one { 0 } else { 2 + dc_groups + groups * n + i }] = readers[n].clone() }
+                            for n in 0..readers.len() {
+                                let place = if one { 0 } else { 2 + dc_groups + groups * n + i }
+                                // Only the unread alpha suffix needs to survive the color pass.
+                                if aim != .Bands {
+                                    sections[place] = readers[n].clone()
+                                } else if extra == 0 {
+                                    sections[place] = BitReader.new(b"")
+                                } else {
+                                    let bit = readers[n].position()
+                                    sections[place] = BitReader.new(readers[n].bytes[bit / 8..])
+                                    sections[place].seek(bit % 8)
+                                }
+                            }
                         },
                     }
                 }
                 from += batch
-                if aim == .Strips && from % across == 0 {
+                if strips && from % across == 0 {
                     let end = std.num.min(h, from / across * GROUP)
                     let last = end == h
                     let first = if top == 0 { 0 } else { overlap }
@@ -561,9 +571,21 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
                     }
                     let start = top / 8 * field.bw
                     smooth(limits[start..start + count_for(end - top, 8) * field.bw], frame.filters, w, end - top, mut sheet)
-                    std.tasks.par_for_chunks_mut<T>(mut rgba[(top + first) * w * 4..to * w * 4], DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
-                        draw_rows<T>(sheet, display, frame.ycc, w, first + k * DRAWN_ROWS, mut part)
-                    })
+                    if aim == .Bands {
+                        // Block rows fit the holes left by consumed groups.
+                        let row = first
+                        while row < to - top {
+                            let rows = std.num.min(8, to - top - row)
+                            let part = Vec.filled<T>(rows * w * 4, Sample.of<T>(1.0))
+                            draw_rows<T>(sheet, display, frame.ycc, w, row, mut part)
+                            bands.push(move part)
+                            row += rows
+                        }
+                    } else {
+                        std.tasks.par_for_chunks_mut<T>(mut bands[0][(top + first) * w * 4..to * w * 4], DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
+                            draw_rows<T>(sheet, display, frame.ycc, w, first + k * DRAWN_ROWS, mut part)
+                        })
+                    }
                     if !last {
                         let n = 2 * overlap * sheet.stride
                         for c in 0..3u64 { copy_samples(kept, c * n, n, mut sheet.px, c * sheet.size) }
@@ -572,7 +594,7 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
                 }
             }
         }
-        if aim == .Strips { sheet.px = []; limits = [] }
+        if strips { sheet.px = []; limits = [] }
     }
     out.sheet = move sheet
     out.limits = move limits
@@ -610,7 +632,7 @@ priv fn read_channels(frame: Frame, data: PassData, move set: Set, small: u64, p
             for result in read {
                 match result {
                     .Err(e) => fail e,
-                    .Ok(squares) => put_squares(squares, 0, mut set),
+                    .Ok(squares) => put_squares(squares, mut set),
                 }
             }
             from += batch
@@ -675,11 +697,11 @@ priv fn squares_of(set: Set, first: u64, x: u64, y: u64, side: u64, most: i32, l
 /// A part of a channel, and where it goes.
 priv struct Square { priv channel: u64, priv x: u64, priv y: u64, priv w: u64, priv h: u64, priv px: Vec<i32> }
 
-priv fn put_squares(squares: Vec<Square>, top: u64, mut set: Set) {
+priv fn put_squares(squares: Vec<Square>, mut set: Set) {
     for s in squares {
         let wide = set.channels[s.channel].w
         for row in 0..s.h {
-            for col in 0..s.w { set.channels[s.channel].px[(s.y - top + row) * wide + s.x + col] = s.px[row * s.w + col] }
+            for col in 0..s.w { set.channels[s.channel].px[(s.y + row) * wide + s.x + col] = s.px[row * s.w + col] }
         }
     }
 }

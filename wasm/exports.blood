@@ -236,6 +236,20 @@ pub fn c_open_frames(file: [u8], max_pixels: u32, mut handle: [u64], mut icc: [u
     kept.to_i32()
 }
 
+/// Keep the first picture in row order for `jxl_read_canvas`, without joining its bands.
+@export("jxl_first_bands")
+pub fn c_first_bands(reader: u64, mut handle: [u64]) -> i32 {
+    let .Some(frames) = std.hot.try_box_into_inner<jxl.Frames>(reader) else { return -2 }
+    let first = try { provide { std.tasks.PoolTasks } { frames.next_bands()? } } catch {
+        jxl.DecodeError.Malformed => return -1,
+        jxl.DecodeError.Unsupported => return -2,
+        jxl.DecodeError.TooLarge => return -3,
+    }
+    let .Some(chunks) = move first else { return -1 }
+    handle[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0 })
+    0
+}
+
 /// Consumes the reader and returns a handle to its first picture for `jxl_take_file` or `jxl_take_pixels16`.
 @export("jxl_first_frame")
 pub fn c_first_frame(reader: u64, deep: bool, mut handle: [u64]) -> i32 {
