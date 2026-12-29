@@ -397,10 +397,15 @@ priv enum Aim { Picture, Strips, Part, Blocks }
 priv struct Modular {
     priv set: Set,
     priv small: u64,
+    priv data: PassData,
+    priv steps: [f32; 3],
+}
+
+/// Readers shared by the coarse channels and the final row details of progressive alpha.
+priv struct PassData {
     priv shared: Option<Tree>,
     priv sections: Vec<BitReader>,
     priv ready: Vec<u64>,
-    priv steps: [f32; 3],
 }
 
 /// Reads a frame up to its modular passes. `stored` holds those kept for their parts, and `means` those
@@ -477,7 +482,7 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
         let n: u64 = if one { 0 } else { 1 + i }
         let (x, y) = (i % dc_across * side * 8, i / dc_across * side * 8)
         if scales is .Some(s) && !frame.means_apart { read_means(frame, s, shared, 1 + i, x / 8, y / 8, mut field, mut sections[n])? }
-        put_squares(squares_of(set, small, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[n])?, mut set)
+        put_squares(squares_of(set, small, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[n])?, 0, mut set)
         if !frame.whole { read_field(frame, shared, 1 + 2 * dc_groups + i, x / 8, y / 8, mut field, mut sections[n])? }
     }
 
@@ -571,17 +576,23 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
     }
     out.sheet = move sheet
     out.limits = move limits
-    (out, Modular { set, small, shared, sections, ready, steps })
+    (out, Modular { set, small, data: PassData { shared, sections, ready }, steps })
 }
 
-priv fn read_channels(frame: Frame, move modular: Modular, mut out: Content) -> Vec<Channel> needs { std.tasks.Tasks } fails { DecodeError } {
-    let Modular { set, small, shared, sections, ready, .. } = move modular
-    if set.channels.len() == 0 { return [] }
+priv fn pass_squares(frame: Frame, data: PassData, set: Set, small: u64, pass: u64, i: u64) -> Vec<Square> fails { DecodeError } {
+    if data.ready[i] <= pass { return [] }
     let side = frame.side
     let across = count_for(frame.width, side)
-    let groups = ready.len()
     let dc_groups = count_for(frame.width, side * 8) * count_for(frame.height, side * 8)
-    let one = sections.len() == 1
+    let n = data.ready.len() * pass + i
+    let own = data.sections[if data.sections.len() == 1 { 0 } else { 2 + dc_groups + n }].clone()
+    let p = frame.passes[pass]
+    squares_of(set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, data.shared, mut own)?
+}
+
+priv fn read_channels(frame: Frame, data: PassData, move set: Set, small: u64, passes: u64, mut out: Content) -> Vec<Channel> needs { std.tasks.Tasks } fails { DecodeError } {
+    if set.channels.len() == 0 { return [] }
+    let groups = data.ready.len()
     let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
     // Allocate together before group scratch space can fragment the heap. Missing passes leave zeros.
     // The largest alpha detail is last. Give it first use of the released strip.
@@ -589,22 +600,17 @@ priv fn read_channels(frame: Frame, move modular: Modular, mut out: Content) -> 
         let n = if frame.whole { i } else { set.channels.len() - 1 - i }
         if set.channels[n].px.len() == 0 { set.channels[n].px = Vec.filled<i32>(set.channels[n].w * set.channels[n].h, 0) }
     }
-    for pass in 0..frame.passes.len() {
-        let p = frame.passes[pass]
+    for pass in 0..passes {
         let from: u64 = 0
         while from < groups {
             let batch = std.num.min(parallel, groups - from)
             let read = std.tasks.for_n_bounded<std.Result<Vec<Square>, DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<Vec<Square>, DecodeError> {
-                let i = from + k
-                if ready[i] <= pass { return .Ok([]) }
-                let n = groups * pass + i
-                let own = sections[if one { 0 } else { 2 + dc_groups + n }].clone()
-                try { .Ok(squares_of(set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, shared, mut own)?) } catch { e => .Err(e) }
+                try { .Ok(pass_squares(frame, data, set, small, pass, from + k)?) } catch { e => .Err(e) }
             })
             for result in read {
                 match result {
                     .Err(e) => fail e,
-                    .Ok(squares) => put_squares(squares, mut set),
+                    .Ok(squares) => put_squares(squares, 0, mut set),
                 }
             }
             from += batch
@@ -615,14 +621,16 @@ priv fn read_channels(frame: Frame, move modular: Modular, mut out: Content) -> 
         let halved = for change in set.changes {
             if change is .Halve(_) { break true }
         } else { false }
-        for i in 0..groups { if ready[i] == 0 && !halved { out.gaps.push((i % across * side, i / across * side)) } }
+        let side = frame.side
+        let across = count_for(frame.width, side)
+        for i in 0..groups { if data.ready[i] == 0 && !halved { out.gaps.push((i % across * side, i / across * side)) } }
     }
     undo_changes(move set)?
 }
 
 priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut out: Content) needs { std.tasks.Tasks } fails { DecodeError } {
-    let steps = modular.steps
-    let channels = read_channels(frame, move modular, mut out)?
+    let Modular { set, small, data, steps } = move modular
+    let channels = read_channels(frame, data, move set, small, frame.passes.len(), mut out)?
     if frame.whole {
         out.sheet = sheet_of(header, frame, channels, steps)
         out.limits = Vec.filled<f32>(out.sheet.size / 64, -1.1715729 / frame.filters.sigma)
@@ -667,11 +675,11 @@ priv fn squares_of(set: Set, first: u64, x: u64, y: u64, side: u64, most: i32, l
 /// A part of a channel, and where it goes.
 priv struct Square { priv channel: u64, priv x: u64, priv y: u64, priv w: u64, priv h: u64, priv px: Vec<i32> }
 
-priv fn put_squares(squares: Vec<Square>, mut set: Set) {
+priv fn put_squares(squares: Vec<Square>, top: u64, mut set: Set) {
     for s in squares {
         let wide = set.channels[s.channel].w
         for row in 0..s.h {
-            for col in 0..s.w { set.channels[s.channel].px[(s.y + row) * wide + s.x + col] = s.px[row * s.w + col] }
+            for col in 0..s.w { set.channels[s.channel].px[(s.y - top + row) * wide + s.x + col] = s.px[row * s.w + col] }
         }
     }
 }

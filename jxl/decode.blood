@@ -419,15 +419,7 @@ priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
     }
     if later is .Some(modular) {
         if header.extras.len() == 1 && frame.extras_larger[0] == 1 {
-            // Leave the last pair of progressive alpha transforms for the output rows.
-            let changes = modular.set.changes
-            if changes.len() > 0 && changes[0] is .Halve(steps) && steps.len() >= 2
-                && !steps[0].width && steps[1].width && steps[0].beside && steps[1].beside
-                && steps[0].from == 0 && steps[1].from == 0 && steps[0].count == 1 && steps[1].count == 1 {
-                modular.set.changes[0] = .Halve(steps[2..].to_vec())
-            }
-            let channels = read_channels(frame, move modular, mut content)?
-            draw_alpha<T>(channels, header.extras[0].depth, w, h, mut rgba)
+            draw_alpha<T>(move modular, frame, header.extras[0].depth, mut content, mut rgba)?
             return
         }
         read_modular(header, frame, move modular, mut content)?
@@ -443,7 +435,27 @@ priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
 
 /// A single full-size alpha channel, either plain or still halved vertically and horizontally.
 /// The previous odd row is needed at its original precision to predict the next pair.
-priv fn draw_alpha<T: Sample + Copy>(channels: Vec<Channel>, depth: Depth, w: u64, h: u64, mut rgba: [T]) {
+priv fn draw_alpha<T: Sample + Copy>(move modular: Modular, frame: Frame, depth: Depth, mut content: Content, mut rgba: [T]) needs { std.tasks.Tasks } fails { DecodeError } {
+    let (w, h) = frame.shown
+    let Modular { set, small, data, .. } = move modular
+    let detail = Set { channels: [], palettes: 0, bits: set.bits, changes: [], tuning: USUAL_TUNING }
+    let passes = frame.passes.len()
+    // Leave the last pair of progressive alpha transforms for the output rows.
+    if set.changes.len() > 0 && set.changes[0] is .Halve(steps) && steps.len() >= 2
+        && !steps[0].width && steps[1].width && steps[0].beside && steps[1].beside
+        && steps[0].from == 0 && steps[1].from == 0 && steps[0].count == 1 && steps[1].count == 1 {
+        // When only the first channel was split further, the final pass can contain just
+        // the vertical differences. Keep their reader instead of a half-image of i32s.
+        let separate = set.changes.len() == 1 && small < set.channels.len() && frame.passes[passes - 1].most == 0
+        for step in steps { if step.from != 0 || step.count != 1 || !step.beside { separate = false } }
+        set.changes[0] = .Halve(steps[2..].to_vec())
+        if separate {
+            passes -= 1
+            let last = set.channels.len() - 1
+            detail.channels.push(take_channel(mut set, last)?)
+        }
+    }
+    let channels = read_channels(frame, data, move set, small, passes, mut content)?
     let values = Vec.filled<f32>(2 * w, 0.0)
     let half = channels[0]
     if channels.len() == 1 {
@@ -454,22 +466,34 @@ priv fn draw_alpha<T: Sample + Copy>(channels: Vec<Channel>, depth: Depth, w: u6
         return
     }
     let cols = channels[1]
-    let rows = channels[2]
+    let streamed = detail.channels.len() > 0
+    let across = count_for(w, frame.side)
+    let band = frame.side / 2
     let pair = Vec.filled<i32>(2 * w, 0)
     let next = Vec.filled<i32>(w, 0)
     widen(half.px, cols.px, half.w, cols.w, 1, w, mut next)
     for y in 0..half.h {
         for x in 0..w { pair[x] = next[x] }
         if y + 1 < half.h { widen(half.px[(y + 1) * half.w..], cols.px[(y + 1) * cols.w..], half.w, cols.w, 1, w, mut next) }
-        if y < rows.h {
+        if y < h / 2 {
+            if streamed && y % band == 0 {
+                let first = y / band * across
+                // Missing groups in a partial file contribute zero differences.
+                detail.channels[0].px = Vec.filled<i32>(w * std.num.min(band, h / 2 - y), 0)
+                for i in first..first + across {
+                    let squares = pass_squares(frame, data, detail, 0, passes, i)?
+                    put_squares(squares, y, mut detail)
+                }
+            }
+            let rest = if streamed { detail.channels[0].px[y % band * w..] } else { channels[2].px[y * w..] }
             for x in 0..w {
                 let before = if y == 0 { pair[x] } else { pair[w + x] }
-                let (a, b) = unhalve(before.to_i64(), pair[x].to_i64(), next[x].to_i64(), rows.px[y * w + x])
+                let (a, b) = unhalve(before.to_i64(), pair[x].to_i64(), next[x].to_i64(), rest[x])
                 pair[x] = a
                 pair[w + x] = b
             }
         }
-        let n = if y < rows.h { 2 * w } else { w }
+        let n = if y < h / 2 { 2 * w } else { w }
         to_fractions(pair, 0, n, depth, mut values, 0)
         for i in 0..n { rgba[(2 * y * w + i) * 4 + 3] = Sample.of<T>(values[i]) }
     }

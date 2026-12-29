@@ -92,7 +92,7 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
   state = saved;
   checkCanvas("random RGBA", 56, 48);
   // Almost lossless fills both coefficient passes and keeps a much larger file live during decode.
-  checkCanvas("quality-99 random RGBA", 79, 56, 99);
+  checkCanvas("quality-99 random RGBA", 79, 48, 99);
 
   // The JS canvas alone takes another 31.64 MiB at 4K.
   const gradient = new Uint8ClampedArray(3840 * 2160 * 4);
@@ -103,7 +103,7 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
     gradient[i + 2] = (x + y) & 255;
     gradient[i + 3] = (x + 3 * y) & 255;
   }
-  checkCanvas("4K transparent", 79, 79, 90, gradient, 3840);
+  checkCanvas("4K transparent", 79, 66, 90, gradient, 3840);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));

@@ -298,6 +298,28 @@ pub fn c_take_pixels16(handle: u64, mut out: [u16]) -> i32 {
     std.slice.copy_from<u16>(mut out, pixels).to_i32()
 }
 
+/// Copy samples through a small reusable window. The final window consumes the handle.
+priv fn read_pixels<T: Copy + std.Storable>(handle: u64, start: u64, mut out: [T]) -> i32 {
+    let .Some(pixels) = std.hot.try_box_take<Vec<T>>(handle) else { return -2 }
+    let end = start + out.len()
+    let size = pixels.len()
+    if end <= size { let _ = std.slice.copy_from<T>(mut out, pixels[start..end]) }
+    if std.hot.try_box_put<Vec<T>>(handle, move pixels) is .Some(_) { return -2 }
+    if end > size { return -2 }
+    if end == size && !std.hot.try_box_drop<Vec<T>>(handle) { return -2 }
+    0
+}
+
+@export("jxl_read_pixels")
+pub fn c_read_pixels(handle: u64, start: u32, mut out: [u8]) -> i32 {
+    read_pixels<u8>(handle, start.to_u64(), mut out)
+}
+
+@export("jxl_read_pixels16")
+pub fn c_read_pixels16(handle: u64, start: u32, mut out: [u16]) -> i32 {
+    read_pixels<u16>(handle, start.to_u64(), mut out)
+}
+
 /// `jxl.count_frames` for JavaScript, or a number below 0 as `jxl_probe` returns.
 @export("jxl_count_frames")
 pub fn c_count_frames(file: [u8], max_pixels: u32) -> i32 {

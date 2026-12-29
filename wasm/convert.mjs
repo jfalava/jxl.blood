@@ -253,13 +253,19 @@ export function probe(module, file) {
   return { width, height, animated, sourceBits };
 }
 
-/** Allocate the destination only after decoding has freed the working planes. */
+/** Copy through one window rather than allocating a second full image in WebAssembly. */
 function takePixels(wasm, alloc, slot, size, Samples) {
   const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
-  const output = alloc(size * Samples.BYTES_PER_ELEMENT);
-  const take = Samples === Uint16Array ? wasm.jxl_take_pixels16 : wasm.jxl_take_file;
-  checked(take(handle, output, size), DECODE_FAILURES);
-  return new Samples(wasm.memory.buffer, output, size).slice();
+  const chunk = Math.min(size, 65536);
+  const output = alloc(chunk * Samples.BYTES_PER_ELEMENT);
+  const read = Samples === Uint16Array ? wasm.jxl_read_pixels16 : wasm.jxl_read_pixels;
+  const rgba = new Samples(size);
+  for (let start = 0; start < size; start += chunk) {
+    const count = Math.min(chunk, size - start);
+    checked(read(handle, start, output, count), DECODE_FAILURES);
+    rgba.set(new Samples(wasm.memory.buffer, output, count), start);
+  }
+  return rgba;
 }
 
 /**
