@@ -617,25 +617,27 @@ pub fn Strips.next(mut s: Strips, header: Header, frame: Frame, stored: Vec<Cont
     (first, to - top - first)
 }
 
-priv fn pass_squares(frame: Frame, data: PassData, set: Set, small: u64, pass: u64, i: u64) -> Vec<Square> fails { DecodeError } {
+/// Reads what a pass has of the group `i`, from the section that `r` starts with.
+priv fn pass_squares(frame: Frame, data: PassData, set: Set, small: u64, pass: u64, i: u64, mut r: BitReader) -> Vec<Square> fails { DecodeError } {
     if data.ready[i] <= pass { return [] }
     let side = frame.side
     let across = count_for(frame.width, side)
     let dc_groups = count_for(frame.width, side * 8) * count_for(frame.height, side * 8)
     let n = data.ready.len() * pass + i
-    let own = data.sections[if data.sections.len() == 1 { 0 } else { 2 + dc_groups + n }].clone()
     let p = frame.passes[pass]
-    squares_of(set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, data.shared, mut own)?
+    squares_of(set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, data.shared, mut r)?
 }
 
 /// Reads what a pass has of `count` groups, from the one with the number `first` on. The channels start with the rows `tops`.
 priv fn read_squares(frame: Frame, data: PassData, small: u64, pass: u64, first: u64, count: u64, tops: Vec<u64>, mut set: Set) needs { std.tasks.Tasks } fails { DecodeError } {
+    let before = data.sections.len() - data.ready.len() * (frame.passes.len() - pass)
     let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
     let from = first
     while from < first + count {
         let batch = std.num.min(parallel, first + count - from)
         let read = std.tasks.for_n_bounded<std.Result<Vec<Square>, DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<Vec<Square>, DecodeError> {
-            try { .Ok(pass_squares(frame, data, set, small, pass, from + k)?) } catch { e => .Err(e) }
+            let own = data.sections[before + from + k].clone()
+            try { .Ok(pass_squares(frame, data, set, small, pass, from + k, mut own)?) } catch { e => .Err(e) }
         })
         for result in read {
             match result {

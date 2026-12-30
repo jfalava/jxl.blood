@@ -449,8 +449,7 @@ priv fn Drawing.next<T: Sample + Copy + std.Storable>(mut d: Drawing, header: He
         .Nothing => {},
         .Groups(first) => {
             let band = Vec.filled<T>(std.num.min(side, h - first / across * side) * w * 4, Sample.of<T>(1.0))
-            draw_exact<T>(header, d.frame, first, across, mut d.modular, mut band)?
-            out.push(move band)
+            out.push(draw_exact<T>(header, d.frame, first, across, mut d.modular, move band)?)
             if first + across < groups { d.left = .Groups(first + across) }
         },
         .Strips(s) => {
@@ -478,7 +477,7 @@ priv fn Drawing.all<T: Sample + Copy + std.Storable>(mut d: Drawing, header: Hea
     let rgba = Vec.filled<T>(w * d.frame.height * 4, Sample.of<T>(1.0))
     match std.mem.replace<Left>(mut d.left, .Nothing) {
         .Nothing => {},
-        .Groups(_) => draw_exact<T>(header, d.frame, 0, groups, mut d.modular, mut rgba)?,
+        .Groups(_) => { rgba = draw_exact<T>(header, d.frame, 0, groups, mut d.modular, move rgba)? },
         .Strips(s) => {
             let at: u64 = 0
             while s.from < groups {
@@ -512,40 +511,57 @@ priv fn stays_in_place(change: Change) -> bool {
     }
 }
 
+/// What threads share while they draw groups of exact pixels.
+priv struct Shared<T> {
+    priv rgba: Vec<T>,
+    priv sections: Vec<BitReader>,
+    /// The first group that couldn't be drawn, and why.
+    priv failed: Option<(u64, DecodeError)>,
+}
+
 /// Draws `count` groups of exact pixels, from the one with the number `first` on, and lets go of their sections. `rgba`
-/// starts with their first row.
-priv fn draw_exact<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, first: u64, count: u64, mut modular: Modular, mut rgba: [T]) needs { std.tasks.Tasks } fails { DecodeError } {
-    let (w, side) = (frame.width, frame.side)
+/// starts with their first row. Each group goes to its place as soon as it is done. They take very different times, so
+/// threads would wait at the end of each batch of them, and finished ones would take room until then.
+priv fn draw_exact<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, first: u64, count: u64, mut modular: Modular, move rgba: Vec<T>) -> Vec<T> needs { std.tasks.Tasks } fails { DecodeError } {
+    let (w, side, passes) = (frame.width, frame.side, frame.passes.len())
     let (across, groups) = (count_for(w, side), modular.data.ready.len())
-    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
-    let from = first
-    while from < first + count {
-        let batch = std.num.min(parallel, first + count - from)
-        let drawn = std.tasks.for_n_bounded<std.Result<Vec<T>, DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<Vec<T>, DecodeError> {
-            try { .Ok(exact_group<T>(header, frame, modular, from + k)?) } catch { e => .Err(e) }
-        })
-        for k in 0..batch {
-            match drawn[k] {
-                .Err(e) => fail e,
+    let sections = std.mem.replace<Vec<BitReader>>(mut modular.data.sections, [])
+    let shared = std.sync.Mutex.new(Shared<T> { rgba: move rgba, sections: move sections, failed: .None })
+    let _ = std.tasks.for_n_bounded<()>(count, std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH), |k| -> () {
+        let i = first + k
+        let own: Vec<BitReader> = []
+        // Those before a failed group still get drawn, so that with any number of threads the same one tells what is wrong.
+        let needless = shared.with { mut s =>
+            for pass in 0..passes {
+                let at = s.sections.len() - groups * (passes - pass) + i
+                own.push(std.mem.replace<BitReader>(mut s.sections[at], BitReader.new(b"")))
+            }
+            s.failed is .Some((other, _)) && other < i
+        }
+        if needless { return }
+        let drawn: std.Result<Vec<T>, DecodeError> = try { .Ok(exact_group<T>(header, frame, modular, move own, i)?) } catch { e => .Err(e) }
+        shared.with { mut s =>
+            match drawn {
+                .Err(e) => { if !(s.failed is .Some((other, _)) && other < i) { s.failed = .Some((i, e)) } },
                 .Ok(px) => {
-                    let (x, y) = ((from + k) % across * side, ((from + k) / across - first / across) * side)
+                    let (x, y) = (i % across * side, (i / across - first / across) * side)
                     let n = std.num.min(side, w - x) * 4
                     for row in 0..px.len() / n {
                         let to = ((y + row) * w + x) * 4
-                        let _ = std.slice.copy_from<T>(mut rgba[to..to + n], px[row * n..(row + 1) * n])
+                        let _ = std.slice.copy_from<T>(mut s.rgba[to..to + n], px[row * n..(row + 1) * n])
                     }
                 },
             }
-            for pass in 0..frame.passes.len() {
-                modular.data.sections[modular.data.sections.len() - groups * (frame.passes.len() - pass) + from + k] = BitReader.new(b"")
-            }
         }
-        from += batch
-    }
+    })
+    let Shared { rgba, sections, failed } = std.sync.Mutex.into_inner(move shared)
+    if failed is .Some((_, e)) { fail e }
+    modular.data.sections = move sections
+    rgba
 }
 
-/// The samples of one group of exact pixels.
-priv fn exact_group<T: Sample + Copy>(header: Header, frame: Frame, modular: Modular, i: u64) -> Vec<T> fails { DecodeError } {
+/// The samples of one group of exact pixels, from its section in each pass.
+priv fn exact_group<T: Sample + Copy>(header: Header, frame: Frame, modular: Modular, move sections: Vec<BitReader>, i: u64) -> Vec<T> fails { DecodeError } {
     let across = count_for(frame.width, frame.side)
     let w = std.num.min(frame.side, frame.width - i % across * frame.side)
     let h = std.num.min(frame.side, frame.height - i / across * frame.side)
@@ -556,8 +572,9 @@ priv fn exact_group<T: Sample + Copy>(header: Header, frame: Frame, modular: Mod
         own.channels.push(if n < modular.small { set.channels[n].clone() } else { Channel { w, h, across: 0, down: 0, px: [] } })
     }
     for pass in 0..frame.passes.len() {
-        for s in move pass_squares(frame, data, set, modular.small, pass, i)? { own.channels[s.channel].px = move s.px }
+        for s in move pass_squares(frame, data, set, modular.small, pass, i, mut sections[pass])? { own.channels[s.channel].px = move s.px }
     }
+    sections = []
     // Those of a file that isn't all there.
     for c in mut own.channels { if c.px.len() == 0 { c.px = Vec.filled<i32>(c.w * c.h, 0) } }
     let channels = undo_changes(move own)?
