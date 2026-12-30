@@ -80,7 +80,9 @@ priv fn gif_movie(file: [u8]) -> Option<Movie> {
         if file[at] != 0x2c { break }
         let (x, y) = (number(file, at + 1, 2, false).to_u64(), number(file, at + 3, 2, false).to_u64())
         at = after_blocks(file, at + 11 + palette_size(file[at + 9])) ?? break
-        let still = b"GIF89a".to_vec()
+        // Growing it could leave as much again unused, for every frame.
+        let still = Vec.with_capacity<u8>(6 + 7 + palette.len() + control.len() + 5 + at - (start + 5) + 1)
+        still.append_copy(b"GIF89a")
         still.append_copy(file[start + 5..start + 9].to_vec())
         still.append_copy(file[10..13].to_vec())
         still.append_copy(palette.to_vec())
@@ -151,7 +153,9 @@ priv fn png_movie(file: [u8]) -> Option<Movie> fails { image.Error } {
                 let (scene_w, scene_h) = (number(about, 4, 4, true), number(about, 8, 4, true))
                 let (x, y) = (number(about, 12, 4, true).to_u64(), number(about, 16, 4, true).to_u64())
                 if x + scene_w.to_u64() > w.to_u64() || y + scene_h.to_u64() > h.to_u64() { fail .Malformed }
-                let still = file[..8].to_vec()
+                // The signature, IHDR, the shared chunks, IDAT and IEND.
+                let still = Vec.with_capacity<u8>(8 + 25 + shared.len() + 12 + packed.len() + 12)
+                still.append_copy(file[..8].to_vec())
                 let start: Vec<u8> = []
                 push_u32(scene_w, mut start)
                 push_u32(scene_h, mut start)
