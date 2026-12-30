@@ -8,9 +8,10 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
-import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, encode, encodeFrames, encodeJpeg, encodeTile, encodeTiles, probe } from "./convert.mjs";
+import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, decodeRows, encode, encodeFrames, encodeJpeg, encodeTile, encodeTiles, probe } from "./convert.mjs";
 
 // Around the edges of a block (8), chroma tile (64), group (256) and DC group (2048). Lossless files
 // have groups of 1024 and DC groups of 8192.
@@ -180,12 +181,24 @@ function deepProblem(file, { w, h, channels }, rgba) {
   return problem ?? (!same && "not what the module made");
 }
 
+/** What `decode` returns, from the rows of `decodeRows`. */
+function joinRows(file, options) {
+  const { rows, ...about } = decodeRows(module, file, options);
+  const parts = Array.from(rows, (part) => {
+    if (part.length === 0 || part.length % (about.width * 4) !== 0) throw new Error("not whole rows");
+    return Buffer.from(part);
+  });
+  return { ...about, rgba: new Uint8ClampedArray(Buffer.concat(parts)) };
+}
+
 /** Checks this repository's decoder on a file. It may be 1 off, because `djxl` dithers lossy pixels. */
 function checkDecoder(name, file, source, decoded, most = 1) {
   if (!decoded) return;
   // The module has to agree with the command-line tool, whose PNG files have 16 bits if the source had
   // more than 8.
-  const { width, height, rgba, sourceBits } = decodeInWasm(module, file);
+  const shown = decodeInWasm(module, file);
+  const { width, height, rgba, sourceBits } = shown;
+  check(`${name}, decoded by rows`, !isDeepStrictEqual(joinRows(file), shown) && "not what decode returns");
   if (sourceBits > 8) {
     let most8 = 0;
     rgba.forEach((v, i) => {
@@ -435,6 +448,14 @@ for (const [quality, w, h, texture] of [[100, 300, 170, 0], [80, 300, 170, 0], [
     const back = decodeInWasm(module, encoded).rgba;
     check("alpha across odd canvas bands", rgba.some((v, i) => i % 4 === 3 && back[i] !== v) && "alpha changed");
   }
+}
+// Each step frees the rows of the one before, so that they never add up. Whoever wants to keep some can transfer them.
+{
+  const file = encode(module, new Uint8Array(picture(530, 1030, { texture: 24, clear: true }).pixels), 530, 1030);
+  const left = [...decodeRows(module, file).rows].filter(({ length }) => length > 0).length;
+  check("rows that were left", left > 0 && `${left} arrays still hold some`);
+  const kept = Array.from(decodeRows(module, file).rows, (part) => Buffer.from(part.buffer.transfer()));
+  check("rows that were transferred", !Buffer.concat(kept).equals(Buffer.from(decodeInWasm(module, file).rgba)) && "not what decode returns");
 }
 // A function that returns rows makes the same file as all pixels at once, and only pictures that need it are read as a
 // whole: those with few colors, and pages that are mostly flat.
@@ -1403,13 +1424,15 @@ for (const [name, w, h, base64] of [
     ["too many pixels", good, { maxPixels: 64 * 48 - 1 }, /maxPixels/],
   ];
   for (const [name, file, options, reason] of cases) {
-    let message = "decoded";
-    try {
-      decodeInWasm(module, file, options);
-    } catch (error) {
-      message = error.message;
+    for (const [way, run] of [["in wasm", () => decodeInWasm(module, file, options)], ["by rows", () => joinRows(file, options)]]) {
+      let message = "decoded";
+      try {
+        run();
+      } catch (error) {
+        message = error.message;
+      }
+      check(`${name} ${way}`, !reason.test(message) && message);
     }
-    check(`${name} in wasm`, !reason.test(message) && message);
   }
 }
 

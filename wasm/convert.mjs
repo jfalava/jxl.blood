@@ -352,15 +352,9 @@ function takePixels(wasm, alloc, slot, size, Samples) {
  * @returns {{ width: number, height: number, rgba: B extends 16 ? Uint16Array<ArrayBuffer> : Uint8ClampedArray<ArrayBuffer>, icc: Uint8Array<ArrayBuffer>, animated: boolean, sourceBits: number }}
  */
 export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {
-  maxPixels = limited(maxPixels);
-  const { wasm, alloc, input } = start(module, file);
-  const { width, height, profile, profileSize, animated, sourceBits } = measure(wasm, alloc, input, file.length, maxPixels);
   const Samples = samplesOf(bits);
-  const slot = alloc(8);
-  const kept = checked(wasm.jxl_open_frames(input, file.length, maxPixels, slot, 1, profile, profileSize), DECODE_FAILURES);
-  wasm.blood_free(input, file.length);
-  const reader = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
-  const size = width * height * 4;
+  const { wasm, alloc, slot, reader, about } = open(module, file, maxPixels);
+  const size = about.width * about.height * 4;
   let rgba;
   if (bits === 16) {
     checked(wasm.jxl_first_frame(reader, true, slot, 1), DECODE_FAILURES);
@@ -370,14 +364,57 @@ export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } 
     const capacity = Math.min(size, 65536);
     rgba = readCanvas(wasm, slot, alloc(capacity), capacity, new Uint8ClampedArray(size), DECODE_FAILURES);
   }
-  return {
-    width,
-    height,
-    rgba,
-    icc: new Uint8Array(wasm.memory.buffer, profile, kept).slice(),
-    animated,
-    sourceBits,
-  };
+  return { ...about, rgba };
+}
+
+/** Reads all before the first picture. The module has its own copy of `file` by then. */
+function open(module, file, maxPixels) {
+  maxPixels = limited(maxPixels);
+  const { wasm, alloc, input } = start(module, file);
+  const { width, height, profile, profileSize, animated, sourceBits } = measure(wasm, alloc, input, file.length, maxPixels);
+  const slot = alloc(8);
+  const kept = checked(wasm.jxl_open_frames(input, file.length, maxPixels, slot, 1, profile, profileSize), DECODE_FAILURES);
+  wasm.blood_free(input, file.length);
+  const reader = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
+  const icc = new Uint8Array(wasm.memory.buffer, profile, kept).slice();
+  return { wasm, alloc, slot, reader, about: { width, height, icc, animated, sourceBits } };
+}
+
+/**
+ * Decodes a JPEG XL file a few rows at a time, so that the pixels don't have to be in memory all at once. The few kinds
+ * of files that can't be decoded by rows still take as much in the module as with `decode`. Of an animation, this is
+ * the first frame.
+ *
+ * `rows` goes through the picture once, from top to bottom. Each step gives one or more whole rows, with 8 bits per
+ * sample and colors as for `decode`. The next step empties that array, as waiting for the garbage collector can take
+ * nearly as much memory as all pixels. To keep one, copy it or transfer its buffer.
+ *
+ * The file is decoded as you go. So you can stop early, and a damaged one can throw after some rows.
+ *
+ * @param {WebAssembly.Module} module
+ * @param {Uint8Array} file Not needed anymore once this returns.
+ * @param {{ maxPixels?: number }} [options] As for `decode`.
+ * @returns {{ width: number, height: number, rows: Generator<Uint8ClampedArray<ArrayBuffer>, void, void>, icc: Uint8Array<ArrayBuffer>, animated: boolean, sourceBits: number }}
+ */
+export function decodeRows(module, file, { maxPixels = 64 * 1024 * 1024 } = {}) {
+  const { wasm, alloc, slot, reader, about } = open(module, file, maxPixels);
+  checked(wasm.jxl_first_bands(reader, slot, 1), DECODE_FAILURES);
+  return { ...about, rows: rowsOf(wasm, alloc, slot, about.width * 4, about.height) };
+}
+
+/** The rows of the picture that `slot` has the handle to, in as many as fit a small window. */
+function* rowsOf(wasm, alloc, slot, stride, height) {
+  const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
+  const most = Math.max(1, Math.floor(65536 / stride));
+  const window = alloc(most * stride);
+  for (let y = 0; y < height; y += most) {
+    const size = Math.min(most, height - y) * stride;
+    checked(wasm.jxl_read_canvas(handle, window, size), DECODE_FAILURES);
+    const rgba = new Uint8ClampedArray(wasm.memory.buffer, window, size).slice();
+    yield rgba;
+    // Frees it at once. Engines without `transfer` have no `detached` either.
+    if (rgba.buffer.detached === false) rgba.buffer.transfer(0);
+  }
 }
 
 /**

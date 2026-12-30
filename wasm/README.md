@@ -75,20 +75,54 @@ This is the most WebAssembly memory that a call took at quality 90, in MiB:
 `convert` took 19 MiB for a JPEG photo of 2400x1600, and 39 MiB for one of 3840x2160.
 
 JavaScript needs memory as well. All pixels of a 2400x1600 picture take 15 MiB at 8 bits per sample, and those of a
-4096x4096 one take 64 MiB. `decode` always returns them all. `encode` only needs 264 rows at a time if you pass it a
-function, which is 4 MiB at a width of 4096. Then even the 4096x4096 drawing takes 105 MiB in all.
+4096x4096 one take 64 MiB. `decode` returns them all, and [`decodeRows`](#decoding-by-rows) a few rows at a time.
+`encode` only needs 264 rows at a time if you pass it a function, which is 4 MiB at a width of 4096. Then even the
+4096x4096 drawing takes 105 MiB in all.
 
 For an isolate, that means:
 
-- Photos, pages of text and drawings of 4096x4096 fit both ways, and so do photos with transparency. Decoding takes up
-  to 98 MiB with the pixels.
+- Photos, pages of text and drawings of 4096x4096 fit both ways, and so do photos with transparency. `decode` takes up
+  to 98 MiB with the pixels, and `decodeRows` about a third of that.
+- Large lossless photos need `decodeRows`. A detailed one of 4096x3584 took 81 MiB with its file, and 135 MiB with
+  `decode`.
 - Some files from other encoders have to be in memory whole to be decoded: lossless ones that load progressively, lossy
   ones that `cjxl -m 1` makes, and those with film grain, premultiplied transparency or fewer pixels than they show.
-  They take up to 50 bytes per pixel with the result, so set `maxPixels` to 2 million for files you don't know.
+  They take up to 50 bytes per pixel with the result, and hardly less by rows, so set `maxPixels` to 2 million for files
+  you don't know.
 - With `bits` 16, `decode` takes 18 to 50 bytes per pixel with the result.
 - Encoding needs all pixels at once in WebAssembly for 16 bits per sample, for quality 100, for pictures with up to
   4,096 colors, and for those that are at least a sixth flat.
 - Layers and animations take more.
+
+## Decoding by rows
+
+`decodeRows` returns the same as `decode`, but with `rows` in place of `rgba`. They go through the picture once, from
+top to bottom, and are only decoded when you ask for them:
+
+```js
+import { decodeRows } from "@jfalava/jxl";
+
+const { width, rows } = decodeRows(module, file);
+let y = 0;
+for (const rgba of rows) {
+  context.putImageData(new ImageData(rgba, width), 0, y);
+  y += rgba.length / (width * 4);
+}
+```
+
+Each step gives one or more whole rows, with 8 bits per sample, and empties the array of the step before. To keep one,
+copy it with `slice()`. You can stop early, and a damaged file can throw after some rows. `encode` reads a picture
+several times, so it can't take `rows` directly.
+
+This is how much memory `workerd`, which runs Workers, took to decode a photo of 4096x3584, on top of the file:
+
+| Photo | `decode` | `decodeRows` |
+| --- | ---: | ---: |
+| Quality 90 | 94 MiB | 44 MiB |
+| Quality 90, with transparency | 102 MiB | 49 MiB |
+| Lossless, in a file of 15 MiB | 120 MiB | 66 MiB |
+
+Both take the same time. Smaller pictures gain less: a 2268x1512 photo at quality 90 took 40 and 30 MiB.
 
 ## Lossless files in several workers
 
@@ -147,6 +181,7 @@ const send = (worker) => async (tile) => {
 | `probe` | The size of a JPEG XL picture, from the first bytes of a file |
 | `decode` | JPEG XL to pixels |
 | `decodePart` | The same for a file that is still loading |
+| `decodeRows` | JPEG XL to pixels, a few rows at a time |
 | `decodeFrames` | All frames of an animation |
 | `encodeJpeg`, `decodeJpeg` | Repacks a JPEG file about a fifth smaller, and restores it byte for byte |
 

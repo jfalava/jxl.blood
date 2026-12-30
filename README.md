@@ -78,6 +78,9 @@ const { rgba, width, height } = decode(module, new Uint8Array(await (await fetch
 context.putImageData(new ImageData(rgba, width, height), 0, 0);
 ```
 
+`decodeRows` returns a few rows at a time instead of all pixels. That takes about half as much memory for large photos.
+[The npm package's README](wasm/README.md#decoding-by-rows) shows how.
+
 `decodePart` shows what there is of a file that is still loading, or `null` if that isn't enough. The whole
 picture is there early, blurred at first.
 
