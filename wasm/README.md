@@ -66,11 +66,11 @@ This is the most WebAssembly memory that a call took at quality 90, in MiB:
 
 | Picture | `encode`, 2400x1600 | `decode`, 2400x1600 | `encode`, 4096x4096 | `decode`, 4096x4096 |
 | --- | ---: | ---: | ---: | ---: |
-| Photo | 7 | 28 | 15 | 85 |
-| Photo with transparency | 11 | 31 | 21 | 108 |
-| Photo above a blank half | 23 | 28 | 87 | 85 |
-| Page of text | 51 | 90 | 104 | **272** |
-| Drawing with few colors | 52 | 89 | 101 | **386** |
+| Photo | 7 | 15 | 15 | 26 |
+| Photo with transparency | 11 | 31 | 21 | **108** |
+| Photo above a blank half | 23 | 14 | 87 | 26 |
+| Page of text | 51 | 27 | 104 | 33 |
+| Drawing with few colors | 52 | 27 | 101 | 33 |
 
 `convert` took 19 MiB for a JPEG photo of 2400x1600, and 39 MiB for one of 3840x2160.
 
@@ -80,9 +80,12 @@ function, which is 4 MiB at a width of 4096. Then even the 4096x4096 drawing tak
 
 For an isolate, that means:
 
-- Photos of 3840x2160 fit both ways. Decoding one takes 83 MiB with its pixels, or 87 MiB with transparency.
-- Drawings, pages of text and files of quality 100 need up to 25 bytes per pixel to decode, and 4 more for the result.
-  So don't decode more than about 4 megapixels, unless you know that a file is a photo. `maxPixels` refuses larger ones.
+- Photos, pages of text and drawings of 4096x4096 fit both ways. Decoding such a drawing takes 97 MiB with its pixels.
+- Photos with transparency fit up to 3840x2160, where decoding takes 87 MiB with the pixels.
+- Some files from other encoders have to be in memory whole to be decoded: lossless ones that load progressively, lossy
+  ones that `cjxl -m 1` makes, and those with film grain, premultiplied transparency or fewer pixels than they show.
+  They take up to 50 bytes per pixel with the result, so set `maxPixels` to 2 million for files you don't know.
+- With `bits` 16, `decode` takes 18 to 50 bytes per pixel with the result.
 - Encoding needs all pixels at once in WebAssembly for 16 bits per sample, for quality 100, for pictures with up to
   4,096 colors, and for those that are at least a sixth flat.
 - Layers and animations take more.

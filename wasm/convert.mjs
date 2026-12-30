@@ -347,8 +347,8 @@ function takePixels(wasm, alloc, slot, size, Samples) {
  * @template {8 | 16} [B=8]
  * @param {WebAssembly.Module} module
  * @param {Uint8Array} file
- * @param {{ maxPixels?: number, bits?: B }} [options] Decoding takes 20 to 40 bytes of memory per
- *   pixel, and up to about 100 if the file has layers or is an animation.
+ * @param {{ maxPixels?: number, bits?: B }} [options] With 8 bits, decoding mostly takes 6 to 15 bytes of memory per
+ *   pixel. Files that can't be decoded by rows take up to 50, and those with layers or an animation up to about 100.
  * @returns {{ width: number, height: number, rgba: B extends 16 ? Uint16Array<ArrayBuffer> : Uint8ClampedArray<ArrayBuffer>, icc: Uint8Array<ArrayBuffer>, animated: boolean, sourceBits: number }}
  */
 export function decode(module, file, { maxPixels = 64 * 1024 * 1024, bits = 8 } = {}) {

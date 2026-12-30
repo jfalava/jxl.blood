@@ -66,7 +66,8 @@ pub fn c_open_canvas(width: u32, height: u32, quality: f32, mut handle: [u64]) -
     provide { std.tasks.PoolTasks } { keep_canvas(move c, mut handle) }
 }
 
-priv struct CanvasFile { priv chunks: Vec<Vec<u8>>, priv index: u64, priv offset: u64 }
+/// Bytes for `jxl_read_canvas`, in pieces. With `frames`, more rows of its first picture follow.
+priv struct CanvasFile { priv chunks: Vec<Vec<u8>>, priv index: u64, priv offset: u64, priv frames: Option<jxl.Frames> }
 
 /// Replace the handle. Returns 0 if the encoder wants the next band, 1 for the first one again, and 2 for the whole
 /// picture. No file is that small, so other numbers are the size of the finished one, and `handle` is for `jxl_read_canvas`.
@@ -82,7 +83,7 @@ priv fn keep_canvas(move c: jxl.CanvasEncoder, mut handle: [u64]) -> i32 needs {
             let size: u64 = 0
             for chunk in chunks { size += chunk.len() }
             if size > std.i32.MAX.to_u64() { return -3 }
-            handle[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0 })
+            handle[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0, frames: .None })
             return size.to_i32()
         }
     }
@@ -100,12 +101,34 @@ pub fn c_canvas_rows(handle: u64, rows: [u8], mut slot: [u64]) -> i32 {
     }
 }
 
-/// Fill the caller's band buffer with the next bytes, crossing section boundaries.
+/// Fill the caller's band buffer with the next bytes, crossing section boundaries. Decodes more rows once it is out of
+/// them, and returns what `jxl_probe` does if that fails. The handle is gone after that, or after the last byte.
 @export("jxl_read_canvas")
 pub fn c_read_canvas(handle: u64, mut out: [u8]) -> i32 {
     let .Some(file) = std.hot.try_box_take<CanvasFile>(handle) else { return -2 }
+    let status = try { provide { std.tasks.PoolTasks } { file.fill(mut out)? }; 0 } catch {
+        jxl.DecodeError.Malformed => -1,
+        jxl.DecodeError.Unsupported => -2,
+        jxl.DecodeError.TooLarge => -3,
+    }
+    let done = status < 0 || file.index == file.chunks.len() && file.frames is .None
+    if std.hot.try_box_put<CanvasFile>(handle, move file) is .Some(_) { return -2 }
+    if done && !std.hot.try_box_drop<CanvasFile>(handle) { return -2 }
+    status
+}
+
+priv fn CanvasFile.fill(mut file: CanvasFile, mut out: [u8]) needs { std.tasks.Tasks } fails { jxl.DecodeError } {
     let at: u64 = 0
-    while at < out.len() && file.index < file.chunks.len() {
+    while at < out.len() {
+        if file.index == file.chunks.len() {
+            let .Some(frames) = std.mem.replace<Option<jxl.Frames>>(mut file.frames, .None) else { fail .Unsupported }
+            // Make room for the next rows first.
+            file.chunks = []
+            file.index = 0
+            file.chunks = frames.next_rows()?
+            if file.chunks.len() == 0 { fail .Malformed }
+            if frames.has_rows() { file.frames = .Some(move frames) }
+        }
         let chunk = file.chunks[file.index]
         let n = std.num.min(out.len() - at, chunk.len() - file.offset)
         let _ = std.slice.copy_bytes(mut out[at..at + n], chunk[file.offset..file.offset + n])
@@ -116,10 +139,6 @@ pub fn c_read_canvas(handle: u64, mut out: [u8]) -> i32 {
             file.offset = 0
         }
     }
-    let done = file.index == file.chunks.len()
-    if std.hot.try_box_put<CanvasFile>(handle, move file) is .Some(_) { return -2 }
-    if done && !std.hot.try_box_drop<CanvasFile>(handle) { return -2 }
-    if at == out.len() { 0 } else { -2 }
 }
 
 /// The same with `jxl.encode16`.
@@ -246,17 +265,18 @@ pub fn c_open_frames(file: [u8], max_pixels: u32, mut handle: [u64], mut icc: [u
     kept.to_i32()
 }
 
-/// Keep the first picture in row order for `jxl_read_canvas`, without joining its bands.
+/// Starts the first picture for `jxl_read_canvas`, which decodes the rest of it row by row where the file allows it.
 @export("jxl_first_bands")
 pub fn c_first_bands(reader: u64, mut handle: [u64]) -> i32 {
     let .Some(frames) = std.hot.try_box_into_inner<jxl.Frames>(reader) else { return -2 }
-    let first = try { provide { std.tasks.PoolTasks } { frames.next_bands()? } } catch {
+    let chunks = try { provide { std.tasks.PoolTasks } { frames.next_rows()? } } catch {
         jxl.DecodeError.Malformed => return -1,
         jxl.DecodeError.Unsupported => return -2,
         jxl.DecodeError.TooLarge => return -3,
     }
-    let .Some(chunks) = move first else { return -1 }
-    handle[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0 })
+    if chunks.len() == 0 { return -1 }
+    let rest: Option<jxl.Frames> = if frames.has_rows() { .Some(move frames) } else { .None }
+    handle[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0, frames: move rest })
     0
 }
 

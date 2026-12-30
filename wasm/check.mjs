@@ -612,7 +612,8 @@ function cjxl(file, ...options) {
 }
 
 // Files from `cjxl`, whose settings bring in most of what the format has for still pictures: a smooth
-// one, the same with transparency, and letters, which `cjxl` stores once each. All take several groups.
+// one, the same with transparency, and letters, which `cjxl` stores once each. All take several groups, but without
+// "-g" lossless ones this small only take one. Some letters lie across the join of the strips that lossy ones come in.
 {
   const text = picture(300, 280);
   let seed = 1;
@@ -621,16 +622,16 @@ function cjxl(file, ...options) {
   text.pixels.set(Buffer.alloc(300 * 280 * 3, Buffer.from([250, 235, 215])));
   for (let n = 0; n < 14 * 20; n++) {
     letters[random(12)].forEach((ink, i) => {
-      const [x, y] = [(n % 20) * 14 + 8 + (i % 7), Math.floor(n / 20) * 20 + 8 + Math.floor(i / 7)];
+      const [x, y] = [(n % 20) * 14 + 8 + (i % 7), Math.floor(n / 20) * 20 + 4 + Math.floor(i / 7)];
       if (ink) text.pixels.set([20, 30, 160], (y * 300 + x) * 3);
     });
   }
   text.file = png(300, 280, 3, text.pixels);
   const sources = { smooth: picture(300, 280, { texture: 9 }), clear: picture(300, 280, { texture: 9, clear: true }), text };
   const lossless = [
-    ["-e", "1"], ["-e", "2"], ["-e", "3"], ["-e", "4"], ["-e", "7"], ["-e", "9"], ["-e", "3", "-p"], ["-e", "7", "-p"],
+    ["-e", "1"], ["-e", "2"], ["-e", "3"], ["-e", "4"], ["-e", "7"], ["-e", "9"], ["-e", "3", "-p", "-g", "0"], ["-e", "7", "-p"],
     ["-e", "7", "--container=1"], ["-e", "7", "-m", "1", "-g", "0"], ["-e", "7", "-m", "1", "-C", "17"], ["-e", "7", "-m", "1", "-E", "2"],
-    ["-e", "5", "-m", "1", "-P", "13"], ["-e", "4", "-m", "1", "--modular_lossy_palette", "--modular_palette_colors=0"],
+    ["-e", "5", "-m", "1", "-P", "13"], ["-e", "4", "-m", "1", "-g", "0", "--modular_lossy_palette", "--modular_palette_colors=0"],
   ];
   // Low distances bring in small transforms, and high ones large ones.
   const lossy = [
@@ -1375,10 +1376,14 @@ for (const [name, w, h, base64] of [
 // Files the module's decoder has to refuse, and why.
 {
   const good = convert(module, picture(64, 48).file);
+  // The rows before the damage are already done when the decoder gets there.
+  const late = (h, quality) => convert(module, picture(40, h, { texture: 20 }).file, { quality }).fill(255, -40);
   const cases = [
     ["a PNG file", picture(8, 8).file, {}, /damaged/],
     ["an empty file", Buffer.alloc(0), {}, /damaged/],
     ["half a file", good.subarray(0, good.length / 2), {}, /damaged/],
+    ["a file with damage in its last rows", late(600, 90), {}, /damaged/],
+    ["a lossless file with damage in its last rows", late(1100, 100), {}, /damaged/],
     ["too many pixels", good, { maxPixels: 64 * 48 - 1 }, /maxPixels/],
   ];
   for (const [name, file, options, reason] of cases) {

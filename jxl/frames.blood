@@ -389,9 +389,25 @@ pub fn Content.empty() -> Content {
     }
 }
 
-/// Strips filter one group row at a time. Bands also keep the resulting rows separate.
+/// What to read a frame for. With `Rows`, a picture of blocks comes a row of groups at a time if it can.
 @derive(Copy, Eq)
-priv enum Aim { Picture, Strips, Bands, Part, Blocks }
+priv enum Aim { Picture, Rows, Part, Blocks }
+
+/// What is left to do for a picture that comes a row of groups at a time. The sheet only has those rows.
+pub struct Strips {
+    priv field: Field,
+    priv scales: Scales,
+    priv coder: Coder,
+    /// The next group, and the row of the picture that the sheet starts with.
+    priv from: u64,
+    priv top: u64,
+    /// The last rows as they were before filters, which the next strip starts with.
+    priv kept: Vec<f32>,
+}
+
+/// Soften, wide, usual and narrow reach 1 + 3 + 2 + 1 rows. Keep a block either side of the join so the filter's
+/// block boundaries don't move.
+priv const OVERLAP: u64 = 8
 
 /// Whole numbers left to read after the blocks: extra channels, or the entire picture for a modular frame.
 priv struct Modular {
@@ -408,15 +424,13 @@ priv struct PassData {
     priv ready: Vec<u64>,
 }
 
-/// Reads a frame up to its modular passes. `stored` holds those kept for their parts, and `means` those
-/// of the blocks if they came before. Of a file that isn't all there, only groups can be missing.
-priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, display: Option<Unspace>, mut bands: Vec<Vec<T>>, mut r: BitReader) -> (Content, Modular) needs { std.tasks.Tasks } fails { DecodeError } {
+/// Reads a frame up to its modular passes, or up to its blocks if those come in strips. `stored` holds those kept for
+/// their parts, and `means` those of the blocks if they came before. Of a file that isn't all there, only groups can
+/// be missing.
+priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> (Content, Modular, Option<Strips>) needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h, side) = (frame.width, frame.height, frame.side)
-    let strips = aim == .Strips || aim == .Bands
     let across = count_for(w, side)
     let groups = across * count_for(h, side)
-    // Each result owns its pixels until the batch is copied into the frame. Wasm runs one at a time.
-    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
     let dc_across = count_for(w, side * 8)
     let dc_groups = dc_across * count_for(h, side * 8)
     let Sections { readers: sections, there } = read_sections(section_count(frame), aim == .Part, mut r)?
@@ -488,17 +502,14 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
     }
 
     let sheet = Sheet { px: [], stride: field.bw * 8, size: field.bw * field.bh * 64 }
-    let limits: Vec<f32> = []
-    if scales is .Some(s) {
+    if move scales is .Some(s) {
         if frame.even_out && aim != .Blocks {
             // Only one that isn't thinned out can be.
             if !frame.thin { smooth_means(s.means, mut field) }
         }
-        // Soften, wide, usual and narrow reach 1 + 3 + 2 + 1 rows. Keep a block
-        // either side of the join so the filter's block boundaries don't move.
-        let overlap: u64 = 8
-        if aim == .Strips { bands.push(Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))) }
-        if strips { sheet.size = sheet.stride * (GROUP + 2 * overlap) }
+        // Other channels than the colors come later, so parts can't be mixed with those.
+        let strips = aim == .Rows && out.patches.only_color(extra)
+        if strips { sheet.size = sheet.stride * (GROUP + 2 * OVERLAP) }
         if aim != .Blocks { sheet.px = Vec.filled<f32>(3 * sheet.size, 0.0) }
         let (none, some) = (ready.contains(0), one || there[1 + dc_groups])
         if none {
@@ -512,8 +523,8 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
             let .Some(c) = coder else { fail .Malformed }
             out.blocks = Coefficients.new(field, frame, c.steps[0])?
         }
-        limits = edge_limits(field, s.scale, frame.filters)
-        if coder is .Some(coder) {
+        out.limits = edge_limits(field, s.scale, frame.filters)
+        if move coder is .Some(coder) {
             for i in 0..(if aim == .Blocks { groups } else { 0 }) {
                 if ready[i] == 0 { continue }
                 let readers: Vec<BitReader> = []
@@ -522,83 +533,87 @@ priv fn read_frame<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
                 // Transparency follows.
                 for n in 0..readers.len() { sections[if one { 0 } else { 2 + dc_groups + groups * n + i }] = readers[n].clone() }
             }
-            let from: u64 = if aim == .Blocks { groups } else { 0 }
-            let top: u64 = 0
-            while from < groups {
-                let batch = std.num.min(parallel, if strips { across - from % across } else { groups - from })
-                let drawn = std.tasks.for_n_bounded<std.Result<(Vec<f32>, Vec<BitReader>), DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<(Vec<f32>, Vec<BitReader>), DecodeError> {
-                    let i = from + k
-                    let readers: Vec<BitReader> = []
-                    for n in 0..ready[i] { readers.push(sections[if one { 0 } else { 2 + dc_groups + groups * n + i }].clone()) }
-                    if ready[i] == 0 { return .Ok(([], readers)) }
-                    let none = Coefficients.empty()
-                    try { .Ok((read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut readers, mut none)?, readers)) } catch { e => .Err(e) }
-                })
-                for k in 0..batch {
-                    let i = from + k
-                    match drawn[k] {
-                        .Err(e) => fail e,
-                        .Ok((px, readers)) => {
-                            if px.len() > 0 { put_group(px, frame.thinned, i % across * GROUP, i / across * GROUP - top, mut sheet) }
-                            for n in 0..readers.len() {
-                                let place = if one { 0 } else { 2 + dc_groups + groups * n + i }
-                                // Only the unread alpha suffix needs to survive the color pass.
-                                if aim != .Bands {
-                                    sections[place] = readers[n].clone()
-                                } else if extra == 0 {
-                                    sections[place] = BitReader.new(b"")
-                                } else {
-                                    let bit = readers[n].position()
-                                    sections[place] = BitReader.new(readers[n].bytes[bit / 8..])
-                                    sections[place].seek(bit % 8)
-                                }
-                            }
-                        },
-                    }
-                }
-                from += batch
-                if strips && from % across == 0 {
-                    let end = std.num.min(h, from / across * GROUP)
-                    let last = end == h
-                    let first = if top == 0 { 0 } else { overlap }
-                    let to = if last { h } else { end - overlap }
-                    // Defer the last block row until the next group row is decoded.
-                    let kept: Vec<f32> = []
-                    if !last {
-                        let n = 2 * overlap * sheet.stride
-                        kept = Vec.filled<f32>(3 * n, 0.0)
-                        for c in 0..3u64 { copy_samples(sheet.px, c * sheet.size + (end - top) * sheet.stride - n, n, mut kept, c * n) }
-                    }
-                    let start = top / 8 * field.bw
-                    smooth(limits[start..start + count_for(end - top, 8) * field.bw], frame.filters, w, end - top, mut sheet)
-                    if aim == .Bands {
-                        // Block rows fit the holes left by consumed groups.
-                        let row = first
-                        while row < to - top {
-                            let rows = std.num.min(8, to - top - row)
-                            let part = Vec.filled<T>(rows * w * 4, Sample.of<T>(1.0))
-                            draw_rows<T>(sheet, display, frame.ycc, w, row, mut part)
-                            bands.push(move part)
-                            row += rows
-                        }
-                    } else {
-                        std.tasks.par_for_chunks_mut<T>(mut bands[0][(top + first) * w * 4..to * w * 4], DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
-                            draw_rows<T>(sheet, display, frame.ycc, w, first + k * DRAWN_ROWS, mut part)
-                        })
-                    }
-                    if !last {
-                        let n = 2 * overlap * sheet.stride
-                        for c in 0..3u64 { copy_samples(kept, c * n, n, mut sheet.px, c * sheet.size) }
-                        top = end - 2 * overlap
-                    }
-                }
+            let data = PassData { shared, sections, ready }
+            if strips {
+                out.sheet = move sheet
+                return (out, Modular { set, small, data, steps }, .Some(Strips { field, scales: move s, coder: move coder, from: 0, top: 0, kept: [] }))
             }
+            if aim != .Blocks { draw_groups(header, frame, field, s, coder, 0, groups, 0, mut data, mut sheet)? }
+            out.sheet = move sheet
+            return (out, Modular { set, small, data, steps }, .None)
         }
-        if strips { sheet.px = []; limits = [] }
     }
     out.sheet = move sheet
-    out.limits = move limits
-    (out, Modular { set, small, data: PassData { shared, sections, ready }, steps })
+    (out, Modular { set, small, data: PassData { shared, sections, ready }, steps }, .None)
+}
+
+/// Draws `count` groups of blocks, from the one with the number `first` on. The sheet starts with the row `top`.
+priv fn draw_groups(header: Header, frame: Frame, field: Field, scales: Scales, coder: Coder, first: u64, count: u64, top: u64, mut data: PassData, mut sheet: Sheet) needs { std.tasks.Tasks } fails { DecodeError } {
+    let across = count_for(frame.width, GROUP)
+    let groups = data.ready.len()
+    let one = data.sections.len() == 1
+    let before = 2 + count_for(frame.width, GROUP * 8) * count_for(frame.height, GROUP * 8)
+    // Each result owns its pixels until the batch is copied into the frame. Wasm runs one at a time.
+    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
+    let from = first
+    while from < first + count {
+        let batch = std.num.min(parallel, first + count - from)
+        let drawn = std.tasks.for_n_bounded<std.Result<(Vec<f32>, Vec<BitReader>), DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<(Vec<f32>, Vec<BitReader>), DecodeError> {
+            let i = from + k
+            let readers: Vec<BitReader> = []
+            for n in 0..data.ready[i] { readers.push(data.sections[if one { 0 } else { before + groups * n + i }].clone()) }
+            if data.ready[i] == 0 { return .Ok(([], readers)) }
+            let none = Coefficients.empty()
+            try { .Ok((read_group(header, frame, field, scales, coder, i % across * SIDE, i / across * SIDE, mut readers, mut none)?, readers)) } catch { e => .Err(e) }
+        })
+        for k in 0..batch {
+            let i = from + k
+            match drawn[k] {
+                .Err(e) => fail e,
+                .Ok((px, readers)) => {
+                    if px.len() > 0 { put_group(px, frame.thinned, i % across * GROUP, i / across * GROUP - top, mut sheet) }
+                    for n in 0..readers.len() {
+                        // Only what other channels have in a section still needs to be there after the colors.
+                        let rest = BitReader.new(b"")
+                        if header.extras.len() > 0 {
+                            let bit = readers[n].position()
+                            rest = BitReader.new(readers[n].bytes[bit / 8..])
+                            rest.seek(bit % 8)
+                        }
+                        data.sections[if one { 0 } else { before + groups * n + i }] = move rest
+                    }
+                },
+            }
+        }
+        from += batch
+    }
+}
+
+/// Finishes the colors of the next rows. Returns the first of them in the sheet, and how many there are.
+pub fn Strips.next(mut s: Strips, header: Header, frame: Frame, stored: Vec<Content>, mut data: PassData, mut content: Content) -> (u64, u64) needs { std.tasks.Tasks } fails { DecodeError } {
+    let (w, h, stride, size) = (frame.width, frame.height, content.sheet.stride, content.sheet.size)
+    let n = 2 * OVERLAP * stride
+    if s.from > 0 {
+        for c in 0..3u64 { copy_samples(s.kept, c * n, n, mut content.sheet.px, c * size) }
+        s.kept = []
+    }
+    let across = count_for(w, GROUP)
+    draw_groups(header, frame, s.field, s.scales, s.coder, s.from, across, s.top, mut data, mut content.sheet)?
+    s.from += across
+    let top = s.top
+    let end = std.num.min(h, s.from / across * GROUP)
+    let first = if top == 0 { 0 } else { OVERLAP }
+    let to = if end == h { h } else { end - OVERLAP }
+    if end < h {
+        // The last block row has to wait for the next groups.
+        s.kept = Vec.filled<f32>(3 * n, 0.0)
+        for c in 0..3u64 { copy_samples(content.sheet.px, c * size + (end - top) * stride - n, n, mut s.kept, c * n) }
+        s.top = end - 2 * OVERLAP
+    }
+    let start = top / 8 * s.field.bw
+    smooth(content.limits[start..start + count_for(end - top, 8) * s.field.bw], frame.filters, w, end - top, mut content.sheet)
+    apply_patches(header, stored, top, top + first, to, mut content)
+    (first, to - top - first)
 }
 
 priv fn pass_squares(frame: Frame, data: PassData, set: Set, small: u64, pass: u64, i: u64) -> Vec<Square> fails { DecodeError } {

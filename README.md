@@ -240,8 +240,8 @@ frame of an animation has one, with transparency or without.
 
 ## Limits
 
-- Drawings, pages of text and files of quality 100 need up to 25 bytes of memory per pixel to open in WebAssembly. A
-  drawing of 4096x4096 takes 386 MiB, where a photo takes 85 MiB.
+- Some files have to be in memory whole to be decoded, which takes up to 50 bytes per pixel.
+  [The npm package's README](wasm/README.md#memory) tells which. Most are decoded by rows.
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Animated GIF, PNG and WebP files stay animated. Frames that ask for up to 10 ms get 100, as in browsers.

@@ -178,7 +178,16 @@ priv struct Patch {
     priv ways: u64,
 }
 
-priv struct Patches { priv list: Vec<Patch>, priv ways: Vec<Blending> }
+pub struct Patches { priv list: Vec<Patch>, priv ways: Vec<Blending> }
+
+/// Whether they leave the other `extras` channels alone, and don't depend on them.
+pub fn Patches.only_color(p: Patches, extras: u64) -> bool {
+    if extras == 0 { return true }
+    for i in 0..p.ways.len() {
+        if p.ways[i].mode != (if i % (extras + 1) == 0 { Mode.Add } else { Mode.Keep }) { return false }
+    }
+    true
+}
 
 priv fn read_patches(header: Header, w: u64, h: u64, stored: Vec<Content>, mut r: BitReader) -> Patches fails { DecodeError } {
     let book = read_codebook(10, true, mut r)?
@@ -243,11 +252,12 @@ priv fn read_patch_blending(extras: u64, book: Codebook, mut values: Values, mut
     out
 }
 
-/// Adds the parts of other frames that a frame repeats.
-priv fn apply_patches(header: Header, stored: Vec<Content>, mut content: Content) {
+/// Adds the parts of other frames that the rows `first..end` of a frame repeat. Its sheet starts with the row `top`, and
+/// its other channels with the first one.
+priv fn apply_patches(header: Header, stored: Vec<Content>, top: u64, first: u64, end: u64, mut content: Content) {
+    if content.patches.list.len() == 0 { return }
     let patches = std.mem.replace<Patches>(mut content.patches, Patches { list: [], ways: [] })
-    if patches.list.len() == 0 { return }
-    let (w, h, extras) = (content.w, content.h, header.extras.len())
+    let (w, extras) = (content.w, header.extras.len())
     let rows = rows_for(header, w)
     let channels = rows.channels
     for p in patches.list {
@@ -256,8 +266,9 @@ priv fn apply_patches(header: Header, stored: Vec<Content>, mut content: Content
         // Most only touch the colors, and add to them.
         let plain = ways[0].mode == .Add
         for i in 0..extras { plain = plain && ways[1 + i].mode == .Keep }
-        for row in 0..std.num.min(p.h, h - std.num.min(p.y, h)) {
-            let (from_row, to_row) = (p.y0 + row, p.y + row)
+        let start = std.num.max(p.y, first)
+        for y in start..std.num.max(start, std.num.min(p.y + p.h, end)) {
+            let (from_row, to_row) = (p.y0 + y - p.y, y - top)
             if plain {
                 let source = stored[p.from].sheet
                 for c in 0..3u64 {
@@ -281,6 +292,7 @@ priv fn apply_patches(header: Header, stored: Vec<Content>, mut content: Content
             }
         }
     }
+    content.patches = move patches
 }
 
 /// Copies part of a row of every channel into `rows`, from `to` on.

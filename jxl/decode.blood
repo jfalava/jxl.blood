@@ -104,6 +104,8 @@ pub struct Frames {
     priv done: bool,
     /// Whether the file can end before its last frame does.
     priv partial: bool,
+    /// The picture that [[Frames.next_rows]] is at.
+    priv drawing: Option<Drawing>,
 }
 
 pub struct Shown {
@@ -138,7 +140,7 @@ priv fn start_frames(file: [u8], max_pixels: u64, partial: bool) -> Frames fails
         width, height, icc, loops, header, max_pixels, colors, inks, r,
         stored: [Content.empty(), Content.empty(), Content.empty(), Content.empty()],
         pictures: [Canvas.empty(), Canvas.empty(), Canvas.empty(), Canvas.empty()],
-        means: [[], [], [], []], count: (0, 0), drawn: 0, most, done: false, partial,
+        means: [[], [], [], []], count: (0, 0), drawn: 0, most, done: false, partial, drawing: .None,
     }
 }
 
@@ -163,13 +165,24 @@ pub fn Frames.next16(mut f: Frames) -> Option<Shown16> needs { std.tasks.Tasks }
     .Some(Shown16 { rgba: bands.pop() ?? fail .Malformed, milliseconds })
 }
 
-/// The next picture in display order, for callers that can copy rows straight to a canvas.
-pub fn Frames.next_bands(mut f: Frames) -> Option<Vec<Vec<u8>>> needs { std.tasks.Tasks } fails { DecodeError } {
-    let .Some((bands, _)) = next_as<u8>(true, mut f)? else { return .None }
-    .Some(move bands)
+/// The next rows of the first frame, in pieces of whole rows, or nothing after the last ones. Where the file allows it,
+/// they only get decoded now, so that the frame never has to be in memory at once.
+pub fn Frames.next_rows(mut f: Frames) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { DecodeError } {
+    if f.count.0 == 0 {
+        let .Some((bands, _)) = next_as<u8>(true, mut f)? else { return [] }
+        if bands.len() > 0 { return bands }
+    }
+    let .Some(d) = std.mem.replace<Option<Drawing>>(mut f.drawing, .None) else { return [] }
+    let bands = d.next<u8>(f.header, f.colors, f.stored)?
+    if !(d.left is .Nothing) { f.drawing = .Some(move d) }
+    bands
 }
 
-/// The pixels of the next frame to show, and for how many milliseconds.
+/// Whether [[Frames.next_rows]] has more.
+pub fn Frames.has_rows(f: Frames) -> bool { f.drawing is .Some(_) }
+
+/// The pixels of the next frame to show, and for how many milliseconds. If they are to be `split`, they can come in
+/// pieces, or stay in `f.drawing` to be drawn later.
 priv fn next_as<T: Sample + Copy + std.Storable>(split: bool, mut f: Frames) -> Option<(Vec<Vec<T>>, f64)> needs { std.tasks.Tasks } fails { DecodeError } {
     if f.done { return .None }
     check_work(mut f)?
@@ -184,13 +197,36 @@ priv fn next_as<T: Sample + Copy + std.Storable>(split: bool, mut f: Frames) -> 
         } else { [] }
         let kept = frame.kept && !frame.early
         let direct = !kept && !frame.layered && is_whole(f.header)
-        let independent = ends && direct && !frame.kept && !frame.whole && !frame.patches
-        let strips = independent && !f.partial && frame.height > GROUP && frame.larger == 1 && !frame.thin && !frame.grain && !frame.splines
-        let bands: Vec<Vec<T>> = []
+        let alone = ends && direct && !frame.kept
+        let independent = alone && !frame.whole && !frame.patches
         let simple = f.header.extras.len() == 0 || (f.header.alpha is .Some(_) && frame.extras_larger.len() == 1 && frame.extras_larger[0] == 1)
-        let aim: Aim = if f.partial { .Part } else if !strips { .Picture } else if split && simple && f.header.orientation == 1 { .Bands } else { .Strips }
-        let (content, modular) = read_frame<T>(f.header, frame, f.stored, move means, aim, f.colors, mut bands, mut f.r)?
+        let unmixed = alone && frame.larger == 1 && !frame.grain && !frame.splines
+        let by_rows = unmixed && !frame.whole && frame.height > GROUP && !frame.thin
+        let aim: Aim = if f.partial { .Part } else if by_rows { .Rows } else { .Picture }
+        let (content, modular, strips) = read_frame(f.header, frame, f.stored, move means, aim, mut f.r)?
         f.r.align()?
+        let tick = if f.header.clock is .Some(clock) { clock.milliseconds } else { 0.0 }
+        let milliseconds = frame.ticks.to_f64() * tick
+        let exact = unmixed && simple && has_exact_groups(f.header, frame, modular)
+        if exact || strips is .Some(_) {
+            f.done = frame.last
+            let left: Left = if move strips is .Some(s) { .Strips(move s) } else { .Groups(0) }
+            let d = Drawing { frame: move frame, content: move content, modular: move modular, left: move left }
+            let in_order = split && simple && f.header.orientation == 1
+            if in_order && (exact || f.header.extras.len() == 0) {
+                f.drawing = .Some(move d)
+                return .Some(([], milliseconds))
+            }
+            let bands = d.all<T>(in_order, f.header, f.colors, f.stored)?
+            let Drawing { frame, content, modular, .. } = move d
+            if !exact && f.header.extras.len() > 0 { draw_extras<T>(f.header, frame, move modular, mut content, mut bands)? }
+            if !in_order {
+                let rgba = bands.pop() ?? fail .Malformed
+                bands.push(turn<T>(move rgba, f.header.width.to_u32(), f.header.height.to_u32(), f.header.orientation))
+            }
+            return .Some((move bands, milliseconds))
+        }
+        let bands: Vec<Vec<T>> = []
         // A whole picture with independent alpha can finish its colors before reading the alpha passes.
         let later: Option<Modular> = if independent && f.header.alpha is .Some(_) {
             .Some(move modular)
@@ -198,7 +234,7 @@ priv fn next_as<T: Sample + Copy + std.Storable>(split: bool, mut f: Frames) -> 
             read_modular(f.header, frame, move modular, mut content)?
             .None
         }
-        if !strips { draw_all(f.header, frame, f.stored, f.count, mut content)? }
+        draw_all(f.header, frame, f.stored, f.count, mut content)?
         let gaps = content.gaps.clone()
         match frame.role {
             .Means(_) => {
@@ -241,14 +277,11 @@ priv fn next_as<T: Sample + Copy + std.Storable>(split: bool, mut f: Frames) -> 
                     }
                 }
                 if !ends { continue }
-                if aim != .Bands {
-                    let rgba = bands.pop() ?? fail .Malformed
-                    if !frame.layered && frame.larger == 1 { clear(gaps, frame.side, f.header.width, f.header.height, mut rgba) }
-                    bands.push(turn<T>(move rgba, f.header.width.to_u32(), f.header.height.to_u32(), f.header.orientation))
-                }
+                let rgba = bands.pop() ?? fail .Malformed
+                if !frame.layered && frame.larger == 1 { clear(gaps, frame.side, f.header.width, f.header.height, mut rgba) }
+                bands.push(turn<T>(move rgba, f.header.width.to_u32(), f.header.height.to_u32(), f.header.orientation))
                 f.done = frame.last
-                let tick = if f.header.clock is .Some(clock) { clock.milliseconds } else { 0.0 }
-                return .Some((move bands, frame.ticks.to_f64() * tick))
+                return .Some((move bands, milliseconds))
             },
         }
     }
@@ -327,7 +360,7 @@ priv fn draw_all(header: Header, frame: Frame, stored: Vec<Content>, count: (u64
     let late = frame.larger > 1
     for n in frame.extras_larger { late = late && n == frame.larger }
     if !late { enlarge_extras(header, frame, mut content) }
-    apply_patches(header, stored, mut content)
+    apply_patches(header, stored, 0, 0, h, mut content)
     let splines = std.mem.replace<Vec<Spline>>(mut content.splines, [])
     draw_splines(splines, content.finer, content.base, w, h, mut content.sheet)?
     if late { enlarge_extras(header, frame, mut content) }
@@ -405,6 +438,152 @@ impl Sample for u16 {
 /// Rows of a picture that a thread turns into samples at once.
 priv const DRAWN_ROWS: u64 = 64
 
+/// A frame that is the whole picture, and that is drawn in pieces because nothing needs it as a whole.
+priv struct Drawing { priv frame: Frame, priv content: Content, priv modular: Modular, priv left: Left }
+
+/// What of it isn't drawn yet: blocks, or groups of exact pixels from a number on.
+priv enum Left { Nothing, Strips(Strips), Groups(u64) }
+
+/// Draws the next row of groups, in pieces of whole rows.
+priv fn Drawing.next<T: Sample + Copy + std.Storable>(mut d: Drawing, header: Header, colors: Option<Unspace>, stored: Vec<Content>) -> Vec<Vec<T>> needs { std.tasks.Tasks } fails { DecodeError } {
+    let (w, h, side) = (d.frame.width, d.frame.height, d.frame.side)
+    let (across, groups) = (count_for(w, side), d.modular.data.ready.len())
+    let out: Vec<Vec<T>> = []
+    match std.mem.replace<Left>(mut d.left, .Nothing) {
+        .Nothing => {},
+        .Groups(first) => {
+            let band = Vec.filled<T>(std.num.min(side, h - first / across * side) * w * 4, Sample.of<T>(1.0))
+            draw_exact<T>(header, d.frame, first, across, mut d.modular, mut band)?
+            out.push(move band)
+            if first + across < groups { d.left = .Groups(first + across) }
+        },
+        .Strips(s) => {
+            let (first, count) = s.next(header, d.frame, stored, mut d.modular.data, mut d.content)?
+            // Block rows fit the holes left by consumed groups.
+            for k in 0..count_for(count, 8) {
+                let part = Vec.filled<T>(std.num.min(8, count - k * 8) * w * 4, Sample.of<T>(1.0))
+                draw_rows<T>(d.content.sheet, colors, d.frame.ycc, w, first + k * 8, mut part)
+                out.push(move part)
+            }
+            if s.from < groups { d.left = .Strips(move s) } else {
+                d.content.sheet.px = []
+                d.content.limits = []
+            }
+        },
+    }
+    out
+}
+
+/// Draws all of it, in pieces of whole rows if it is to be `split`, and else in one.
+priv fn Drawing.all<T: Sample + Copy + std.Storable>(mut d: Drawing, split: bool, header: Header, colors: Option<Unspace>, stored: Vec<Content>) -> Vec<Vec<T>> needs { std.tasks.Tasks } fails { DecodeError } {
+    if split {
+        let out: Vec<Vec<T>> = []
+        while !(d.left is .Nothing) { out.append_move(d.next<T>(header, colors, stored)?) }
+        return out
+    }
+    let (w, groups) = (d.frame.width, d.modular.data.ready.len())
+    let rgba = Vec.filled<T>(w * d.frame.height * 4, Sample.of<T>(1.0))
+    match std.mem.replace<Left>(mut d.left, .Nothing) {
+        .Nothing => {},
+        .Groups(_) => draw_exact<T>(header, d.frame, 0, groups, mut d.modular, mut rgba)?,
+        .Strips(s) => {
+            let at: u64 = 0
+            while s.from < groups {
+                let (first, count) = s.next(header, d.frame, stored, mut d.modular.data, mut d.content)?
+                let sheet = d.content.sheet
+                let ycc = d.frame.ycc
+                std.tasks.par_for_chunks_mut<T>(mut rgba[at..at + count * w * 4], DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {
+                    draw_rows<T>(sheet, colors, ycc, w, first + k * DRAWN_ROWS, mut part)
+                })
+                at += count * w * 4
+            }
+            d.content.sheet.px = []
+            d.content.limits = []
+        },
+    }
+    [move rgba]
+}
+
+/// Whether each group has all it takes to draw its own pixels, which are red, green and blue as they are.
+priv fn has_exact_groups(header: Header, frame: Frame, modular: Modular) -> bool {
+    if !frame.whole || header.lossy || frame.ycc || frame.patches || frame.filters.soften || frame.filters.smooth > 0 { return false }
+    if frame.width <= frame.side && frame.height <= frame.side || modular.small != modular.set.palettes { return false }
+    for change in modular.set.changes {
+        match change {
+            .Mix { .. } => {},
+            // Else colors depend on those of pixels around, which can be in other groups.
+            .Palette { deltas, predictor, .. } => if deltas > 0 || predictor != ZERO { return false },
+            .Halve(_) => return false,
+        }
+    }
+    true
+}
+
+/// Draws `count` groups of exact pixels, from the one with the number `first` on, and lets go of their sections. `rgba`
+/// starts with their first row.
+priv fn draw_exact<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, first: u64, count: u64, mut modular: Modular, mut rgba: [T]) needs { std.tasks.Tasks } fails { DecodeError } {
+    let (w, side) = (frame.width, frame.side)
+    let (across, groups) = (count_for(w, side), modular.data.ready.len())
+    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
+    let from = first
+    while from < first + count {
+        let batch = std.num.min(parallel, first + count - from)
+        let drawn = std.tasks.for_n_bounded<std.Result<Vec<T>, DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<Vec<T>, DecodeError> {
+            try { .Ok(exact_group<T>(header, frame, modular, from + k)?) } catch { e => .Err(e) }
+        })
+        for k in 0..batch {
+            match drawn[k] {
+                .Err(e) => fail e,
+                .Ok(px) => {
+                    let (x, y) = ((from + k) % across * side, ((from + k) / across - first / across) * side)
+                    let n = std.num.min(side, w - x) * 4
+                    for row in 0..px.len() / n {
+                        let to = ((y + row) * w + x) * 4
+                        let _ = std.slice.copy_from<T>(mut rgba[to..to + n], px[row * n..(row + 1) * n])
+                    }
+                },
+            }
+            for pass in 0..frame.passes.len() {
+                modular.data.sections[modular.data.sections.len() - groups * (frame.passes.len() - pass) + from + k] = BitReader.new(b"")
+            }
+        }
+        from += batch
+    }
+}
+
+/// The samples of one group of exact pixels.
+priv fn exact_group<T: Sample + Copy>(header: Header, frame: Frame, modular: Modular, i: u64) -> Vec<T> fails { DecodeError } {
+    let across = count_for(frame.width, frame.side)
+    let w = std.num.min(frame.side, frame.width - i % across * frame.side)
+    let h = std.num.min(frame.side, frame.height - i / across * frame.side)
+    let set = modular.set
+    let data = modular.data
+    let own = Set { channels: [], palettes: set.palettes, bits: set.bits, changes: set.changes.clone(), tuning: set.tuning }
+    for n in 0..set.channels.len() {
+        own.channels.push(if n < modular.small { set.channels[n].clone() } else { Channel { w, h, across: 0, down: 0, px: [] } })
+    }
+    for pass in 0..frame.passes.len() {
+        for s in move pass_squares(frame, data, set, modular.small, pass, i)? { own.channels[s.channel].px = move s.px }
+    }
+    // Those of a file that isn't all there.
+    for c in mut own.channels { if c.px.len() == 0 { c.px = Vec.filled<i32>(c.w * c.h, 0) } }
+    let channels = undo_changes(move own)?
+
+    let out = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
+    let values = Vec.filled<f32>(w, 0.0)
+    let colors: u64 = if header.gray { 1 } else { 3 }
+    for c in 0..3 + header.extras.len() {
+        let depth = if c < 3 { header.depth } else { header.extras[c - 3].depth }
+        let px = channels[if c < 3 { c % colors } else { c - 3 + colors }].px[..]
+        for y in 0..h {
+            to_fractions(px, y * w, w, depth, mut values, 0)
+            for x in 0..w { out[(y * w + x) * 4 + c] = Sample.of<T>(values[x]) }
+        }
+    }
+    if data.ready[i] == 0 { for n in 0..w * h { out[n * 4 + 3] = Sample.of<T>(0.0) } }
+    out
+}
+
 /// Turns a frame that is the whole picture into samples.
 priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, colors: Option<Unspace>, move content: Content, move later: Option<Modular>, mut bands: Vec<Vec<T>>) needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, h) = (header.width, header.height)
@@ -429,14 +608,22 @@ priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
             draw_rows<T>(sheet, colors, frame.ycc, w, k * DRAWN_ROWS, mut part)
         })
     }
-    if later is .Some(modular) {
-        if header.extras.len() == 1 && frame.extras_larger[0] == 1 {
-            draw_alpha<T>(move modular, frame, header.extras[0].depth, mut content, mut bands)?
-            return
-        }
-        read_modular(header, frame, move modular, mut content)?
-        enlarge_extras(header, frame, mut content)
+    if later is .Some(modular) { draw_extras<T>(header, frame, move modular, mut content, mut bands)? } else { put_alpha<T>(header, content, mut bands) }
+}
+
+/// Reads the channels that come after the colors, and puts how opaque they are in the samples.
+priv fn draw_extras<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, move modular: Modular, mut content: Content, mut bands: Vec<Vec<T>>) needs { std.tasks.Tasks } fails { DecodeError } {
+    if header.alpha is .Some(_) && header.extras.len() == 1 && frame.extras_larger[0] == 1 {
+        draw_alpha<T>(move modular, frame, header.extras[0].depth, mut content, mut bands)?
+        return
     }
+    read_modular(header, frame, move modular, mut content)?
+    enlarge_extras(header, frame, mut content)
+    put_alpha<T>(header, content, mut bands)
+}
+
+priv fn put_alpha<T: Sample + Copy + std.Storable>(header: Header, content: Content, mut bands: Vec<Vec<T>>) needs { std.tasks.Tasks } {
+    let w = header.width
     if header.alpha is .Some(n) {
         let alpha = content.extras[n]
         std.tasks.par_for_chunks_mut<T>(mut bands[0], DRAWN_ROWS * w * 4, |k: u64, mut part: [T]| {

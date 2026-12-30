@@ -75,24 +75,24 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
     for (let i = 3; i < pixels.length; i += 4) if (back[i] !== pixels[i]) throw new Error(`${kind} canvas changed alpha at pixel ${i >> 2}`);
     return { file, back };
   }
-  checkCanvas("solid", 32, 94);
+  checkCanvas("solid", 32, 30);
   const saved = state;
   state = 13;
   for (let i = 0; i < rgba.length; i++) if (i % 4 !== 3) rgba[i] = random(256);
   state = saved;
-  checkCanvas("noisy", 15, 48);
+  checkCanvas("noisy", 15, 20);
   // A ramp that shifts each row exercises both directions of progressive alpha reconstruction.
   for (let i = 3; i < rgba.length; i += 4) rgba[i] = (i >> 2) & 255;
-  const { file, back } = checkCanvas("transparent noisy", 17, 48);
+  const { file, back } = checkCanvas("transparent noisy", 17, 36);
   // With every pass present the full-sheet preview and the strip decoder must agree, even at joins.
   deepStrictEqual(back, decodePart(module, file).rgba, "Strip and full-sheet colors differ");
   // Random alpha leaves much more compressed data live alongside the color planes.
   state = 13;
   for (let i = 0; i < rgba.length; i++) rgba[i] = random(256);
   state = saved;
-  checkCanvas("random RGBA", 20, 48);
+  checkCanvas("random RGBA", 20, 38);
   // Almost lossless fills both coefficient passes and keeps a much larger file live during decode.
-  checkCanvas("quality-99 random RGBA", 30, 48, 99);
+  checkCanvas("quality-99 random RGBA", 30, 38, 99);
 
   // The JS canvas alone takes another 31.64 MiB at 4K.
   const gradient = new Uint8ClampedArray(3840 * 2160 * 4);
@@ -103,7 +103,7 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
     gradient[i + 2] = (x + y) & 255;
     gradient[i + 3] = (x + 3 * y) & 255;
   }
-  checkCanvas("4K transparent", 17, 66, 90, gradient, 3840);
+  checkCanvas("4K transparent", 17, 60, 90, gradient, 3840);
   // Noise fills both coefficient passes. The encoded JS result takes another 13.2 MiB.
   state = 13;
   for (let i = 0; i < gradient.length; i++) gradient[i] = random(256);
@@ -118,7 +118,7 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
     const [x, y] = [((i >> 2) % 3840) % 64, Math.floor((i >> 2) / 3840) % 64];
     if ((x < 12 && y < 36) || (x < 32 && y < 10)) gradient.fill(0, i, i + 3);
   }
-  checkCanvas("4K drawn", 72, 192, 90, gradient, 3840);
+  checkCanvas("4K drawn", 72, 36, 90, gradient, 3840);
 }
 
 const dir = mkdtempSync(join(tmpdir(), "fuzz-"));
