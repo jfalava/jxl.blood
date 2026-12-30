@@ -12,9 +12,14 @@ import { encode } from "@jfalava/jxl";
 import wasmUrl from "@jfalava/jxl/jxl.wasm?url";
 
 const module = await WebAssembly.compileStreaming(fetch(wasmUrl));
-const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
-const file = encode(module, data, width, height, { quality: 90 }); // 100 is lossless
+const { width, height } = canvas;
+const rows = (y, count) => context.getImageData(0, y, width, count).data;
+const file = encode(module, rows, width, height, { quality: 90 }); // 100 is lossless
 ```
+
+`encode` calls `rows` for up to 264 rows at a time, so the pixels of the whole canvas never have to be in memory at
+once. It reads each part up to four times and needs the same pixels each time. The file is the same as with all pixels in
+one array, which `encode` also takes: a `Uint8Array`, a `Uint8ClampedArray`, or a `Uint16Array` for 16 bits per sample.
 
 In Node or Bun:
 
@@ -52,12 +57,37 @@ Keep the file and pixel limits. An isolate shares 128 MB across WebAssembly, Jav
 `convert` and `encode` check `maxBytes` against the finished file. They don't reserve that much space up front,
 so lowering it won't limit the memory the encoder needs to finish.
 
-In local `workerd` at quality 90, the example above used 27.4 MiB of WebAssembly memory for a 2400×1600 JPEG.
-At the same size, `encode` used 67.9 MiB for random opaque pixels and 32.7 MiB for a white canvas. Decoding the
-converted photo to 8-bit RGBA used 62 MiB, or 94.2 MiB for a version with transparency. These figures exclude
-the JavaScript input and result. The RGBA result alone adds 14.6 MiB at 8 bits or 29.3 MiB at 16 bits.
-Allow more room for lossless images, layers and animations.
-Photos of 3 to 4 megapixels took 0.6 to 1 s of CPU time in local tests, well above the Free plan's 10 ms.
+Converting a 2400x1600 JPEG took 0.5 to 0.7 s of CPU time on a 2.6 GHz Xeon, and one of 3840x2160 about 1 s. That is far
+above the 10 ms of the Free plan.
+
+## Memory
+
+This is the most WebAssembly memory that a call took at quality 90, in MiB:
+
+| Picture | `encode`, 2400x1600 | `decode`, 2400x1600 | `encode`, 4096x4096 | `decode`, 4096x4096 |
+| --- | ---: | ---: | ---: | ---: |
+| Photo | 7 | 28 | 15 | 85 |
+| Photo with transparency | 11 | 31 | 21 | 108 |
+| Photo above a blank half | 23 | 28 | 87 | 85 |
+| Page of text | 51 | 90 | 104 | **272** |
+| Drawing with few colors | 52 | 89 | 101 | **386** |
+
+`convert` took 19 MiB for a JPEG photo of 2400x1600, and 39 MiB for one of 3840x2160.
+
+JavaScript needs memory as well. All pixels of a 2400x1600 picture take 15 MiB at 8 bits per sample, and those of a
+4096x4096 one take 64 MiB. `decode` always returns them all. `encode` only needs 264 rows at a time if you pass it a
+function, which is 4 MiB at a width of 4096. Then even the 4096x4096 drawing takes 105 MiB in all.
+
+For an isolate, that means:
+
+- Photos of 3840x2160 fit both ways. Decoding one takes 83 MiB with its pixels, or 87 MiB with transparency.
+- Drawings, pages of text and files of quality 100 need up to 25 bytes per pixel to decode, and 4 more for the result.
+  So don't decode more than about 4 megapixels, unless you know that a file is a photo. `maxPixels` refuses larger ones.
+- Encoding needs all pixels at once in WebAssembly for 16 bits per sample, for quality 100, for pictures with up to
+  4,096 colors, and for those that are at least a sixth flat.
+- Layers and animations take more.
+
+## Lossless files in several workers
 
 Lossless files take longest. `encodeTiles` shares that work between workers that you start, and makes the same file as
 `encode` with quality 100. It still needs no `SharedArrayBuffer`. Give each worker this script, `tile-worker.js`:
@@ -103,9 +133,11 @@ const send = (worker) => async (tile) => {
 };
 ```
 
+## Functions
+
 | Function | What it does |
 | --- | --- |
-| `encode` | Pixels to JPEG XL, with 8 or 16 bits per sample |
+| `encode` | Pixels to JPEG XL, all at once or by rows, with 8 or 16 bits per sample |
 | `encodeTiles`, `encodeTile` | Pixels to lossless JPEG XL, in several workers |
 | `encodeFrames` | Frames to an animation |
 | `convert` | A JPEG, PNG, WebP, GIF, BMP, QOI or PPM file to JPEG XL |

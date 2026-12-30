@@ -45,12 +45,17 @@ const module = new WebAssembly.Module(readFileSync("out/jxl.wasm"));
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
-`encode` takes pixels instead of a file, such as those of a canvas, or a `Uint16Array` for 16 bits. In a browser, call it in a worker.
+`encode` takes pixels instead of a file, such as those of a canvas. A function that returns some rows at a time takes the
+least memory. An array with all pixels works too, or a `Uint16Array` for 16 bits. In a browser, call it in a worker.
 
 ```js
-const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
-const file = encode(module, data, width, height, { quality: 90 });
+const { width, height } = canvas;
+const rows = (y, count) => context.getImageData(0, y, width, count).data;
+const file = encode(module, rows, width, height, { quality: 90 });
 ```
+
+A 4096x4096 photo takes 15 MiB of WebAssembly memory that way, and 4 MiB for its rows.
+[The npm package's README](wasm/README.md#memory) has more figures, and tells what fits in a Cloudflare Worker.
 
 `encodeTiles` shares the work of a lossless file between several workers. [The npm package's README](wasm/README.md) shows how.
 
@@ -235,9 +240,10 @@ frame of an animation has one, with transparency or without.
 
 ## Limits
 
+- Drawings, pages of text and files of quality 100 need up to 25 bytes of memory per pixel to open in WebAssembly. A
+  drawing of 4096x4096 takes 386 MiB, where a photo takes 85 MiB.
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
-- Lossless 16-bit photos take 2 to 3% less than from `cjxl`, over 4 of them.
 - Animated GIF, PNG and WebP files stay animated. Frames that ask for up to 10 ms get 100, as in browsers.
   Every frame is drawn in full first, so many large frames take long. On one Ampere core, 16 megapixels of blank
   frames take 1.5 s at quality 100 and 3 s at 90, stripes take up to 9 s, and 16 bits per sample 1.1 to 1.6 times
@@ -247,33 +253,6 @@ frame of an animation has one, with transparency or without.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.
-- At the same visual quality, photos come out about as large as from libjxl's `cjxl` 0.13 at its default
-  effort. Over 15 photos they were the same size by SSIMULACRA2 and 4% smaller by Butteraugli.
-- Smooth gradients take 9% fewer bytes than from `cjxl` on average with the same SSIMULACRA2 score, over 9 of them.
-  They ranged from 41% smaller to 11% larger. The encoder was tuned on the same 9.
-- Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
-  that was 61% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
-  45%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at
-  worst.
-- The same quality number gives sharp drawings fewer bytes than in `cjxl`, and less detail. Blue rings on
-  black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
-- Threads help with groups of 256x256 pixels, or 1024x1024 in lossless files, so small pictures gain little. On four
-  cores, a 2268x1512 photo takes 0.23 s instead of 0.6 s at quality 90, and 1.1 s instead of 4 s without loss. Opening
-  the lossless file and writing a PNG takes 0.7 s instead of 1.6 s. More threads take more memory: that lossless photo
-  needs 222 MB on four cores and 80 MB on one. Block means still use one thread. So does WebAssembly, where only
-  `encodeTiles` can use more.
-- Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors can take longer,
-  because the encoder also tries to store them exactly. A 2600x2200 page of text takes 2.3 s at quality 90.
-  Above about a megapixel it first tries an eighth of the picture, and skips the exact file
-  if that looks much larger.
-- Lossless files are smaller than `cjxl` makes them at its default effort. Two photos took 2 and 3% less, 18
-  transparent drawings and renders 0.4 to 41% less, and 19 screenshots and pages of text 2 to 85% less. Against
-  lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
-- That takes time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 4 s
-  to store exactly on one core, where `cjxl` takes 4.2 s, and 1.6 s to open, where `djxl` takes 1.3 s. Two pages of text
-  took 1.5 and 1.9 times as long as in `cjxl`, and those 18 drawings and renders 0.6 to 2.4 times.
-- Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
-  smaller. Drawings with more than 16 colors skip it in groups where nearly nothing repeats, such as shaded ones.
 - The decoder reads all 27 pictures of libjxl's conformance suite. In 26 of them, every sample is
   `djxl`'s high-precision one rounded to 8 bits, or one off where float math decides. The CMYK one is
   within 3 of what Little CMS makes of it, because `djxl` doesn't convert its colors.
@@ -293,6 +272,44 @@ frame of an animation has one, with transparency or without.
   below that takes 2 s with a picture of 1 megapixel, and 7 s with 16. Repeated parts and splines have limits of
   their own, far above what real files need.
 - Decoded samples have 8 or 16 bits, and get rounded if the file has more. Gray becomes RGB.
+
+## Sizes and times
+
+The sizes are compared with version 0.13 of libjxl's `cjxl`. Newer versions of this encoder still make the same files.
+
+- At the same visual quality, photos come out about as large as from libjxl's `cjxl` 0.13 at its default
+  effort. Over 15 photos they were the same size by SSIMULACRA2 and 4% smaller by Butteraugli.
+- Smooth gradients take 9% fewer bytes than from `cjxl` on average with the same SSIMULACRA2 score, over 9 of them.
+  They ranged from 41% smaller to 11% larger. The encoder was tuned on the same 9.
+- Screenshots and pages of text come out smaller, because the encoder stores letters once. Over 11 of them
+  that was 61% on average by SSIMULACRA2. `cjxl` can do much the same with `--patches=1`, and then it was
+  45%. It needs flat ground: over 7 pages with faint noise behind the text, files were 1% larger, and 5% at
+  worst.
+- The same quality number gives sharp drawings fewer bytes than in `cjxl`, and less detail. Blue rings on
+  black at quality 90 take half the bytes and score 33 dB, where `cjxl` scores 36.
+- Lossless files are smaller than `cjxl` makes them at its default effort. Two photos took 2 and 3% less, 18
+  transparent drawings and renders 0.4 to 41% less, and 19 screenshots and pages of text 2 to 85% less. Against
+  lossless WebP those 19 ranged from 19% smaller to 10% larger, and were 6% smaller on average.
+- Lossless 16-bit photos take 2 to 3% less than from `cjxl`, over 4 of them.
+
+The times are from version 0.33.2 on an Ampere server, and were not measured there again. On a 2.6 GHz Xeon, this
+version takes 30% less CPU time than that one to encode a photo at quality 90, 18% less to open it and write a PNG, and
+10% less to store it exactly.
+
+- Encoding a 2268x1512 photo takes 0.6 s on one Ampere core. Drawings with few colors can take longer,
+  because the encoder also tries to store them exactly. A 2600x2200 page of text takes 2.3 s at quality 90.
+  Above about a megapixel it first tries an eighth of the picture, and skips the exact file
+  if that looks much larger.
+- Lossless files take time. Every group of 1024x1024 pixels gets a context tree of its own. A 2268x1512 photo takes 4 s
+  to store exactly on one core, where `cjxl` takes 4.2 s, and 1.6 s to open, where `djxl` takes 1.3 s. Two pages of text
+  took 1.5 and 1.9 times as long as in `cjxl`, and those 18 drawings and renders 0.6 to 2.4 times.
+- Lossless photos skip the search for repeats. It takes five times as long, and made none of 16 photos
+  smaller. Drawings with more than 16 colors skip it in groups where nearly nothing repeats, such as shaded ones.
+- Threads help with groups of 256x256 pixels, or 1024x1024 in lossless files, so small pictures gain little. On four
+  cores, a 2268x1512 photo takes 0.23 s instead of 0.6 s at quality 90, and 1.1 s instead of 4 s without loss. Opening
+  the lossless file and writing a PNG takes 0.7 s instead of 1.6 s. More threads take more memory: that lossless photo
+  needs 222 MB on four cores and 80 MB on one. Block means still use one thread. So does WebAssembly, where only
+  `encodeTiles` can use more.
 
 ## Test
 
