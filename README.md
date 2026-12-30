@@ -334,6 +334,10 @@ of `djxl`'s, except on the PQ curve, where `djxl` itself isn't exact near black.
 With Valgrind installed, `node cli/speed.mjs OLD_BJXL out/bjxl` compares how many instructions two builds take to
 encode and decode ten pictures. CI runs it against the last release, and fails if one takes over 10% more.
 
+`cli/compare.sh` runs all of these, and compares the working tree with the last commit, or with another one that you
+name: the files both make, the pixels they decode, memory and speed. After an upgrade of Blood, all of that has to stay
+the same. It takes about four minutes on four cores. Pictures and `.jxl` files named after the commit are compared too.
+
 ## Licence
 
 [MIT](LICENSE). The encoder in `jxl/` is a port of

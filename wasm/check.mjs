@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { crc32, deflateSync } from "node:zlib";
+import { crc32, deflateSync, inflateSync } from "node:zlib";
 import { initSync, JxlImage } from "jxl-oxide-wasm";
 import { convert, decode as decodeInWasm, decodeFrames, decodeJpeg, decodePart, decodeRows, encode, encodeFrames, encodeJpeg, encodeTile, encodeTiles, probe } from "./convert.mjs";
 
@@ -136,19 +136,43 @@ function djxl(file, { w, h, channels }, ...options) {
   return { decoded: pam.subarray(start) };
 }
 
-/**
- * Pixels this repository's decoder makes of a file for a picture, or why it can't, and the lossless
- * file made from its result, and its PNG file.
- */
+/** Pixels of a PNG file with 8 bits per sample and no palette, as the command-line tool writes. */
+function unpng(file) {
+  const [w, h] = [file.readUInt32BE(16), file.readUInt32BE(20)];
+  const channels = { 2: 3, 6: 4 }[file[25]];
+  if (file[24] !== 8 || !channels) throw new Error("another kind of PNG file");
+  const data = [];
+  for (let at = 8; at < file.length; at += 12 + file.readUInt32BE(at)) {
+    if (file.toString("latin1", at + 4, at + 8) === "IDAT") data.push(file.subarray(at + 8, at + 8 + file.readUInt32BE(at)));
+  }
+  const rows = inflateSync(Buffer.concat(data));
+  const row = w * channels;
+  const pixels = Buffer.alloc(row * h);
+  for (let y = 0; y < h; y++) {
+    const filter = rows[y * (row + 1)];
+    for (let i = 0; i < row; i++) {
+      const at = y * row + i;
+      const left = i < channels ? 0 : pixels[at - channels];
+      const up = y === 0 ? 0 : pixels[at - row];
+      const corner = i < channels || y === 0 ? 0 : pixels[at - row - channels];
+      const [a, b, c] = [Math.abs(up - corner), Math.abs(left - corner), Math.abs(left + up - 2 * corner)];
+      const guess = [0, left, up, (left + up) >> 1, a <= b && a <= c ? left : b <= c ? up : corner][filter];
+      pixels[at] = rows[y * (row + 1) + 1 + i] + guess;
+    }
+  }
+  return { w, h, channels, pixels };
+}
+
+/** Pixels this repository's decoder makes of a file for a picture, or why it can't, and its PNG file. */
 function decodeOurselves(file, source) {
   writeFileSync(join(dir, "b.jxl"), file);
   const run = spawnSync(process.argv[3], [join(dir, "b.jxl"), join(dir, "b.png")], { encoding: "utf8" });
   if (run.error) throw run.error;
   if (run.status !== 0) return { problem: `refused: ${run.stderr || run.signal}` };
-  // The shortest way to the pixels of a PNG file. Lossless files are checked on their own.
   const png = readFileSync(join(dir, "b.png"));
-  const again = convert(module, png, { quality: 100 });
-  return { ...decode(again, source), again, png };
+  const { w, h, channels, pixels } = unpng(png);
+  if ([w, h, channels].join() !== [source.w, source.h, source.channels].join()) return { problem: `decoded as ${w}x${h}x${channels}` };
+  return { decoded: pixels, png };
 }
 
 /** Pixels of a file with samples that are fractions, which `djxl` only writes as fractions. */
@@ -618,7 +642,7 @@ for (const [name, curve, expected] of [
     const kept = made === lossy || name === "Display P3" ? inWasm.icc.length > 0 : icc.equals(inWasm.icc);
     check(`${kind} with ${name}, decoded in wasm`, !kept && "profile changed");
     // The same pixels and profile make the same file again.
-    if (kind === "lossless") check(`${name} there and back`, !ours.again || Buffer.compare(ours.again, lossless) ? "a different file" : undefined);
+    if (kind === "lossless") check(`${name} there and back`, ours.problem ?? (Buffer.compare(convert(module, ours.png, { quality: 100 }), lossless) && "a different file"));
   }
 }
 

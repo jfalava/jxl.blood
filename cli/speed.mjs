@@ -2,6 +2,9 @@
 // newer one takes many more. Unlike times, these counts hardly depend on the machine or on what else it runs. They
 // don't show slower memory access.
 // Usage: node cli/speed.mjs OLD_BJXL NEW_BJXL, with Valgrind installed
+// With `--times` after them, it shows how long both take on one core and on all instead, and never fails. That also
+// tells whether the same instructions take longer, or threads wait for each other. Nothing else should run then. The
+// same build gets results up to 3% apart on one core, and up to 10% on all.
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
@@ -95,7 +98,36 @@ async function count(build, ...files) {
   return Number(stderr.match(/I\s+refs:\s+([\d,]+)/)[1].replaceAll(",", ""));
 }
 
-const builds = process.argv.slice(2);
+const builds = process.argv.slice(2, 4);
+
+/** How often each build does the same work for `showTimes`. */
+const ROUNDS = 7;
+
+async function showTimes() {
+  const [source, made] = [join(dir, "a.png"), join(dir, "made")];
+  // Several groups in both directions, also in the lossless file, where they have 1024 pixels on a side.
+  writeFileSync(source, png(2400, 1600, photo));
+  for (const quality of ["90", "100"]) await run(builds[0], [source, join(dir, `${quality}.jxl`), quality]);
+  for (const [name, ...files] of [
+    ["encode a large photo", source, `${made}.jxl`, "90"],
+    ["decode a large photo", join(dir, "90.jxl"), `${made}.png`],
+    ["decode a large photo, lossless", join(dir, "100.jxl"), `${made}.png`],
+  ]) {
+    for (const cores of [1, availableParallelism()]) {
+      const fastest = [Infinity, Infinity];
+      for (let i = 0; i < ROUNDS * 2; i++) {
+        // In turns, so that neither gains from being second. Other programs only ever make a run slower.
+        const k = (i + (i >> 1)) % 2;
+        const began = performance.now();
+        await run("taskset", ["-c", `0-${cores - 1}`, builds[k], ...files]);
+        fastest[k] = Math.min(fastest[k], performance.now() - began);
+      }
+      const [old, now] = fastest;
+      console.log(`       ${name}: ${(now / 1000).toFixed(2)} s on ${cores} ${cores === 1 ? "core" : "cores"}, ${(now / old).toFixed(2)} times the old build's`);
+    }
+  }
+}
+
 const results = [];
 const jobs = Object.entries(PICTURES).map(([name, [file, quality]], i) => async () => {
   const [source, packed] = [join(dir, `${i}.png`), join(dir, `${i}.jxl`)];
@@ -110,7 +142,8 @@ const jobs = Object.entries(PICTURES).map(([name, [file, quality]], i) => async 
 });
 
 try {
-  await Promise.all(Array.from({ length: availableParallelism() }, async () => {
+  if (process.argv[4] === "--times") await showTimes();
+  else await Promise.all(Array.from({ length: availableParallelism() }, async () => {
     for (let job = jobs.shift(); job; job = jobs.shift()) await job();
   }));
 } finally {
