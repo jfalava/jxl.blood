@@ -659,6 +659,22 @@ function cjxl(file, ...options) {
     }
   }
 
+  // Transparency in other ways: a mask, whose two values `cjxl` puts in a palette, and a strip that it halves in height so
+  // often that rows depend on groups far below.
+  const shapes = [["a mask", 600, 560, (x, y) => (Math.hypot(x - 300, y - 280) < 200 ? 255 : 0)], ["a strip", 24, 9000, (x, y) => (x + 3 * y) % 256]];
+  for (const [kind, w, h, alpha] of shapes) {
+    const source = picture(w, h, { texture: 9, clear: true });
+    for (let i = 0; i < w * h; i++) source.pixels[i * 4 + 3] = alpha(i % w, Math.floor(i / w));
+    source.file = png(w, h, 4, source.pixels);
+    for (const options of [["-d", "1"], ["-d", "1", "-p"]]) {
+      const name = `cjxl ${options.join(" ")}, ${kind}`;
+      const file = cjxl(source.file, ...options);
+      const { decoded, problem } = djxl(file, source);
+      check(name, problem);
+      checkDecoder(name, file, source, decoded);
+    }
+  }
+
   // Lossy gray, which our decoder returns as three equal channels.
   const [w, h] = [300, 280];
   const gray = { w, h, channels: 1, pixels: Buffer.from(sources.smooth.pixels.filter((_, i) => i % 3 === 0)) };

@@ -83,16 +83,16 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
   checkCanvas("noisy", 15, 20);
   // A ramp that shifts each row exercises both directions of progressive alpha reconstruction.
   for (let i = 3; i < rgba.length; i += 4) rgba[i] = (i >> 2) & 255;
-  const { file, back } = checkCanvas("transparent noisy", 17, 36);
+  const { file, back } = checkCanvas("transparent noisy", 17, 25);
   // With every pass present the full-sheet preview and the strip decoder must agree, even at joins.
   deepStrictEqual(back, decodePart(module, file).rgba, "Strip and full-sheet colors differ");
   // Random alpha leaves much more compressed data live alongside the color planes.
   state = 13;
   for (let i = 0; i < rgba.length; i++) rgba[i] = random(256);
   state = saved;
-  checkCanvas("random RGBA", 20, 38);
+  checkCanvas("random RGBA", 20, 27);
   // Almost lossless fills both coefficient passes and keeps a much larger file live during decode.
-  checkCanvas("quality-99 random RGBA", 30, 38, 99);
+  checkCanvas("quality-99 random RGBA", 30, 33, 99);
 
   // The JS canvas alone takes another 31.64 MiB at 4K.
   const gradient = new Uint8ClampedArray(3840 * 2160 * 4);
@@ -103,15 +103,15 @@ WebAssembly.Instance = class extends WebAssembly.Instance {
     gradient[i + 2] = (x + y) & 255;
     gradient[i + 3] = (x + 3 * y) & 255;
   }
-  checkCanvas("4K transparent", 17, 60, 90, gradient, 3840);
+  checkCanvas("4K transparent", 17, 33, 90, gradient, 3840);
   // Noise fills both coefficient passes. The encoded JS result takes another 13.2 MiB.
   state = 13;
   for (let i = 0; i < gradient.length; i++) gradient[i] = random(256);
   state = saved;
-  checkCanvas("4K random RGBA", 36, 64, 90, gradient, 3840);
+  checkCanvas("4K random RGBA", 36, 45, 90, gradient, 3840);
   // At Q99 the file and canvas take 55.6 MiB in JS. Neither direction can afford
   // to join the finished sections or rows into another full buffer in Wasm.
-  checkCanvas("4K quality-99 random RGBA", 60, 64, 99, gradient, 3840);
+  checkCanvas("4K quality-99 random RGBA", 60, 57, 99, gradient, 3840);
   // Shapes on flat ground. The encoder needs the whole picture to find where they repeat, and tries an exact file.
   gradient.fill(255);
   for (let i = 0; i < gradient.length; i += 4) {

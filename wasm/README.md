@@ -67,7 +67,7 @@ This is the most WebAssembly memory that a call took at quality 90, in MiB:
 | Picture | `encode`, 2400x1600 | `decode`, 2400x1600 | `encode`, 4096x4096 | `decode`, 4096x4096 |
 | --- | ---: | ---: | ---: | ---: |
 | Photo | 7 | 15 | 15 | 26 |
-| Photo with transparency | 11 | 31 | 21 | **108** |
+| Photo with transparency | 11 | 20 | 21 | 33 |
 | Photo above a blank half | 23 | 14 | 87 | 26 |
 | Page of text | 51 | 27 | 104 | 33 |
 | Drawing with few colors | 52 | 27 | 101 | 33 |
@@ -80,8 +80,8 @@ function, which is 4 MiB at a width of 4096. Then even the 4096x4096 drawing tak
 
 For an isolate, that means:
 
-- Photos, pages of text and drawings of 4096x4096 fit both ways. Decoding such a drawing takes 97 MiB with its pixels.
-- Photos with transparency fit up to 3840x2160, where decoding takes 87 MiB with the pixels.
+- Photos, pages of text and drawings of 4096x4096 fit both ways, and so do photos with transparency. Decoding takes up
+  to 98 MiB with the pixels.
 - Some files from other encoders have to be in memory whole to be decoded: lossless ones that load progressively, lossy
   ones that `cjxl -m 1` makes, and those with film grain, premultiplied transparency or fewer pixels than they show.
   They take up to 50 bytes per pixel with the result, so set `maxPixels` to 2 million for files you don't know.
