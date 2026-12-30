@@ -17,22 +17,15 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      # Keep in step with `toolchain` in workspace.blood.
-      BLOOD_VERSION: 0.0.26
-      BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The speed check needs the last release.
           fetch-depth: 0
-      - name: Install Blood, wasm-ld, djxl and Valgrind
+      # Installs the version that workspace.blood pins.
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
+      - name: Install wasm-ld, djxl and Valgrind
         run: |
-          curl -fsSLo "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
-          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
-          mkdir "$RUNNER_TEMP/blood"
-          tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
           sudo apt-get update
           sudo apt-get install -y clang lld libjxl-tools valgrind
       - run: npm install --no-save jxl-oxide-wasm@0.12.6

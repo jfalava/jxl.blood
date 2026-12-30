@@ -1,26 +1,21 @@
 #!/usr/bin/env bash
-# Installs what CI has, for Amp orbs. Versions come from .github/workflows/ci.yml, so there is only one place to change.
+# Installs what CI has, for Amp orbs. Blood's version comes from workspace.blood and the rest from
+# .github/workflows/ci.yml, so there is only one place to change.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 ci=.github/workflows/ci.yml
-version=$(sed -n 's/^ *BLOOD_VERSION: *//p' "$ci")
-sha256=$(sed -n 's/^ *BLOOD_SHA256: *//p' "$ci")
-home="$HOME/.local/share/blood-$version"
+version=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
 
-if ! [ -x "$home/blood" ]; then
+if [ "$(readlink "$HOME/.blood/default")" != "toolchains/v$version" ]; then
   echo "Blood $version"
-  new=$(mktemp -d)
-  trap 'rm -rf "$new"' EXIT
-  curl --compressed -fsSLo "$new/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
-  echo "$sha256  $new/blood.tar.gz" | sha256sum -c
-  mkdir -p "$home.new"
-  tar xzf "$new/blood.tar.gz" -C "$home.new"
-  rm -rf "$home"
-  mv "$home.new" "$home"
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSLo "$installer" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+  sh "$installer" --version "$version"
 fi
 mkdir -p "$HOME/.local/bin"
-ln -sfn "$home/blood" "$HOME/.local/bin/blood"
+ln -sfn "$HOME/.blood/bin/blood" "$HOME/.local/bin/blood"
 grep -qs 'HOME/.local/bin' "$HOME/.profile" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.profile"
 export PATH="$HOME/.local/bin:$PATH"
 

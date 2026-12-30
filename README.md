@@ -13,7 +13,7 @@ This is an experiment: Blood is pre-alpha, and so is this.
 
 ## Build
 
-You need Blood 0.0.26 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
+You need Blood 0.0.27 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
 `BLOOD_WASM_LD` can point to.
 
 ```sh
