@@ -17,8 +17,19 @@ priv const PARTS_SIDE: u64 = 1024
 
 /// Marks a pixel as ground, whose color is in the low bits.
 priv const GROUND: u32 = 1 << 24
-/// Marks a pixel as belonging to a shape, whose number is in the low bits.
-priv const SHAPE: u32 = 1 << 31
+/// Marks a pixel as belonging to a shape. Ground has 1 if the pixel has the color of its ground itself, from
+/// `NAMED` on the number of that color, or 2 to 10 for the neighbor it got its ground from. That is slower to
+/// read, but any number of colors fits in a byte per pixel.
+priv const SHAPE: u8 = 255
+priv const NAMED: u64 = 11
+
+/// Which pixels are ground, and the colors with a number.
+priv struct Ground { priv marks: Vec<u8>, priv named: Vec<u32> }
+
+/// Pixels in a row in the queue of [[find_ground]] whose ground has the same color, up to `end`. Their neighbors
+/// get `mark`, or the way back if it is 0.
+@derive(Copy)
+priv struct Front { priv color: u32, priv mark: u8, priv end: u64 }
 
 /// A shape: its colors row by row, with `GROUND` in the high bits, or 0 where it has no pixel.
 priv struct Part {
@@ -60,9 +71,20 @@ priv fn is_near(a: u32, b: u32, reach: i32) -> bool {
     true
 }
 
+/// The color of the ground that a pixel belongs to.
+priv fn Ground.color<T: Sample + Copy>(g: Ground, rgba: [T], w: u64, start: u64) -> u32 {
+    let at = start
+    loop {
+        let mark = g.marks[at].to_u64()
+        if mark >= NAMED { return g.named[mark - NAMED] }
+        if mark == 1 { return GROUND | rgb_at<T>(rgba, at) }
+        at = at + (mark - 2) / 3 * w + (mark - 2) % 3 - w - 1
+    }
+}
+
 /// Marks the ground: flat areas, and the pixels around them of about the same color. Returns nothing if
 /// less than a sixth of the picture is flat. Photos stay under that, even with an empty sky.
-priv fn find_ground<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Option<Vec<u32>> {
+priv fn find_ground<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Option<Ground> {
     let (across, down) = (w / 4, h / 4)
     if across < 3 || down < 3 { return .None }
     let flat = Vec.filled<bool>(across * down, false)
@@ -87,88 +109,132 @@ priv fn find_ground<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Option<Vec<u
     }
     if cells * 6 < across * down { return .None }
 
-    let marks = Vec.filled<u32>(w * h, 0)
-    let edge: Vec<u64> = []
+    let marks = Vec.filled<u8>(w * h, 0)
+    let named: Vec<u32> = []
+    let numbers = Map.new<u32, u8>()
+    // First the corners of flat cells, then the pixels that the last step added. Places fit, as sides have 16 bits.
+    let edge: Vec<u32> = []
+    let fronts: Vec<Front> = []
     for cy in 1..down - 1 {
         for cx in 1..across - 1 {
             let cell = cy * across + cx
             if !flat[cell] { continue }
             let at = cy * 4 * w + cx * 4
-            let mark = GROUND | rgb_at<T>(rgba, at)
             let inside = flat[cell - 1] && flat[cell + 1] && flat[cell - across] && flat[cell + across]
                 && flat[cell - across - 1] && flat[cell - across + 1] && flat[cell + across - 1] && flat[cell + across + 1]
-            for i in 0..16u64 {
-                marks[at + i / 4 * w + i % 4] = mark
-                if !inside { edge.push(at + i / 4 * w + i % 4) }
+            for i in 0..16u64 { marks[at + i / 4 * w + i % 4] = 1 }
+            if inside { continue }
+            edge.push(at.to_u32())
+            let color = GROUND | rgb_at<T>(rgba, at)
+            if fronts.len() == 0 || fronts[fronts.len() - 1].color != color {
+                if numbers.lookup(color) is .None && NAMED + named.len() < SHAPE.to_u64() {
+                    numbers.insert(color, (NAMED + named.len()).to_u8())
+                    named.push(color)
+                }
+                fronts.push(Front { color, mark: numbers.lookup(color) ?? 0, end: 0 })
             }
+            fronts[fronts.len() - 1].end = edge.len()
         }
     }
-    for _ in 0..GROUND_STEPS {
-        let next: Vec<u64> = []
-        for at in edge {
-            let mark = marks[at]
-            let (x, y) = (at % w, at / w)
-            for ny in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) {
-                for nx in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
-                    let n = ny * w + nx
-                    if marks[n] != 0 || !is_near(mark, rgb_at<T>(rgba, n), GROUND_REACH) { continue }
-                    marks[n] = mark
-                    next.push(n)
+    for step in 0..GROUND_STEPS {
+        let side: u64 = if step == 0 { 4 } else { 1 }
+        let next: Vec<u32> = []
+        let from: u64 = 0
+        for front in mut fronts {
+            for pos in edge[from..front.end] {
+                let at = pos.to_u64()
+                let (x, y) = (at % w, at / w)
+                for ny in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + side + 1, h) {
+                    for nx in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + side + 1, w) {
+                        let n = ny * w + nx
+                        if marks[n] != 0 { continue }
+                        let color = rgb_at<T>(rgba, n)
+                        if !is_near(front.color, color, GROUND_REACH) { continue }
+                        marks[n] = if front.mark != 0 { front.mark } else if front.color == GROUND | color { 1 } else {
+                            let dx = std.num.clamp(nx, x, x + side - 1) + 1 - nx
+                            let dy = std.num.clamp(ny, y, y + side - 1) + 1 - ny
+                            (2 + dy * 3 + dx).to_u8()
+                        }
+                        next.push(n.to_u32())
+                    }
                 }
             }
+            from = front.end
+            front.end = next.len()
         }
         edge = move next
         if edge.len() == 0 { break }
     }
-    .Some(marks)
+    .Some(Ground { marks, named })
 }
 
 /// The different shapes that stand on ground of one color, with every place they appear in.
-priv fn find_shapes<T: Sample + Copy>(rgba: [T], w: u64, h: u64, mut marks: Vec<u32>) -> Vec<Part> {
+priv fn find_shapes<T: Sample + Copy>(rgba: [T], w: u64, h: u64, mut g: Ground) -> Vec<Part> {
     let out: Vec<Part> = []
     let known = Map.new<u64, u64>()
-    let left: Vec<u64> = []
-    let mark = SHAPE
+    let left: Vec<u32> = []
+    let pixels: Vec<u32> = []
     for start in 0..w * h {
-        if marks[start] != 0 { continue }
-        mark += 1
-        marks[start] = mark
-        left.push(start)
+        if g.marks[start] != 0 { continue }
+        g.marks[start] = SHAPE
+        left.push(start.to_u32())
+        pixels.clear()
         let (x0, x1) = (start % w, start % w)
         let (y0, y1) = (start / w, start / w)
         let ground: u32 = 0
         let usable = true
         while left.len() > 0 {
-            let at = left.pop() ?? 0
-            let (x, y) = (at % w, at / w)
-            x0 = std.num.min(x0, x)
-            x1 = std.num.max(x1, x)
+            // Mark the rest of its row, then look for more in the rows above and below.
+            let at = (left.pop() ?? 0).to_u64()
+            let y = at / w
+            let (first, last) = (at % w, at % w)
+            while first > 0 && g.marks[y * w + first - 1] == 0 {
+                first -= 1
+                g.marks[y * w + first] = SHAPE
+            }
+            while last + 1 < w && g.marks[y * w + last + 1] == 0 {
+                last += 1
+                g.marks[y * w + last] = SHAPE
+            }
+            x0 = std.num.min(x0, first)
+            x1 = std.num.max(x1, last)
             y1 = std.num.max(y1, y)
+            if x1 - x0 >= MOST_SIDE || y1 - y0 >= MOST_SIDE { usable = false }
+            if usable {
+                for x in first..last + 1 { pixels.push((y * w + x).to_u32()) }
+            }
             for ny in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) {
-                for nx in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
+                let open = false
+                for nx in (if first > 0 { first - 1 } else { 0 })..std.num.min(last + 2, w) {
                     let n = ny * w + nx
-                    let m = marks[n]
+                    let m = g.marks[n]
                     if m == 0 {
-                        marks[n] = mark
-                        left.push(n)
-                    } else if m < SHAPE {
-                        if ground == 0 { ground = m }
-                        if m != ground { usable = false }
+                        if !open {
+                            g.marks[n] = SHAPE
+                            left.push(n.to_u32())
+                        }
+                        open = true
+                        continue
+                    }
+                    open = false
+                    if usable && m != SHAPE {
+                        let color = g.color<T>(rgba, w, n)
+                        if ground == 0 { ground = color }
+                        if color != ground { usable = false }
                     }
                 }
             }
         }
         let (pw, ph) = (x1 - x0 + 1, y1 - y0 + 1)
-        if !usable || ground == 0 || pw > MOST_SIDE || ph > MOST_SIDE { continue }
-        let colors = Vec.with_capacity<u32>(pw * ph)
-        let key = mixed(mixed(ground.to_u64(), pw), ph)
-        for i in 0..pw * ph {
-            let at = (y0 + i / pw) * w + x0 + i % pw
-            let color = if marks[at] == mark { GROUND | rgb_at<T>(rgba, at) } else { 0 }
-            colors.push(color)
-            key = mixed(key, color.to_u64())
+        if !usable || ground == 0 { continue }
+        let colors = Vec.filled<u32>(pw * ph, 0)
+        for pos in pixels {
+            let at = pos.to_u64()
+            colors[(at / w - y0) * pw + (at % w - x0)] = GROUND | rgb_at<T>(rgba, at)
         }
         if !is_drawn(colors, ground) { continue }
+        let key = mixed(mixed(ground.to_u64(), pw), ph)
+        for color in colors { key = mixed(key, color.to_u64()) }
         let place = y0 << 32 | x0
         if known.lookup(key) is .Some(n) {
             // Different shapes with the same key are too rare to handle: the later one isn't stored.
@@ -224,8 +290,8 @@ priv fn mixed(key: u64, v: u64) -> u64 {
 /// Finds the parts worth storing, and lays them out in a picture of their own, in rows of about equal
 /// height.
 priv fn find_parts<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, distance: f32) -> Option<Parts> {
-    let .Some(marks) = find_ground<T>(rgba, w, h) else { return .None }
-    let found = find_shapes<T>(rgba, w, h, mut marks)
+    let .Some(ground) = find_ground<T>(rgba, w, h) else { return .None }
+    let found = find_shapes<T>(rgba, w, h, mut ground)
     let order: Vec<u64> = []
     let area: u64 = 0
     let widest: u64 = 0
