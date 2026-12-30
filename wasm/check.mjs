@@ -436,6 +436,43 @@ for (const [quality, w, h, texture] of [[100, 300, 170, 0], [80, 300, 170, 0], [
     check("alpha across odd canvas bands", rgba.some((v, i) => i % 4 === 3 && back[i] !== v) && "alpha changed");
   }
 }
+// A function that returns rows makes the same file as all pixels at once, and only pictures that need it are read as a
+// whole: those with few colors, and pages that are mostly flat.
+{
+  const [w, h] = [530, 1030];
+  const photo = picture(w, h, { texture: 24 }).pixels;
+  const clear = picture(w, h, { texture: 24, clear: true }).pixels;
+  const opaque = (color) => Uint8ClampedArray.from({ length: w * h * 4 }, (_, i) => (i % 4 === 3 ? 255 : color(i >> 2, i % 4)));
+  for (const [name, passes, rgba] of [
+    ["a photo", 2, opaque((i, c) => photo[i * 3 + c])],
+    ["a photo with transparency", 3, new Uint8ClampedArray(clear)],
+    ["a drawing", 2, opaque((i) => (i % 40 < 9 && (i / w) % 30 < 12 ? 0 : 255))],
+    ["a photo on a page", 3, opaque((i, c) => (i < w * 500 ? photo[i * 3 + c] : 255))],
+    ["a clear page with a photo", 4, new Uint8ClampedArray(clear).fill(0, w * 500 * 4)],
+  ]) {
+    let read = 0;
+    let outside = false;
+    const file = encode(module, (y, rows) => {
+      read += rows;
+      outside ||= !(y >= 0 && rows > 0 && y + rows <= h);
+      return rgba.slice(y * w * 4, (y + rows) * w * 4);
+    }, w, h);
+    check(`rows of ${name}`, Buffer.compare(file, convert(module, png(w, h, 4, Buffer.from(rgba)))) && "a different file");
+    check(`all rows of ${name}`, Buffer.compare(file, encode(module, rgba, w, h)) && "a different file");
+    // Rows around the bands get read more often.
+    const most = passes * (h + 8 * 5);
+    check(`reads of ${name}`, outside ? "asked for rows outside" : read > most && `${read} rows, expected at most ${most}`);
+  }
+  for (const [name, extra] of [["too few rows", -1], ["too many rows", 1]]) {
+    let message = "encoded";
+    try {
+      encode(module, (_, rows) => new Uint8Array((rows + extra) * w * 4), w, h);
+    } catch (error) {
+      message = error.message;
+    }
+    check(name, !/four bytes per pixel/.test(message) && message);
+  }
+}
 // The output can be larger than the input. maxBytes is inclusive, even on that path.
 {
   const { pixels, file } = picture(1, 1, { clear: true });

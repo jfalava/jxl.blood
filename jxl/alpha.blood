@@ -21,17 +21,42 @@ priv const ALL_DC_CONTEXTS: u64 = 104
 /// for the high two bits of a folded difference from 16-bit input.
 priv const DETAIL_BITS: u32 = 10
 priv const DETAIL_LONG: u32 = 1020
+/// The contexts left over say how often the token before repeats, once to 5120 times. Most masks are long runs.
+priv const DETAIL_AGAIN: u32 = 59 << 10
 
 priv fn pack_detail(tokens: Vec<u32>, mut histograms: Vec<Histogram>) -> Vec<u16> {
     let packed = Vec.with_capacity<u16>(tokens.len())
+    let last = std.u32.MAX // no token
+    let more: u32 = 0
     for t in tokens {
+        if t == last {
+            more += 1
+            continue
+        }
+        if more > 0 { pack_again(last, more, mut packed, mut histograms) }
+        last = t
+        more = 0
         let context = (t >> 24).to_u64()
         let value = t & 0xff_ffff
         histograms[context].counts[encode_uint(value).token] += 1
         histograms[context].total += 1
         push_ac(mut packed, context - MEANS_CONTEXTS, value, DETAIL_BITS, DETAIL_LONG)
     }
-    packed
+    if more > 0 { pack_again(last, more, mut packed, mut histograms) }
+    packed.view_of().to_vec()
+}
+
+/// Repeats the last token `more` times.
+priv fn pack_again(token: u32, more: u32, mut packed: Vec<u16>, mut histograms: Vec<Histogram>) {
+    let context = (token >> 24).to_u64()
+    histograms[context].counts[encode_uint(token & 0xff_ffff).token] += more
+    histograms[context].total += more.to_u64()
+    let left = more
+    while left > 0 {
+        let n = std.num.min(left, 65_536 - DETAIL_AGAIN)
+        packed.push((DETAIL_AGAIN + n - 1).to_u16())
+        left -= n
+    }
 }
 
 /// More properties a tree can split on: how the pixels around differ from each other.
@@ -57,56 +82,180 @@ pub struct Shades {
     priv shift: u32,
 }
 
-/// Halves the transparency of a picture. The finest details always come in groups:
-/// compute them from RGBA later instead of holding a second half-plane here.
-priv fn new_shades<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Shades {
-    // Split each row of vertical means immediately, before moving to the next pair.
-    let rows = (h + 1) / 2
-    let row = Plane { w, h: 1, px: Vec.filled<i32>(w, 0) }
-    let (left, detail) = split_planes(w, rows, true)
-    for y in 0..rows {
-        let first = 2 * y * w * 4
-        let second = std.num.min(2 * y + 1, h - 1) * w * 4
-        for x in 0..w {
-            let at = x * 4 + 3
-            row.px[x] = pair_mean(Sample.level<T>(rgba[first + at]).to_i32(), Sample.level<T>(rgba[second + at]).to_i32())
-        }
-        halve(row, true, mut left, mut detail)
-    }
-    let lost: Vec<Plane> = [move detail]
-    let halved: Vec<(u64, u64)> = [(1, 1)]
-    let (across, down) = (1u64, 1u64)
-    for i in 2..HALVINGS {
+/// The transparency of a picture while its rows come in, one row of groups after the other.
+pub struct Fade {
+    priv shades: Shades,
+    /// What is left after two halvings each way.
+    priv left: Plane,
+    /// For each group, what the first halving lost, and what the next three did.
+    priv finest: Vec<Vec<u16>>,
+    priv fine: Vec<Vec<u16>>,
+    priv histograms: Vec<Histogram>,
+}
+
+/// The channels that a band can't finish, counted from the coarsest one.
+priv const LATE_CHANNELS: u64 = 3
+
+priv fn new_fade<T: Sample + Copy>(w: u64, h: u64) -> Fade {
+    // What each halving after the first one loses. The channels start with what is left and go back from there.
+    let size = (w, (h + 1) / 2)
+    let (across, down) = (0u64, 1u64)
+    let lost: Vec<(u64, u64)> = []
+    let halved: Vec<(u64, u64)> = []
+    for i in 1..HALVINGS {
         let width = i % 2 == 1
         if width { across += 1 } else { down += 1 }
-        let (half, rest) = split_planes(left.w, left.h, width)
-        halve(left, width, mut half, mut rest)
-        left = move half
-        lost.push(move rest)
+        let (half, rest) = half_sizes(size.0, size.1, width)
+        size = half
+        lost.push(rest)
         halved.push((across, down))
     }
-    let channels: Vec<Plane> = [move left]
+    let channels: Vec<Plane> = [Plane { w: size.0, h: size.1, px: [] }]
     let places: Vec<(u64, u64)> = [(across, down)]
     for back in 1..HALVINGS {
-        let blank = Plane { w: 0, h: 0, px: [] }
-        channels.push(std.mem.replace<Plane>(mut lost[HALVINGS - 1 - back], move blank))
+        let (rw, rh) = lost[HALVINGS - 1 - back]
+        channels.push(Plane { w: rw, h: rh, px: [] })
         places.push(halved[HALVINGS - 1 - back])
     }
     let small: u64 = 0
     while small < channels.len() && channels[small].w <= GROUP && channels[small].h <= GROUP { small += 1 }
+    // The others become tokens at once.
+    for i in std.num.max(small, LATE_CHANNELS)..channels.len() { channels[i] = Plane { w: 0, h: 0, px: [] } }
+
     let shift: u32 = if is_deep<T>() { 8 } else { 0 }
     let twigs: Vec<Twig> = []
     let root = lost_twigs(shift, mut twigs)
-    Shades { channels: move channels, halved: move places, small, twigs: move twigs, root, shift }
+    let (lw, lh) = ((w + 3) / 4, (h + 3) / 4)
+    Fade {
+        shades: Shades { channels: move channels, halved: move places, small, twigs: move twigs, root, shift },
+        left: Plane { w: lw, h: lh, px: Vec.with_capacity<i32>(lw * lh) },
+        finest: [], fine: [], histograms: Vec.filled<Histogram>(ALL_DC_CONTEXTS, no_counts()),
+    }
+}
+
+/// Adds the row of groups that starts at `y`. `rgba` has its rows from `top` on, with `AROUND` more above and below.
+pub fn Fade.add<T: Sample + Copy>(mut f: Fade, rgba: [T], w: u64, h: u64, top: u64, y: u64) {
+    let across = count_for(w, GROUP)
+    for i in 0..across {
+        let tokens = finest_tokens<T>(f.shades, rgba, w, h, top, i * GROUP, y)
+        f.finest.push(pack_detail(tokens, mut f.histograms))
+    }
+    // The rows around are enough for the neighbors that the second halving of the height looks at.
+    let rows = rgba.len() / (w * 4)
+    let row = Plane { w, h: 1, px: Vec.filled<i32>(w, 0) }
+    let (means, first) = split_planes(w, (rows + 1) / 2, true)
+    for n in 0..(rows + 1) / 2 {
+        let above = 2 * n * w * 4
+        let below = std.num.min(2 * n + 1, rows - 1) * w * 4
+        for x in 0..w {
+            let at = x * 4 + 3
+            row.px[x] = pair_mean(Sample.level<T>(rgba[above + at]).to_i32(), Sample.level<T>(rgba[below + at]).to_i32())
+        }
+        halve(row, true, mut means, mut first)
+    }
+    let (lower, second) = split_planes(means.w, means.h, false)
+    halve(means, false, mut lower, mut second)
+    let (left, third) = split_planes(lower.w, lower.h, true)
+    halve(lower, true, mut left, mut third)
+
+    let tokens = Vec.filled<Vec<u32>>(across, [])
+    f.keep(LATE_CHANNELS, third, y - top, mut tokens)
+    f.keep(LATE_CHANNELS + 1, second, y - top, mut tokens)
+    f.keep(LATE_CHANNELS + 2, first, y - top, mut tokens)
+    for t in tokens { f.fine.push(pack_detail(t, mut f.histograms)) }
+    let skipped = (y - top) / 4
+    for v in left.px[skipped * left.w..std.num.min(skipped + GROUP / 4, left.h) * left.w] { f.left.px.push(v) }
+}
+
+/// Takes a channel of a band, without the `extra` rows of pixels above: as it is if it comes before the groups, or
+/// as tokens for each group.
+priv fn Fade.keep(mut f: Fade, i: u64, p: Plane, extra: u64, mut tokens: Vec<Vec<u32>>) {
+    let (across, down) = f.shades.halved[i]
+    let from = extra >> down
+    let rows = std.num.min(GROUP >> down, p.h - from)
+    if i < f.shades.small {
+        for v in p.px[from * p.w..(from + rows) * p.w] { f.shades.channels[i].px.push(v) }
+        return
+    }
+    for k in 0..tokens.len() {
+        let x = k * GROUP >> across
+        if x >= p.w || rows == 0 { continue }
+        f.shades.code_detail(p.px[from * p.w + x..], std.num.min(GROUP >> across, p.w - x), rows, p.w, mut tokens[k])
+    }
+}
+
+/// Compressed transparency: what comes first, with the block means of each DC group, and with each group in both
+/// passes. The codes are for the last ones.
+pub struct Tones {
+    priv shades: Option<Shades>, priv codes: Codes,
+    priv first: Vec<u32>, priv coarse: Vec<Vec<u32>>, priv fine: Vec<BitWriter>,
+}
+
+priv fn no_tones() -> Tones { Tones { shades: .None, codes: Codes { cluster: [], codes: [] }, first: [], coarse: [], fine: [] } }
+
+/// Goes before the colors, whose tokens take more room, as the codes don't depend on them.
+pub fn Fade.finish(move f: Fade, w: u64, h: u64) -> Tones needs { std.tasks.Tasks } {
+    let Fade { shades: s, left, finest, fine, histograms } = move f
+    for i in LATE_CHANNELS + 1..HALVINGS {
+        let width = i % 2 == 1
+        let (half, rest) = split_planes(left.w, left.h, width)
+        halve(left, width, mut half, mut rest)
+        left = move half
+        s.channels[HALVINGS - i] = move rest
+    }
+    s.channels[0] = move left
+    let first = s.first_tokens()
+    let coarse: Vec<Vec<u32>> = []
+    let dc_across = count_for(w, GROUP * 8)
+    for i in 0..dc_across * count_for(h, GROUP * 8) {
+        coarse.push(s.square_tokens(i % dc_across * GROUP * 8, i / dc_across * GROUP * 8, GROUP * 8, HALVINGS, 3))
+    }
+    count_tokens(first, mut histograms)
+    for tokens in coarse { count_tokens(tokens, mut histograms) }
+    let across = count_for(w, GROUP)
+    let count = finest.len()
+    // For each pass, then for each group. What a band had to leave out goes before the rest of its group.
+    let streams: Vec<Vec<u16>> = []
+    for k in 0..count { streams.push(pack_detail(s.square_tokens(k % across * GROUP, k / across * GROUP, GROUP, 2, 1), mut histograms)) }
+    streams.append_move(move finest)
+    s.channels = []
+
+    let details = histograms[MEANS_CONTEXTS..].to_vec()
+    let codes = build_codes(mut details)
+    let out: Vec<BitWriter> = []
+    let parallel = std.num.max(std.tasks.Tasks.width(), 1)
+    let from: u64 = 0
+    while from < streams.len() {
+        let batch = std.num.min(parallel, streams.len() - from)
+        for k in from..std.num.min(from + batch, count) { streams[k].append_move(std.mem.replace<Vec<u16>>(mut fine[k], [])) }
+        let last = std.tasks.for_n_bounded<BitWriter>(batch, batch, |i| -> BitWriter {
+            let bits = BitWriter.new()
+            let tokens = streams[from + i]
+            if tokens.len() > 0 {
+                bits.write(4, 3) // shared tree, default weights, no transforms
+                write_detail(tokens, codes, mut bits)
+                // Retain only the encoded bytes while building the color streams.
+                bits.bytes = bits.bytes.view_of().to_vec()
+            }
+            bits
+        })
+        for k in from..from + batch { streams[k] = [] }
+        out.append_move(move last)
+        from += batch
+    }
+    Tones { shades: .Some(move s), codes, first, coarse, fine: out }
 }
 
 @inline(always)
 priv fn pair_mean(first: i32, second: i32) -> i32 { (first + second + (if first > second { 1 } else { 0 })) >> 1 }
 
 /// An unpaired sample belongs to the means, with no corresponding detail.
+priv fn half_sizes(w: u64, h: u64, width: bool) -> ((u64, u64), (u64, u64)) {
+    if width { (((w + 1) / 2, h), (w / 2, h)) } else { ((w, (h + 1) / 2), (w, h / 2)) }
+}
+
 priv fn split_planes(w: u64, h: u64, width: bool) -> (Plane, Plane) {
-    let (mw, mh) = if width { ((w + 1) / 2, h) } else { (w, (h + 1) / 2) }
-    let (rw, rh) = if width { (w / 2, h) } else { (w, h / 2) }
+    let ((mw, mh), (rw, rh)) = half_sizes(w, h, width)
     (Plane { w: mw, h: mh, px: Vec.with_capacity<i32>(mw * mh) }, Plane { w: rw, h: rh, px: Vec.with_capacity<i32>(rw * rh) })
 }
 
@@ -166,8 +315,8 @@ pub fn Shades.square_tokens(s: Shades, x: u64, y: u64, side: u64, most: u64, lea
 }
 
 /// The first vertical split uses neighbors across group boundaries, even though
-/// the token contexts below restart in each group. The last row can be unpaired.
-priv fn finest_tokens<T: Sample + Copy>(s: Shades, rgba: [T], w: u64, h: u64, x0: u64, y0: u64) -> Vec<u32> {
+/// the token contexts below restart in each group. The last row can be unpaired. `rgba` starts at the row `top`.
+priv fn finest_tokens<T: Sample + Copy>(s: Shades, rgba: [T], w: u64, h: u64, top: u64, x0: u64, y0: u64) -> Vec<u32> {
     let cols = std.num.min(GROUP, w - x0)
     let rows = std.num.min(GROUP, h - y0) / 2
     let px = Vec.with_capacity<i32>(cols * rows)
@@ -175,7 +324,7 @@ priv fn finest_tokens<T: Sample + Copy>(s: Shades, rgba: [T], w: u64, h: u64, x0
     for y in 0..rows {
         let row = y0 + 2 * y
         for x in 0..cols {
-            let at = (row * w + x0 + x) * 4 + 3
+            let at = ((row - top) * w + x0 + x) * 4 + 3
             let a = Sample.level<T>(rgba[at]).to_i32()
             let b = Sample.level<T>(rgba[at + step]).to_i32()
             let mean = pair_mean(a, b)

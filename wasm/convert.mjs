@@ -83,42 +83,80 @@ export function convert(module, file, { quality = 90, maxSide = 0, maxPixels = 2
   return takeFile(instance, slot, size, file.length, maxBytes, CONVERT_FAILURES);
 }
 
+/** How many rows the encoder takes at a time, and how many more above and below those. */
+const BAND = 256;
+const AROUND = 4;
+
 /**
  * Encodes pixels as JPEG XL, such as those of a canvas's `getImageData`. They are red, green, blue and
  * alpha, in sRGB. In a `Uint16Array`, 65,535 is white.
  *
+ * To save memory, `rgba` can be a function that returns only the `rows` rows from row `y` on, with 8 bits per sample:
+ * `(y, rows) => context.getImageData(0, y, width, rows).data`. It is called up to four times for each part of the
+ * picture, and has to return the same pixels every time.
+ *
  * @param {WebAssembly.Module} module
- * @param {Uint8Array | Uint8ClampedArray | Uint16Array} rgba
+ * @param {Uint8Array | Uint8ClampedArray | Uint16Array | ((y: number, rows: number) => Uint8Array | Uint8ClampedArray)} rgba
  * @param {number} width
  * @param {number} height
  * @param {{ quality?: number, maxBytes?: number }} [options] As for `convert`.
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function encode(module, rgba, width, height, { quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
-  const bytes = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-  const instance = start(module, bytes);
-  const { wasm, alloc, input } = instance;
+  if (rgba instanceof Uint16Array) {
+    const instance = start(module, new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength));
+    const slot = instance.alloc(8);
+    const size = instance.wasm.jxl_begin_encode16(instance.input, rgba.length, width, height, rated(quality), slot, 1);
+    return takeFile(instance, slot, size, rgba.byteLength, maxBytes, ENCODE_FAILURES);
+  }
+  const { wasm, alloc } = fresh(module);
   const slot = alloc(8);
-  const run = rgba instanceof Uint16Array ? wasm.jxl_begin_encode16 : wasm.jxl_begin_canvas;
-  let size = run(input, rgba.length, width, height, rated(quality), slot, 1);
-  if (size !== 0) return takeFile(instance, slot, size, bytes.length, maxBytes, ENCODE_FAILURES);
+  // The module makes the same of sides that aren't whole numbers.
+  width >>>= 0;
+  height >>>= 0;
+  const stride = width * 4;
+  let wanted = checked(wasm.jxl_open_canvas(width, height, rated(quality), slot, 1), ENCODE_FAILURES);
+  if (typeof rgba !== "function" && rgba.length !== height * stride) checked(-2, ENCODE_FAILURES);
 
-  // Global analysis is done. Feed one group row at a time with two rows of sharpening context.
-  wasm.blood_free(input, bytes.length);
-  const stride = (width >>> 0) * 4;
-  const group = 256;
-  const capacity = Math.min(bytes.length, (group + 4) * stride);
-  const band = alloc(capacity);
-  for (let y = 0; size === 0; y += group) {
-    const rows = bytes.subarray(Math.max(0, y - 2) * stride, (y + group + 2) * stride);
-    new Uint8Array(wasm.memory.buffer, band, rows.length).set(rows);
+  let window = 0;
+  let capacity = 0;
+  /** Room for `rows` rows. Frees what there was before, so that the module can use it again. */
+  const makeRoom = (rows) => {
+    if (capacity === rows * stride) return;
+    if (capacity > 0) wasm.blood_free(window, capacity);
+    capacity = rows * stride;
+    window = alloc(capacity);
+  };
+  const copy = (y, rows, to) => {
+    const part = typeof rgba === "function" ? rgba(y, rows) : rgba.subarray(y * stride, (y + rows) * stride);
+    if (part.length !== rows * stride) checked(-2, ENCODE_FAILURES);
+    new Uint8Array(wasm.memory.buffer, to, part.length).set(part);
+  };
+  /** Hands over the rows in the window. Returns what the encoder wants next, or the size of the finished file. */
+  const give = (rows) => {
     const handle = new BigUint64Array(wasm.memory.buffer, slot, 1)[0];
-    size = checked(wasm.jxl_canvas_rows(handle, band, rows.length, slot, 1), ENCODE_FAILURES);
+    return checked(wasm.jxl_canvas_rows(handle, window, rows * stride, slot, 1), ENCODE_FAILURES);
+  };
+  let y = 0;
+  while (wanted <= 2) {
+    if (wanted === 2) {
+      makeRoom(height);
+      for (let at = 0; at < height; at += BAND) copy(at, Math.min(BAND, height - at), window + at * stride);
+      wanted = give(height);
+    } else {
+      if (wanted === 1) y = 0;
+      makeRoom(Math.min(height, BAND + 2 * AROUND));
+      const top = Math.max(0, y - AROUND);
+      const rows = Math.min(height, y + BAND + AROUND) - top;
+      copy(top, rows, window);
+      wanted = give(rows);
+      y += BAND;
+    }
   }
 
-  // Assemble the sections in JS, reusing the band's storage for the transfer.
-  if (!(size <= maxBytes)) checked(-3, ENCODE_FAILURES);
-  return readCanvas(wasm, slot, band, capacity, new Uint8Array(size), ENCODE_FAILURES);
+  // Assemble the sections in JS, reusing the window for the transfer.
+  if (!(wanted <= maxBytes)) checked(-3, ENCODE_FAILURES);
+  return readCanvas(wasm, slot, window, capacity, new Uint8Array(wanted), ENCODE_FAILURES);
 }
 
 /** Copy encoded sections or decoded rows in order through one reusable window. */

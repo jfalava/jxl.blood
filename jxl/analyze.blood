@@ -196,18 +196,19 @@ priv fn padded_row(px: [f32], at: u64, w: u64) -> [f32; 264] {
 /// Contrast in brightness: that of all blocks, and of those with a hard edge. Also how many blocks have any, and how
 /// many of these are smooth.
 @derive(Copy)
-priv struct Contrast { priv all: f32, priv hard: f32, priv uneven: u64, priv smooth: u64 }
+pub struct Contrast { priv all: f32, priv hard: f32, priv uneven: u64, priv smooth: u64 }
 
-/// Goes by every other row of blocks. Only one block row is needed at a time.
-priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space) -> Contrast {
+priv const NO_CONTRAST: Contrast = Contrast { all: 0.0, hard: 0.0, uneven: 0, smooth: 0 }
+
+/// Adds every other row of blocks in the rows `from..to` of a picture. `rgba` has these, from the row `top` on.
+pub fn Contrast.add<T: Sample + Copy>(mut sum: Contrast, rgba: [T], w: u64, space: Space, top: u64, from: u64, to: u64) {
     let plane = 8 * GROUP
     let px = Vec.filled<f32>(3 * plane, 0.0)
-    let sum = Contrast { all: 0.0, hard: 0.0, uneven: 0, smooth: 0 }
     let bw = (w + 7) / 8
-    for row in 0..(h + 15) / 16 {
+    for row in from / 16..(to + 15) / 16 {
         for first in 0..(bw + SIDE - 1) / SIDE {
             let blocks = std.num.min(SIDE, bw - first * SIDE)
-            load_pixels<T>(rgba, w, h, space, (first * GROUP).to_i64(), (row * 16).to_i64(), blocks, 8, mut px, GROUP, plane)
+            load_pixels<T>(rgba, w, to - top, space, (first * GROUP).to_i64(), (row * 16 - top).to_i64(), blocks, 8, mut px, GROUP, plane)
             for col in 0..blocks {
                 let (is_hard, squares) = hard_edge(px, plane + col * 8)
                 sum.all += squares
@@ -219,7 +220,6 @@ priv fn contrast_of<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space) -
             }
         }
     }
-    sum
 }
 
 /// Whether most of the contrast is in hard edges. On 15 photos they had up to 0.48 of it, and on 12

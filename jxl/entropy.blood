@@ -498,6 +498,34 @@ priv fn write_ac(tokens: [u16], codes: Codes, width: u32, long: u32, mut w: BitW
     bits.finish(mut w)
 }
 
+/// Writes tokens from [[pack_detail]], from the last one on as ANS needs it.
+priv fn write_detail(tokens: [u16], codes: Codes, mut w: BitWriter) {
+    let bits = Backward.new()
+    let end = tokens.len()
+    let more: u32 = 0
+    while end > 0 {
+        end -= 1
+        let t = tokens[end].to_u32()
+        if t >= DETAIL_AGAIN {
+            more += t - DETAIL_AGAIN + 1
+            continue
+        }
+        let value = t & ((1u32 << DETAIL_BITS) - 1)
+        if value >= DETAIL_LONG {
+            end -= 1
+            value = (value - DETAIL_LONG) << 16 | tokens[end].to_u32()
+        }
+        let code = codes.codes[codes.cluster[(t >> DETAIL_BITS).to_u64()].to_u64()]
+        let split = split_value(code.split, value)
+        bits.put(code, split)
+        while more > 0 {
+            bits.put(code, split)
+            more -= 1
+        }
+    }
+    bits.finish(mut w)
+}
+
 priv fn write_coefficients(tokens: AcTokens, codes: Codes, mut w: BitWriter) {
     let bits = Backward.new()
     let end = tokens.full.len()

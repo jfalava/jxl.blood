@@ -89,7 +89,7 @@ priv fn Animation.write_next<T: Sample + Copy + Eq>(mut a: Animation<T>, last: b
     if a.distance > 0.0 {
         let (space, _) = looks(a.icc, a.meaning, a.distance, is_deep<T>())
         if first { a.write_start(true) }
-        encode_lossy<T>(px, area.w, area.h, a.distance, space, a.clear, .Some(turn), a.weights, a.orders, mut a.close)
+        encode_lossy<T>(px, area.w, area.h, a.distance, space, a.clear, .Some(turn), .None, a.weights, a.orders, mut a.close)
     }
     if a.distance == 0.0 || a.few_colors {
         if first { a.write_start(false) }

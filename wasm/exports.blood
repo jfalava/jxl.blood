@@ -57,36 +57,46 @@ pub fn c_begin_encode(rgba: [u8], width: u32, height: u32, quality: f32, mut han
     keep_file(move bytes, mut handle)
 }
 
-/// Zero means the caller can release the image and feed back one band at a time.
-@export("jxl_begin_canvas")
-pub fn c_begin_canvas(rgba: [u8], width: u32, height: u32, quality: f32, mut handle: [u64]) -> i32 {
-    let (canvas, file) = try { provide { std.tasks.PoolTasks } { jxl.CanvasEncoder.start(rgba, width, height, jxl.distance_for_quality(quality))? } } catch {
+/// Starts an encoder that takes the pixels in bands. Returns what it wants first, as `jxl_canvas_rows` does, or -2.
+@export("jxl_open_canvas")
+pub fn c_open_canvas(width: u32, height: u32, quality: f32, mut handle: [u64]) -> i32 {
+    let c = try { jxl.CanvasEncoder.new(width, height, jxl.distance_for_quality(quality))? } catch {
         jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
     }
-    let .Some(c) = move canvas else { return keep_file(move file, mut handle) }
-    handle[0] = std.hot.box_new<jxl.CanvasEncoder>(move c)
-    0
+    provide { std.tasks.PoolTasks } { keep_canvas(move c, mut handle) }
 }
 
 priv struct CanvasFile { priv chunks: Vec<Vec<u8>>, priv index: u64, priv offset: u64 }
 
-/// Replace the canvas handle with a section reader when the last band arrives.
+/// Replace the handle. Returns 0 if the encoder wants the next band, 1 for the first one again, and 2 for the whole
+/// picture. No file is that small, so other numbers are the size of the finished one, and `handle` is for `jxl_read_canvas`.
+priv fn keep_canvas(move c: jxl.CanvasEncoder, mut handle: [u64]) -> i32 needs { std.tasks.Tasks } {
+    let wanted = match c.next() {
+        .Band => 0,
+        .Again => 1,
+        .Whole => 2,
+        .Nothing => {
+            let chunks = try { c.finish()? } catch {
+                jxl.Error.BadSize | jxl.Error.BadDistance => return -2,
+            }
+            let size: u64 = 0
+            for chunk in chunks { size += chunk.len() }
+            if size > std.i32.MAX.to_u64() { return -3 }
+            handle[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0 })
+            return size.to_i32()
+        }
+    }
+    handle[0] = std.hot.box_new<jxl.CanvasEncoder>(move c)
+    wanted
+}
+
+/// Takes what the encoder wants, and returns what it wants next.
 @export("jxl_canvas_rows")
 pub fn c_canvas_rows(handle: u64, rows: [u8], mut slot: [u64]) -> i32 {
     let .Some(c) = std.hot.try_box_into_inner<jxl.CanvasEncoder>(handle) else { return -2 }
-    try {
-        if !c.add(rows)? {
-            slot[0] = std.hot.box_new<jxl.CanvasEncoder>(move c)
-            return 0
-        }
-        let chunks = provide { std.tasks.PoolTasks } { c.finish()? }
-        let size: u64 = 0
-        for chunk in chunks { size += chunk.len() }
-        if size > std.i32.MAX.to_u64() { return -3 }
-        slot[0] = std.hot.box_new<CanvasFile>(CanvasFile { chunks, index: 0, offset: 0 })
-        size.to_i32()
-    } catch {
-        jxl.Error.BadSize | jxl.Error.BadDistance => -2,
+    provide { std.tasks.PoolTasks } {
+        try { c.add(rows)? } catch { jxl.Error.BadSize | jxl.Error.BadDistance => return -2 }
+        keep_canvas(move c, mut slot)
     }
 }
 

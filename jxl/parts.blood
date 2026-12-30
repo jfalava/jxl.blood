@@ -82,16 +82,19 @@ priv fn Ground.color<T: Sample + Copy>(g: Ground, rgba: [T], w: u64, start: u64)
     }
 }
 
-/// Marks the ground: flat areas, and the pixels around them of about the same color. Returns nothing if
-/// less than a sixth of the picture is flat. Photos stay under that, even with an empty sky.
-priv fn find_ground<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Option<Ground> {
-    let (across, down) = (w / 4, h / 4)
-    if across < 3 || down < 3 { return .None }
-    let flat = Vec.filled<bool>(across * down, false)
-    let cells: u64 = 0
-    for cy in 1..down - 1 {
-        for cx in 1..across - 1 {
-            let at = cy * 4 * w + cx * 4
+/// Which cells of 4x4 pixels are flat, and how many. They have one color, as do the cells around them, but for one.
+pub struct Cells { priv across: u64, priv down: u64, priv flat: Vec<bool>, priv count: u64 }
+
+priv fn new_cells(w: u64, h: u64) -> Cells {
+    Cells { across: w / 4, down: h / 4, flat: Vec.filled<bool>((w / 4) * (h / 4), false), count: 0 }
+}
+
+/// Looks at the cells in the rows `from..to` of a picture. `rgba` has these from the row `top` on, and one more.
+pub fn Cells.add<T: Sample + Copy>(mut c: Cells, rgba: [T], w: u64, top: u64, from: u64, to: u64) {
+    if c.across < 3 || c.down < 3 { return }
+    for cy in std.num.max(from / 4, 1)..std.num.min(to / 4, c.down - 1) {
+        for cx in 1..c.across - 1 {
+            let at = (cy * 4 - top) * w + cx * 4
             let color = rgb_at<T>(rgba, at)
             let same_all = for i in 1..16u64 {
                 if rgb_at<T>(rgba, at + i / 4 * w + i % 4) != color { break false }
@@ -103,12 +106,19 @@ priv fn find_ground<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Option<Groun
                 if rgb_at<T>(rgba, at + i / 3 * 4 * w + i % 3 * 4 - 4 * w - 4) != color { others += 1 }
             }
             if others > 1 { continue }
-            flat[cy * across + cx] = true
-            cells += 1
+            c.flat[cy * c.across + cx] = true
+            c.count += 1
         }
     }
-    if cells * 6 < across * down { return .None }
+}
 
+/// Whether at least a sixth of the picture is flat. Photos stay under that, even with an empty sky.
+pub fn Cells.are_many(c: Cells) -> bool { c.count > 0 && c.count * 6 >= c.across * c.down }
+
+/// Marks the ground: flat areas, and the pixels around them of about the same color.
+priv fn find_ground<T: Sample + Copy>(rgba: [T], w: u64, h: u64, cells: Cells) -> Ground {
+    let (across, down) = (cells.across, cells.down)
+    let flat = cells.flat[..]
     let marks = Vec.filled<u8>(w * h, 0)
     let named: Vec<u32> = []
     let numbers = Map.new<u32, u8>()
@@ -165,7 +175,7 @@ priv fn find_ground<T: Sample + Copy>(rgba: [T], w: u64, h: u64) -> Option<Groun
         edge = move next
         if edge.len() == 0 { break }
     }
-    .Some(Ground { marks, named })
+    Ground { marks, named }
 }
 
 /// The different shapes that stand on ground of one color, with every place they appear in.
@@ -289,8 +299,9 @@ priv fn mixed(key: u64, v: u64) -> u64 {
 
 /// Finds the parts worth storing, and lays them out in a picture of their own, in rows of about equal
 /// height.
-priv fn find_parts<T: Sample + Copy>(rgba: [T], w: u64, h: u64, space: Space, distance: f32) -> Option<Parts> {
-    let .Some(ground) = find_ground<T>(rgba, w, h) else { return .None }
+priv fn find_parts<T: Sample + Copy>(rgba: [T], w: u64, h: u64, cells: Cells, space: Space, distance: f32) -> Option<Parts> {
+    if !cells.are_many() { return .None }
+    let ground = find_ground<T>(rgba, w, h, cells)
     let found = find_shapes<T>(rgba, w, h, mut ground)
     let order: Vec<u64> = []
     let area: u64 = 0
