@@ -130,7 +130,7 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 `jxl` encodes pixels you already have. It has no dependencies.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.36.0 --path jxl --caps Scheduler
+blood pkg add github:jfalava/jxl.blood@v0.36.1 --path jxl --caps Scheduler
 ```
 
 It can use several threads, so Blood wants you to grant it the capability `.Scheduler`, even if you only use one.
@@ -209,7 +209,7 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> needs { std
 Add `jxl` as above first, because `jxl.convert` uses it and Blood wants the grant for both.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.36.0 --path convert --name jxl.convert --caps Scheduler
+blood pkg add github:jfalava/jxl.blood@v0.36.1 --path convert --name jxl.convert --caps Scheduler
 ```
 
 If your code names `image.Error`, for example in a `fails` clause, Blood requires a direct dependency:
