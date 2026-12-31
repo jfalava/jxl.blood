@@ -250,9 +250,9 @@ frame of an animation has one, with transparency or without.
 - Animated GIF, PNG and WebP files stay animated. Frames that ask for up to 10 ms get 100, as in browsers.
   Every frame is drawn in full first, so many large frames take long. On one Ampere core, 16 megapixels of blank
   frames take 1.5 s at quality 100 and 3 s at 90, stripes take up to 9 s, and 16 bits per sample 1.1 to 1.6 times
-  that. All frames together can draw 67 megapixels, and 256 more pixels per byte of the file, up to `maxPixels`.
-  Files with more are refused before any frame is decoded. That includes long recordings of a nearly blank screen
-  that redraw all of it in every frame.
+  that. `maxPixels` counts the full canvas once per input frame, before shrinking. A separate safeguard counts
+  each frame's rectangle plus 1/32 of the canvas against a budget of 67 megapixels plus 256 pixels per byte of
+  the file. Files over either limit are refused before any frame is decoded.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
   That covers HDR files with PQ and HLG. Lossy files read pixels as sRGB when the profile is for gray or
   CMYK, or is made of lookup tables.

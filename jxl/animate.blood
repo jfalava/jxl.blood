@@ -8,7 +8,10 @@ priv struct Area { priv x: u64, priv y: u64, priv w: u64, priv h: u64 }
 /// When a frame of an animation is shown, which part of the picture it changes, if not all, whether it is the first
 /// one, and whether its samples add to those of the last frame.
 @derive(Copy)
-priv struct Turn { priv ticks: u64, priv last: bool, priv area: Option<Area>, priv first: bool, priv added: bool }
+priv struct Turn { priv ticks: u32, priv last: bool, priv area: Option<Area>, priv first: bool, priv added: bool }
+
+/// The most ticks a frame can take, as the format has 32 bits for them.
+priv const MAX_TICKS: u64 = 4_294_967_295
 
 /// Encodes an animation from its frames, one by one with [[Animation.add]]. Samples are bytes, or `u16` with 65535
 /// as white. Has two frames in memory at a time.
@@ -26,9 +29,10 @@ pub struct Animation<T: Sample + Copy> {
     priv close: BitWriter,
     priv exact: BitWriter,
     priv few_colors: bool,
-    /// The last frame so far, which isn't in the file yet, and the one before it, which is.
+    /// The pending picture and the last distinct picture, so each part of a long hold uses the same rectangle.
     priv next: Vec<T>,
     priv before: Vec<T>,
+    priv continuing: bool,
     /// When the next frame starts and ends, in milliseconds.
     priv start: f64,
     priv end: f64,
@@ -44,23 +48,35 @@ pub fn Animation.new<T: Sample + Copy>(width: u32, height: u32, distance: f32, i
     if !(distance == 0.0 || distance >= 0.1 && distance <= 15.0) { fail Error.BadDistance }
     Animation {
         loops: 0, meaning: .None, width, height, distance, icc: icc.to_vec(), clear, close: BitWriter.new(), exact: BitWriter.new(),
-        few_colors: true, next: [], before: [], start: 0.0, end: 0.0, weights: weights(), orders: new_orders(),
+        few_colors: true, next: [], before: [], continuing: false, start: 0.0, end: 0.0, weights: weights(), orders: new_orders(),
     }
 }
 
-/// Adds a frame of four samples per pixel, to show for so many milliseconds. A frame like the last one only
-/// makes that stay longer.
+/// Adds a frame of four samples per pixel, to show for so many milliseconds. Identical frames extend the hold.
+/// Holds split at 4,294,967,295 ms, which some viewers treat as a page break.
 pub fn Animation.add<T: Sample + Copy + Eq + std.Storable>(mut a: Animation<T>, rgba: [T], milliseconds: f64) needs { std.tasks.Tasks } fails { Error } {
     if rgba.len() != a.width.to_u64() * a.height.to_u64() * 4 { fail Error.BadSize }
     // The format would put a frame that takes no time together with the next one.
     let time = if milliseconds >= 1.0 { std.num.min(milliseconds, 1.0e9) } else { 1.0 }
     if a.next.len() > 0 {
         if a.next == rgba {
-            a.end += time
+            let after = a.end + time
+            if std.f64.round(after) - std.f64.round(a.start) <= MAX_TICKS.to_f64() {
+                a.end = after
+                return
+            }
+            // Replacing a lossy patch with a fresh encoding of the full picture would change its pixels.
+            let split = std.f64.round(a.start) + MAX_TICKS.to_f64()
+            a.end = split
+            a.write_next(false)
+            a.continuing = true
+            a.start = split
+            a.end = after
             return
         }
         a.write_next(false)
         a.before = std.mem.replace<Vec<T>>(mut a.next, [])
+        a.continuing = false
         a.start = a.end
     }
     a.next = rgba.to_vec()
@@ -79,11 +95,11 @@ pub fn Animation.finish<T: Sample + Copy + Eq>(move a: Animation<T>) -> Vec<u8> 
 /// Appends the last frame to the file, which has to start with one that covers the whole picture.
 priv fn Animation.write_next<T: Sample + Copy + Eq>(mut a: Animation<T>, last: bool) needs { std.tasks.Tasks } {
     let (w, h) = (a.width.to_u64(), a.height.to_u64())
-    let first = a.before.len() == 0
-    let area = if first { Area { x: 0, y: 0, w, h } } else { changed(a.before, a.next, w, h) }
+    let first = a.before.len() == 0 && !a.continuing
+    let area = if a.before.len() == 0 { Area { x: 0, y: 0, w, h } } else { changed(a.before, a.next, w, h) }
     // Rounded so that errors don't add up.
     let ticks = std.num.max(std.f64.round(a.end).to_u64() - std.f64.round(a.start).to_u64(), 1)
-    let turn = Turn { ticks, last, area: if area.w == w && area.h == h { .None } else { .Some(area) }, first, added: false }
+    let turn = Turn { ticks: ticks.to_u32(), last, area: if area.w == w && area.h == h { .None } else { .Some(area) }, first, added: false }
     let px = cut_out(a.next, w, area)
     a.few_colors = a.few_colors && has_few_colors<T>(px)
     if a.distance > 0.0 {
@@ -96,7 +112,8 @@ priv fn Animation.write_next<T: Sample + Copy + Eq>(mut a: Animation<T>, last: b
         let plain = BitWriter.new()
         let _ = encode_lossless<T>(px, area.w, area.h, a.clear, std.u64.MAX, .Some(turn), mut plain)
         // Where little changes, most differences are 0. That can't make much of a frame that takes next to nothing.
-        if !first && plain.bytes.len() * LEAST_SHARE > area.w * area.h {
+        // A continuation replaces the same rectangle. Adding the difference twice would change the picture.
+        if !first && !a.continuing && plain.bytes.len() * LEAST_SHARE > area.w * area.h {
             let change = BitWriter.new()
             turn.added = true
             let fits = encode_change<T>(px, cut_out(a.before, w, area), area.w, area.h, a.clear, plain.bytes.len(), .Some(turn), mut change)

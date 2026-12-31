@@ -26,15 +26,20 @@ test "an animation is the same after PNG" {
     }
 }
 
+/// A picture of 3 by 1: red, then a blue pixel in the middle that goes away, then one on the right that
+/// sticks out. The first takes no time, which browsers don't believe.
+priv fn moving_gif() -> Vec<u8> {
+    let file = b"GIF89a\x03\0\x01\0\x80\0\0\xff\0\0\0\0\xff".to_vec()
+    file.append_copy(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x02\0\0")
+    file.append_copy(b"\x2c\0\0\0\0\x03\0\x01\0\0\x02\x02\x84\x0b\0")
+    file.append_copy(b"\x21\xf9\x04\x08\x05\0\0\0\x2c\x01\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0")
+    file.append_copy(b"\x21\xf9\x04\x04\x06\0\0\0\x2c\x02\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b")
+    file
+}
+
 test "GIF frames go where they belong" {
     provide { std.tasks.PoolTasks } {
-        // A picture of 3 by 1: red, then a blue pixel in the middle that goes away, then one on the right that
-        // sticks out. The first takes no time, which browsers don't believe.
-        let file = b"GIF89a\x03\0\x01\0\x80\0\0\xff\0\0\0\0\xff".to_vec()
-        file.append_copy(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x02\0\0")
-        file.append_copy(b"\x2c\0\0\0\0\x03\0\x01\0\0\x02\x02\x84\x0b\0")
-        file.append_copy(b"\x21\xf9\x04\x08\x05\0\0\0\x2c\x01\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0")
-        file.append_copy(b"\x21\xf9\x04\x04\x06\0\0\0\x2c\x02\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b")
+        let file = moving_gif()
         let all = jxl.frames(convert(file, 0, 0.0, 1_000_000)?, 3)?
         assert all.loops == 3
         let (red, blue, none): ([u8; 4], [u8; 4], [u8; 4]) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0])
@@ -89,11 +94,12 @@ test "all frames of a PNG file share one list of colors" {
 }
 
 test "a small file can't have many large frames" {
-    // Frames in a picture of 4000 by 4000, as large or of 1 by 1, which end before their pixels.
+    // Frames in a picture of 4000 by 4000, as large or of 1 by 1, which end before their pixels. Every frame
+    // counts as the whole picture against maxPixels; drawing them has its own limit by the size of the file.
     let (large, tiny) = (b"\xa0\x0f\xa0\x0f", b"\x01\0\x01\0")
     for (count, size, most, fits) in [
-        (4u64, large, 1u64 << 32, true), (5, large, 1 << 32, false), (4, large, 60_000_000, false), (3, large, 60_000_000, true),
-        (2, tiny, 16_000_000, true), (2, tiny, 15_999_999, false),
+        (4u64, large, 1u64 << 32, true), (5, large, 1 << 32, false), (4, large, 64_000_000, true), (4, large, 63_999_999, false),
+        (3, large, 60_000_000, true), (2, tiny, 32_000_000, true), (2, tiny, 31_999_999, false),
     ] {
         let file = b"GIF89a\xa0\x0f\xa0\x0f\0\0\0".to_vec()
         for _ in 0..count {
@@ -107,5 +113,37 @@ test "a small file can't have many large frames" {
             image.Error.PixelLimit { .. } => false,
         }
         assert found == fits
+    }
+}
+
+test "maxPixels counts every frame's whole picture" {
+    provide { std.tasks.PoolTasks } {
+        // Three 3 by 1 frames need 9 pixels in all, however little each one changes.
+        let gif = moving_gif()
+        for (most, fits) in [(5u64, false), (8, false), (9, true)] {
+            let found = try { movie(gif, most)? is .Some(_) } catch {
+                image.Error.PixelLimit { .. } => false,
+                image.Error.Malformed | image.Error.Unsupported => { fail image.Error.Malformed },
+            }
+            assert found == fits
+        }
+        let made = convert(gif, 0, 0.0, 9)?
+        let info = jxl.probe(made, 9)?
+        assert info.width.to_u64() * info.height.to_u64() * jxl.count_frames(made, 9)?.to_u64() == 9
+
+        // Two full 8 by 4 frames need 64 pixels in all, not the 66 their drawing costs.
+        let apng = png_start(8, 4, false, false)
+        add_chunk(b"acTL", b"\0\0\0\x02\0\0\0\0", mut apng)
+        for n in 0..2u64 {
+            add_chunk(b"fcTL", [0u8, 0, 0, n.to_u8(), 0, 0, 0, 8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0], mut apng)
+        }
+        add_chunk(b"IEND", b"", mut apng)
+        for (most, fits) in [(63u64, false), (64, true), (66, true)] {
+            let found = try { movie(apng, most)? is .Some(_) } catch {
+                image.Error.PixelLimit { .. } => false,
+                image.Error.Malformed | image.Error.Unsupported => { fail image.Error.Malformed },
+            }
+            assert found == fits
+        }
     }
 }

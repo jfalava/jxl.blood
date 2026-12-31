@@ -37,7 +37,7 @@ priv fn write_picture(move planes: Vec<Plane>, color: bool, deep: bool, limit: u
         if best_coding([ranked[1].clone()], false, false, 0.0).2 * LEARNED_SHARE < std.num.min(best.bytes.len(), limit).to_f64() {
             let trial = BitWriter.new()
             write_palette_header(palette.len(), planes.len(), mut trial)
-            write_learned(move ranked, best.bytes.len(), std.num.min(best.bytes.len(), limit), mut trial)
+            write_learned(move ranked, best.bytes.len(), std.num.min(best.bytes.len(), limit), true, mut trial)
             if trial.bytes.len() < best.bytes.len() { best = move trial }
         }
     }

@@ -419,8 +419,9 @@ priv fn best_cut(s: Samples, from: u64, to: u64, symbols: u64, log: Vec<f64>, cl
 priv const BEHIND: f64 = 1.1
 
 /// Writes planes with a tree of their own, after the header of their sub-image. `copied` is how many bytes they
-/// take as a palette with copies, or 0 if that isn't known.
-priv fn write_learned(move planes: Vec<Plane>, copied: u64, limit: u64, mut w: BitWriter) {
+/// take as a palette with copies, or 0 if that isn't known. `palette` says that the first plane is the palette
+/// of a palette transform, which the decoder gives an `across` and `down` of -1, and the rest are its indices.
+priv fn write_learned(move planes: Vec<Plane>, copied: u64, limit: u64, palette: bool, mut w: BitWriter) {
     let set = Set { channels: [], palettes: 0, bits: 0, changes: [], tuning: USUAL_TUNING }
     let weighed: Vec<Weighed> = []
     let (size, widest) = (0u64, 0u64)
@@ -428,7 +429,8 @@ priv fn write_learned(move planes: Vec<Plane>, copied: u64, limit: u64, mut w: B
         size += p.px.len()
         widest = std.num.max(widest, p.w)
         // Moved, as a copy of all pixels would be a sixth of the memory that this takes.
-        let c = Channel { w: p.w, h: p.h, across: 0, down: 0, px: std.mem.replace<Vec<i32>>(mut p.px, []) }
+        let (across, down) = if palette && set.channels.len() == 0 { (-1i32, -1i32) } else { (0i32, 0i32) }
+        let c = Channel { w: p.w, h: p.h, across, down, px: std.mem.replace<Vec<i32>>(mut p.px, []) }
         weighed.push(weigh(c.px, c.w))
         set.channels.push(move c)
     }

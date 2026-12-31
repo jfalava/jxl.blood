@@ -1,0 +1,61 @@
+namespace jxl
+
+/// A 64x3 image with 64 colors, so that the palette and index planes have the same width and
+/// height. Its index plane splits a learned tree on an earlier-channel property when the encoder
+/// and decoder disagree about whether those planes have the same shape.
+priv fn same_shape_palette() -> Vec<u8> {
+    // Palette entries are ordered by how light they are, so order[x] is the red value of entry x.
+    let order: [u8; 64] = [
+        7, 63, 52, 59, 40, 4, 19, 33, 58, 55, 56, 29, 32, 13, 28, 15,
+        11, 54, 18, 53, 46, 57, 50, 38, 41, 24, 3, 22, 14, 8, 25, 44,
+        51, 39, 21, 27, 5, 60, 35, 36, 45, 6, 43, 34, 26, 12, 62, 17,
+        1, 49, 20, 23, 47, 61, 30, 37, 42, 9, 0, 2, 16, 48, 31, 10,
+    ]
+    let w = 64u64
+    let h = 3u64
+    // Red is order[x], green is (63 - red) / 2, and blue keeps 3r + 6g + b equal to 240 + x.
+    let rows: Vec<Vec<u8>> = []
+    for y in 0..h {
+        let row: Vec<u8> = []
+        if y == 2 {
+            for x in 0..w { row.push(x.to_u8()) }
+        } else {
+            let values: Vec<i32> = []
+            let at: i32 = 0
+            for x in 0..w {
+                let r = order[x].to_i32()
+                let g = (63 - r) / 2
+                let property = if y == 0 { r } else { g }
+                at += if property <= 16 { -1 } else { 1 }
+                values.push(at)
+            }
+            let least = values[0]
+            for v in values { least = std.num.min(least, v) }
+            for v in values { row.push((v - least).to_u8()) }
+        }
+        rows.push(move row)
+    }
+    let px: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let j = rows[y][x].to_u64()
+            let r = order[j].to_i32()
+            let g = (63 - r) / 2
+            let b = 240 + j.to_i32() - 3 * r - 6 * g
+            px.push(r.to_u8())
+            px.push(g.to_u8())
+            px.push(b.to_u8())
+            px.push(255)
+        }
+    }
+    move px
+}
+
+test "lossless round trip with equal-sized palette and index planes" {
+    provide { std.tasks.PoolTasks } {
+        let px = same_shape_palette()
+        let file = encode(px, 64, 3, 0.0, b"")?
+        let back = decode(file, 192)?
+        assert back.rgba == px
+    }
+}

@@ -536,13 +536,19 @@ for (const [quality, w, h, texture] of [[100, 300, 170, 0], [80, 300, 170, 0], [
     check(`${name} above maxBytes`, !/larger than maxBytes/.test(message) && message);
   }
 }
-for (const [name, message, ...rest] of [
-  ["too few pixels", /four bytes per pixel/, 10, 11],
-  ["no pixels", /four bytes per pixel/, 0, 10],
+for (const [name, message, rgba, ...rest] of [
+  ["too few pixels", /four bytes per pixel/, new Uint8Array(400), 10, 11],
+  ["no pixels", /four bytes per pixel/, new Uint8Array(400), 0, 10],
+  ["a fractional width", /four bytes per pixel/, new Uint8Array(4), 1.9, 1],
+  ["a fractional height", /four bytes per pixel/, new Uint8Array(4), 1, 1.9],
+  ["a width past 32 bits", /four bytes per pixel/, new Uint8Array(4), 2 ** 32 + 1, 1],
+  ["a height past 32 bits", /four bytes per pixel/, new Uint8Array(4), 1, 2 ** 32 + 1],
+  ["a fractional width of 16 bits", /four bytes per pixel/, new Uint16Array(4), 1.9, 1],
+  ["a width past 32 bits of 16 bits", /four bytes per pixel/, new Uint16Array(4), 2 ** 32 + 1, 1],
 ]) {
   let problem = "didn't fail";
   try {
-    encode(module, new Uint8Array(400), ...rest);
+    encode(module, rgba, ...rest);
   } catch (error) {
     problem = !message.test(error.message) && error.message;
   }
@@ -1382,14 +1388,20 @@ for (const [name, w, h, base64] of [
   // Tiles share an instance, also after one that fails.
   const tile = { rgba: pixels(40, 30, Uint8Array), width: 40, height: 30, alpha: false, whole: false };
   const first = encodeTile(module, tile);
-  let refused = false;
-  try {
-    encodeTile(module, { ...tile, width: 41 });
-  } catch {
-    refused = true;
+  for (const [name, bad] of [
+    ["a tile of the wrong size", { ...tile, width: 41 }],
+    ["a tile with a fractional width", { ...tile, width: 40.9 }],
+    ["a tile with a width past 32 bits", { ...tile, width: 2 ** 32 + 40 }],
+  ]) {
+    let refused = false;
+    try {
+      encodeTile(module, bad);
+    } catch {
+      refused = true;
+    }
+    check(name, !refused && "encoded");
   }
-  check("a tile of the wrong size", !refused && "encoded");
-  check("the tile after it", Buffer.compare(first, encodeTile(module, tile)) && "a different file");
+  check("the tile after them", Buffer.compare(first, encodeTile(module, tile)) && "a different file");
 
   // When one fails, the others finish what they have, and get nothing new.
   let [started, finished] = [0, 0];

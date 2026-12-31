@@ -40,6 +40,68 @@ test "every quality gives a distance the encoder accepts" {
     }
 }
 
+/// A one-pixel animation that holds its first frame for four billion milliseconds plus `last_hold`, then shows
+/// another pixel for 80 ms. Returns the times of the frames decoded and the last frame's pixels.
+priv fn long_hold(distance: f32, last_hold: f64) -> (Vec<f64>, Vec<u8>) needs { std.tasks.Tasks } fails { Error, DecodeError } {
+    let first = [10u8, 20, 30, 255]
+    let later = [200u8, 40, 50, 255]
+    let all = Animation.new<u8>(1, 1, distance, b"", false)?
+    for _ in 0..4u64 { all.add(first, 1_000_000_000.0)? }
+    all.add(first, last_hold)?
+    all.add(later, 80.0)?
+    let reader = frames(all.finish()?, 16)?
+    let times: Vec<f64> = []
+    let last: Vec<u8> = []
+    loop {
+        let .Some(shown) = reader.next()? else { break }
+        times.push(shown.milliseconds)
+        last = shown.rgba
+    }
+    (times, last)
+}
+
+test "long identical frames split at the 32-bit tick limit" {
+    provide { std.tasks.PoolTasks } {
+        let max = 4_294_967_295.0f64
+        for distance in [0.0f32, 1.0f32] {
+            // At the 32-bit limit the hold stays one frame, followed by the distinct one.
+            let (fits, fits_last) = long_hold(distance, 294_967_295.0)?
+            assert fits.len() == 2 && fits[0] == max && fits[1] == 80.0
+            if distance == 0.0 { assert fits_last == [200u8, 40, 50, 255].to_vec() } else { assert fits_last[0] > 100 }
+            // Past the limit, and past 2^32 ticks, the hold splits without losing the rest or the later frame.
+            let (over, over_last) = long_hold(distance, 294_967_296.0)?
+            assert over.len() == 3 && over[0] == max && over[1] == 1.0 && over[2] == 80.0
+            if distance == 0.0 { assert over_last == [200u8, 40, 50, 255].to_vec() } else { assert over_last[0] > 100 }
+            let (split, split_last) = long_hold(distance, 294_967_297.0)?
+            assert split.len() == 3 && split[0] == max && split[1] == 2.0 && split[2] == 80.0
+            if distance == 0.0 { assert split_last == [200u8, 40, 50, 255].to_vec() } else { assert split_last[0] > 100 }
+        }
+    }
+}
+
+test "a split hold keeps a lossy patch unchanged" {
+    provide { std.tasks.PoolTasks } {
+        let px: Vec<u8> = []
+        let seed: u64 = 1
+        for _ in 0..128u64 * 128 {
+            for _ in 0..3u64 {
+                seed = seed * 16807 % 2147483647
+                px.push((seed % 256).to_u8())
+            }
+            px.push(255)
+        }
+        let all = Animation.new<u8>(128, 128, 1.0, b"", false)?
+        all.add(px, 30.0)?
+        for i in 2100..2103u64 { px[i] = 255 }
+        for _ in 0..5u64 { all.add(px, 1_000_000_000.0)? }
+        let reader = frames(all.finish()?, 128 * 128)?
+        let _ = reader.next()?
+        let .Some(patch) = reader.next()? else { fail DecodeError.Malformed }
+        let .Some(rest) = reader.next()? else { fail DecodeError.Malformed }
+        assert patch.rgba == rest.rgba
+    }
+}
+
 test "starts with the signature and the size" {
     provide { std.tasks.PoolTasks } {
         let out = encode(gray(300 * 7), 300, 7, 1.0, b"")?

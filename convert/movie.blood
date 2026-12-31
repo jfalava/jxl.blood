@@ -30,8 +30,8 @@ priv struct Movie {
     priv scenes: Vec<Scene>,
 }
 
-/// The frames of a file, or `.None` if it has less than two. Fails before decoding any if they have more than
-/// `max_pixels` pixels in all, or too many for the size of the file.
+/// The frames of a file, or `.None` if it has less than two. Fails before decoding any if all of them together
+/// have more than `max_pixels` pixels, or draw too many for the size of the file.
 priv fn movie(file: [u8], max_pixels: u64) -> Option<Movie> fails { image.Error } {
     let out: Option<Movie> = if starts(file, 0, b"GIF8") {
         gif_movie(file)
@@ -41,8 +41,12 @@ priv fn movie(file: [u8], max_pixels: u64) -> Option<Movie> fails { image.Error 
     let .Some(m) = out else { return .None }
     if m.scenes.len() < 2 { return .None }
     let canvas = m.w.to_u64() * m.h.to_u64()
-    if canvas > std.num.min(max_pixels, image.MAX_RASTER_PIXELS) { fail .PixelLimit { w: m.w, h: m.h } }
-    let (drawn, most) = (0u64, std.num.min(MOVIE_DRAWN + file.len() * DRAWN_PER_BYTE, max_pixels))
+    if canvas > image.MAX_RASTER_PIXELS { fail .PixelLimit { w: m.w, h: m.h } }
+    // Every frame is shown as the whole picture, as [[jxl.frames]] and `decodeFrames` count it.
+    let frames = m.scenes.len()
+    if canvas > max_pixels / frames { fail .PixelLimit { w: m.w, h: m.h } }
+    // What frames draw, counted apart from the whole pictures they take, so that a small file can't take long.
+    let (drawn, most) = (0u64, MOVIE_DRAWN + file.len() * DRAWN_PER_BYTE)
     for scene in m.scenes {
         drawn += scene.w * scene.h + canvas / CANVAS_SHARE
         if drawn > most { fail .PixelLimit { w: m.w, h: m.h } }

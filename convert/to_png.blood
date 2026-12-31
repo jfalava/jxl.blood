@@ -49,9 +49,8 @@ priv fn moving_png(file: [u8], count: u32, deep: bool) -> Vec<u8> needs { std.ta
         push_u32(w, mut about)
         push_u32(h, mut about)
         about.append_copy([0u8, 0, 0, 0, 0, 0, 0, 0])
-        // The time is a fraction of two numbers of 16 bits.
-        let (count, below) = if milliseconds < 65_535.0 { (milliseconds, 1000u32) } else { (milliseconds / 1000.0, 1u32) }
-        push_u32(std.num.min(std.f64.round(count), 65_535.0).to_u32() << 16 | below, mut about)
+        let (above, below) = delay_fraction(milliseconds)
+        push_u32(above << 16 | below, mut about)
         about.append_copy([0u8, 0]) // stays, and replaces the last one
         add_chunk(b"fcTL", about, mut out)
         place += 1
@@ -65,6 +64,71 @@ priv fn moving_png(file: [u8], count: u32, deep: bool) -> Vec<u8> needs { std.ta
     }
     add_chunk(b"IEND", b"", mut out)
     with_colors(move out, all.icc)
+}
+
+/// The delay of an APNG frame as a numerator and denominator of 16 bits each, in seconds. Keeps exact values
+/// that fit and otherwise uses the closest fraction that does.
+priv fn delay_fraction(milliseconds: f64) -> (u32, u32) {
+    // The longest delay the two fields can hold is 65535 seconds.
+    let ms = if milliseconds > 65_535_000.0 { 65_535_000.0 } else if milliseconds > 0.0 { milliseconds } else { 0.0 }
+    // In picoseconds, so that the common millisecond values stay exact.
+    let top = std.f64.round(ms * 1_000_000_000.0).to_u64()
+    if top == 0 { return (0u32, 1u32) }
+    let bottom: u64 = 1_000_000_000_000
+    let common = greatest_common(top, bottom)
+    let n = top / common
+    let d = bottom / common
+    if n <= 65_535 && d <= 65_535 { return (n.to_u32(), d.to_u32()) }
+    // The largest denominator whose numerator still fits, then the continued fraction of n/d.
+    let most = if n <= d { 65_535 } else { std.num.min(65_535, 65_535 * d / n) }
+    let target = n.to_f64() / d.to_f64()
+    let p0: u64 = 0
+    let q0: u64 = 1
+    let p1: u64 = 1
+    let q1: u64 = 0
+    let a = n
+    let b = d
+    loop {
+        if b == 0 { return (p1.to_u32(), q1.to_u32()) }
+        let term = a / b
+        let q2 = q0 + term * q1
+        if q2 > most { break }
+        let p2 = p0 + term * p1
+        p0 = p1
+        q0 = q1
+        p1 = p2
+        q1 = q2
+        let rest = a - term * b
+        a = b
+        b = rest
+    }
+    let k = (most - q0) / q1
+    let (cp, cq) = (p0 + k * p1, q0 + k * q1)
+    let near = if miss(cp, cq, target) <= miss(p1, q1, target) { (cp, cq) } else { (p1, q1) }
+    // One denominator past that limit, with the largest numerator, can be closer.
+    if most < 65_535 {
+        let (ep, eq) = (65_535u64, most + 1)
+        if miss(ep, eq, target) < miss(near.0, near.1, target) { return (ep.to_u32(), eq.to_u32()) }
+    }
+    (near.0.to_u32(), near.1.to_u32())
+}
+
+/// The largest number that divides both.
+priv fn greatest_common(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// How far a fraction is from a number.
+priv fn miss(top: u64, bottom: u64, target: f64) -> f64 {
+    let gap = top.to_f64() / bottom.to_f64() - target
+    if gap < 0.0 { -gap } else { gap }
 }
 
 /// Where the first chunk of a PNG file ends, after which those for colors go.

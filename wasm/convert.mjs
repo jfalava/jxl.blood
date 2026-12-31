@@ -49,6 +49,11 @@ function rated(quality) {
   return quality;
 }
 
+/** Throws unless both sides are whole numbers from 1 to 65,535, as the module needs. */
+function sized(width, height) {
+  if (![width, height].every((side) => Number.isInteger(side) && side > 0 && side < 65536)) checked(-2, ENCODE_FAILURES);
+}
+
 /** Returns `status`, or throws what it means if it is below 0. */
 function checked(status, failures) {
   if (status < 0) throw new Error(`jxl: ${failures[status]}`);
@@ -103,6 +108,7 @@ const AROUND = 4;
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function encode(module, rgba, width, height, { quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
+  sized(width, height);
   if (rgba instanceof Uint16Array) {
     const instance = start(module, new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength));
     const slot = instance.alloc(8);
@@ -111,9 +117,6 @@ export function encode(module, rgba, width, height, { quality = 90, maxBytes = 3
   }
   const { wasm, alloc } = fresh(module);
   const slot = alloc(8);
-  // The module makes the same of sides that aren't whole numbers.
-  width >>>= 0;
-  height >>>= 0;
   const stride = width * 4;
   let wanted = checked(wasm.jxl_open_canvas(width, height, rated(quality), slot, 1), ENCODE_FAILURES);
   if (typeof rgba !== "function" && rgba.length !== height * stride) checked(-2, ENCODE_FAILURES);
@@ -192,7 +195,8 @@ const TILE = 1024;
  * @returns {Promise<Uint8Array<ArrayBuffer>>}
  */
 export async function encodeTiles(module, rgba, width, height, workers) {
-  if (![width, height].every((side) => Number.isInteger(side) && side > 0 && side < 65536) || rgba.length !== width * height * 4) checked(-2, ENCODE_FAILURES);
+  sized(width, height);
+  if (rgba.length !== width * height * 4) checked(-2, ENCODE_FAILURES);
   if (workers.length === 0) throw new RangeError("jxl: workers is empty");
   // As `encode` does, 16 bits that say no more than 8 become 8, and alpha is left out if all is opaque.
   const deep = rgba instanceof Uint16Array && rgba.some((v) => v % 257 !== 0);
@@ -254,6 +258,7 @@ const kept = new WeakMap();
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function encodeTile(module, { rgba, width, height, alpha, whole }) {
+  sized(width, height);
   // Noise takes about as many bytes as its pixels.
   const room = rgba.byteLength * 2 + 4096;
   if (whole) return encode(module, rgba, width, height, { quality: 100, maxBytes: room });
@@ -276,6 +281,7 @@ export function encodeTile(module, { rgba, width, height, alpha, whole }) {
  * result of `decodeFrames` fits, with `bits` 8 or 16. All need the same type of array.
  *
  * A frame like the one before it makes that one stay longer, so files can have fewer frames.
+ * Holds split at 4,294,967,295 ms, which some viewers treat as a page break.
  *
  * @param {WebAssembly.Module} module
  * @param {{ rgba: Uint8Array | Uint8ClampedArray | Uint16Array, milliseconds: number }[]} frames
@@ -286,6 +292,7 @@ export function encodeTile(module, { rgba, width, height, alpha, whole }) {
  * @returns {Uint8Array<ArrayBuffer>}
  */
 export function encodeFrames(module, frames, width, height, { loops = 0, quality = 90, maxBytes = 32 * 1024 * 1024 } = {}) {
+  sized(width, height);
   const size = width * height * 4;
   if (frames.length === 0 || frames.some(({ rgba }) => rgba.length !== size)) checked(-2, ENCODE_FAILURES);
   const deep = frames[0].rgba instanceof Uint16Array;

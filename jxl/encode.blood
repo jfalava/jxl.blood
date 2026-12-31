@@ -912,10 +912,10 @@ priv fn write_frame_end(epf_iters: u32, blur: bool, alpha: bool, turn: Option<Tu
     if turn is .Some(t) {
         if t.ticks < 256 {
             w.write(2, 2)
-            w.write(8, t.ticks)
+            w.write(8, t.ticks.to_u64())
         } else {
             w.write(2, 3)
-            w.write(32, t.ticks)
+            w.write(32, t.ticks.to_u64())
         }
     }
     let last = if turn is .Some(t) { t.last } else { true }
