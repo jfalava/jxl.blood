@@ -288,13 +288,23 @@ priv fn project<T: Depth + jxl.Sample + Copy + std.Storable>(m: Movie, mut p: Pr
     // Frames of GIF files can stick out.
     let (left, top) = (std.num.min(scene.x, m.w.to_u64()), std.num.min(scene.y, m.h.to_u64()))
     p.last = (left, top, std.num.min(w, m.w.to_u64() - left), std.num.min(h, m.h.to_u64() - top))
-    for y in 0..p.last.3 {
-        for x in 0..p.last.2 {
-            let from = (y * w + x) * 4
-            let to = ((scene.y + y) * m.w.to_u64() + scene.x + x) * 4
-            let above = [part[from].clone(), part[from + 1].clone(), part[from + 2].clone(), part[from + 3].clone()]
-            let color = if scene.over { over<T>([p.canvas[to], p.canvas[to + 1], p.canvas[to + 2], p.canvas[to + 3]], above) } else { above }
-            for c in 0..4u64 { p.canvas[to + c] = color[c] }
+    if !scene.over && w == m.w.to_u64() && h == m.h.to_u64() {
+        p.canvas = move part
+    } else {
+        for y in 0..p.last.3 {
+            let row = ((top + y) * m.w.to_u64() + left) * 4
+            if !scene.over {
+                let n = p.last.2 * 4
+                let _ = std.slice.copy_from<T>(mut p.canvas[row..row + n], part[y * w * 4..y * w * 4 + n])
+                continue
+            }
+            for x in 0..p.last.2 {
+                let from = (y * w + x) * 4
+                let to = row + x * 4
+                let above = [part[from], part[from + 1], part[from + 2], part[from + 3]]
+                let color = over<T>([p.canvas[to], p.canvas[to + 1], p.canvas[to + 2], p.canvas[to + 3]], above)
+                for c in 0..4u64 { p.canvas[to + c] = color[c] }
+            }
         }
     }
     p.place += 1
@@ -335,12 +345,20 @@ priv fn convert_movie<T: Depth + jxl.Sample + Copy + Eq + std.Storable>(file: [u
     let clear = false
     let scout = projector<T>(m)
     while project<T>(m, mut scout)? is .Some(_) {
-        let px = scout.canvas
-        if !clear {
-            clear = for i in 0..px.len() / 4 {
-                if jxl.Sample.level<T>(px[i * 4 + 3]) != full<T>() { break true }
+        // Everything outside the new rectangle is still opaque unless disposal changed it.
+        let width = m.w.to_u64()
+        let (x, y, wide, high) = if scout.place > 1 && m.scenes[scout.place - 2].after == .Keep {
+            if m.scenes[scout.place - 1].over { continue }
+            scout.last
+        } else { (0u64, 0u64, width, m.h.to_u64()) }
+        for row in y..y + high {
+            let start = row * width + x
+            clear = for i in start..start + wide {
+                if jxl.Sample.level<T>(scout.canvas[i * 4 + 3]) != full<T>() { break true }
             } else { false }
+            if clear { break }
         }
+        if clear { break }
     }
     let out = jxl.Animation.new<T>(if turned >= 5 { h } else { w }, if turned >= 5 { w } else { h }, distance, profile(file), clear)?
     out.loops = m.loops
@@ -348,6 +366,10 @@ priv fn convert_movie<T: Depth + jxl.Sample + Copy + Eq + std.Storable>(file: [u
     let p = projector<T>(m)
     loop {
         let .Some(milliseconds) = project<T>(m, mut p)? else { break }
+        if w == m.w && h == m.h && turned == 1 {
+            out.add(p.canvas, milliseconds)?
+            continue
+        }
         let rgba = if w != m.w || h != m.h { Depth.shrunk<T>(p.canvas, (m.w, m.h), (w, h))? } else { p.canvas.clone() }
         out.add(jxl.turn<T>(move rgba, w, h, turned), milliseconds)?
     }

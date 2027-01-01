@@ -151,11 +151,19 @@ priv fn changed<T: Copy + Eq>(before: [T], after: [T], w: u64, h: u64) -> Area {
         if before[row..row + w * 4] == after[row..row + w * 4] { continue }
         top = std.num.min(top, y)
         bottom = y + 1
-        for x in 0..w {
+        // Only the two ends can widen the rectangle we already have.
+        for x in 0..left {
             let at = row + x * 4
             if before[at..at + 4] != after[at..at + 4] {
-                left = std.num.min(left, x)
-                right = std.num.max(right, x + 1)
+                left = x
+                break
+            }
+        }
+        for i in 0..w - right {
+            let at = row + (w - 1 - i) * 4
+            if before[at..at + 4] != after[at..at + 4] {
+                right = w - i
+                break
             }
         }
     }
