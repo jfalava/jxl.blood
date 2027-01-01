@@ -129,6 +129,20 @@ function cjxl(source, ...options) {
   return readFileSync(join(dir, "a.jxl"));
 }
 
+// Progressive modular channels cross group boundaries and end in unpaired rows and columns.
+{
+  const [w, h] = [1201, 1001];
+  const rgb = Buffer.alloc(w * h * 3);
+  for (let i = 0; i < rgb.length; i++) rgb[i] = 128 + 99 * Math.sin(i * 0.171) + 27 * Math.cos(i / w / 11);
+  const source = Buffer.concat([Buffer.from(`P6\n${w} ${h}\n255\n`), rgb]);
+  for (const options of [["-d", "0", "-p"], ["-q", "90", "-m", "1"]]) {
+    const { rgba } = decode(module, cjxl(source, "-g", "0", ...options));
+    const mib = last.exports.memory.buffer.byteLength / 2 ** 20;
+    if (mib > 24) throw new Error(`Decoding cjxl ${options.join(" ")} took ${mib} MiB, expected at most 24`);
+    if (options.includes("-p")) deepStrictEqual(Buffer.from(rgba.filter((_, i) => i % 4 !== 3)), rgb);
+  }
+}
+
 const pngs = [png(3, 8), png(4, 8), png(4, 16), png(1, 8), png(4, 8, 3), png(1, 8, 3), png(4, 16, 3)];
 /** A red picture of 3x1 pixels where a blue one blinks. */
 const gif = Buffer.from(

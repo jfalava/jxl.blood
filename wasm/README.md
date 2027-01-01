@@ -85,10 +85,11 @@ For an isolate, that means:
   to 98 MiB with the pixels, and `decodeRows` about a third of that.
 - Large lossless photos need `decodeRows`. A detailed one of 4096x3584 took 81 MiB with its file, and 135 MiB with
   `decode`.
-- Some files from other encoders have to be in memory whole to be decoded: lossless ones that load progressively, lossy
-  ones that `cjxl -m 1` makes, and those with film grain, premultiplied transparency or fewer pixels than they show.
-  They take up to 50 bytes per pixel with the result, and hardly less by rows, so set `maxPixels` to 2 million for files
-  you don't know.
+- Many progressive lossless and lossy modular files from `cjxl` decode by rows too. On a 2400x1600 test pattern,
+  `decodeRows` took 14 MiB of WebAssembly memory for `cjxl -d 0 -p` and 19 MiB for `cjxl -q 90 -m 1`.
+- Some files still need the whole picture in memory, including those with film grain, premultiplied transparency,
+  fewer pixels than they show or modular filters that need neighboring rows. They can take 50 bytes per pixel with
+  the result, and hardly less by rows, so set `maxPixels` to 2 million for files you don't know.
 - With `bits` 16, `decode` takes 18 to 50 bytes per pixel with the result.
 - Encoding needs all pixels at once in WebAssembly for 16 bits per sample, for quality 100, for pictures with up to
   4,096 colors, and for those that are at least a sixth flat.

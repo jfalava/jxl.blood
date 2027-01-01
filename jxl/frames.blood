@@ -675,11 +675,13 @@ priv fn read_channels(frame: Frame, data: PassData, move set: Set, small: u64, m
 priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut out: Content) needs { std.tasks.Tasks } fails { DecodeError } {
     let Modular { set, small, data, steps } = move modular
     let channels = read_channels(frame, data, move set, small, mut out)?
+    let extra = header.extras.len()
     if frame.whole {
-        out.sheet = sheet_of(header, frame, channels, steps)
+        out.sheet = sheet_of(header, frame, frame.height, channels, steps)
+        // Reuse the color planes for the remaining channels and filters.
+        for i in 0..channels.len() - extra { channels[i].px = [] }
         out.limits = Vec.filled<f32>(out.sheet.size / 64, -1.1715729 / frame.filters.sigma)
     }
-    let extra = header.extras.len()
     for i in 0..extra {
         let c = channels[channels.len() - extra + i]
         let px = Vec.filled<f32>(c.px.len(), 0.0)
@@ -747,8 +749,8 @@ priv fn put_group(px: [f32], thinned: [(u64, u64); 3], x: u64, y: u64, mut s: Sh
 }
 
 /// The colors of a frame coded as whole numbers. Covers whole blocks.
-priv fn sheet_of(header: Header, frame: Frame, channels: Vec<Channel>, steps: [f32; 3]) -> Sheet {
-    let (stride, rows) = (count_for(frame.width, 8) * 8, count_for(frame.height, 8) * 8)
+priv fn sheet_of(header: Header, frame: Frame, height: u64, channels: Vec<Channel>, steps: [f32; 3]) -> Sheet {
+    let (stride, rows) = (count_for(frame.width, 8) * 8, count_for(height, 8) * 8)
     let out = Sheet { px: Vec.filled<f32>(3 * stride * rows, 0.0), stride, size: stride * rows }
     if !header.lossy {
         for c in 0..3u64 {
@@ -759,7 +761,7 @@ priv fn sheet_of(header: Header, frame: Frame, channels: Vec<Channel>, steps: [f
     }
     // Y, X and what B has more than Y.
     let w = frame.width
-    for i in 0..w * frame.height {
+    for i in 0..w * height {
         let to = i / w * stride + i % w
         let y = channels[0].px[i].to_f32()
         out.px[to] = channels[1].px[i].to_f32() * steps[0]

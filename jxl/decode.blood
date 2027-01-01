@@ -207,14 +207,15 @@ priv fn next_as<T: Sample + Copy + std.Storable>(split: bool, mut f: Frames) -> 
         f.r.align()?
         let tick = if f.header.clock is .Some(clock) { clock.milliseconds } else { 0.0 }
         let milliseconds = frame.ticks.to_f64() * tick
-        let exact = unmixed && simple && has_exact_groups(f.header, frame, modular)
-        if exact || strips is .Some(_) {
+        let plain = unmixed && simple && frame.whole && !frame.ycc && !frame.patches && !frame.filters.soften && frame.filters.smooth == 0
+        let exact = plain && !f.header.lossy && has_exact_groups(frame, modular)
+        let bands = if !exact && (plain || strips is .Some(_)) { RowBands.new(f.header, frame, mut modular) } else { RowBands.empty() }
+        if exact || strips is .Some(_) || bands.set.channels.len() > 0 {
             f.done = frame.last
-            let left: Left = if move strips is .Some(s) { .Strips(move s) } else { .Groups(0) }
-            let veil = if exact { Veil.empty() } else { Veil.new(f.header, frame, mut modular) }
+            let left: Left = if move strips is .Some(s) { .Strips(move s) } else if exact { .Groups(0) } else { .Squeezed(0) }
             // Else other channels have to wait for the colors of all groups, which come first in their sections.
-            let finished = exact || f.header.extras.len() == 0 || veil.set.channels.len() > 0
-            let d = Drawing { frame: move frame, content: move content, modular: move modular, veil: move veil, left: move left }
+            let finished = exact || f.header.extras.len() == 0 || bands.set.channels.len() > 0
+            let d = Drawing { frame: move frame, content: move content, modular: move modular, bands: move bands, left: move left }
             if split && finished && f.header.orientation == 1 {
                 f.drawing = .Some(move d)
                 return .Some(([], milliseconds))
@@ -435,10 +436,10 @@ impl Sample for u16 {
 priv const DRAWN_ROWS: u64 = 64
 
 /// A frame that is the whole picture, and that is drawn in pieces because nothing needs it as a whole.
-priv struct Drawing { priv frame: Frame, priv content: Content, priv modular: Modular, priv veil: Veil, priv left: Left }
+priv struct Drawing { priv frame: Frame, priv content: Content, priv modular: Modular, priv bands: RowBands, priv left: Left }
 
-/// What of it isn't drawn yet: blocks, or groups of exact pixels from a number on.
-priv enum Left { Nothing, Strips(Strips), Groups(u64) }
+/// What of it isn't drawn yet: blocks, independent groups or groups of halved channels.
+priv enum Left { Nothing, Strips(Strips), Groups(u64), Squeezed(u64) }
 
 /// Draws the next row of groups, in pieces of whole rows.
 priv fn Drawing.next<T: Sample + Copy + std.Storable>(mut d: Drawing, header: Header, colors: Option<Unspace>, stored: Vec<Content>) -> Vec<Vec<T>> needs { std.tasks.Tasks } fails { DecodeError } {
@@ -452,14 +453,25 @@ priv fn Drawing.next<T: Sample + Copy + std.Storable>(mut d: Drawing, header: He
             out.push(draw_exact<T>(header, d.frame, first, across, mut d.modular, move band)?)
             if first + across < groups { d.left = .Groups(first + across) }
         },
+        .Squeezed(first) => {
+            d.bands.add(d.frame, first, mut d.modular.data)?
+            let to = if first + across < groups { (first / across + 1) * side - OVERLAP } else { h }
+            while d.bands.done < to {
+                let rows = std.num.min(DRAWN_ROWS, to - d.bands.done)
+                let part = Vec.filled<T>(rows * w * 4, Sample.of<T>(1.0))
+                d.bands.draw<T>(header, d.frame, colors, d.modular.steps, mut part)?
+                out.push(move part)
+            }
+            if first + across < groups { d.left = .Squeezed(first + across) }
+        },
         .Strips(s) => {
             let (first, count) = s.next(header, d.frame, stored, mut d.modular.data, mut d.content)?
-            d.veil.add(d.frame, s.from - across, mut d.modular.data)?
+            d.bands.add(d.frame, s.from - across, mut d.modular.data)?
             // Block rows fit the holes left by consumed groups.
             for k in 0..count_for(count, 8) {
                 let part = Vec.filled<T>(std.num.min(8, count - k * 8) * w * 4, Sample.of<T>(1.0))
                 draw_rows<T>(d.content.sheet, colors, d.frame.ycc, w, first + k * 8, mut part)
-                d.veil.cover<T>(w, mut part)
+                d.bands.cover<T>(w, mut part)
                 out.push(move part)
             }
             if s.from < groups { d.left = .Strips(move s) } else {
@@ -474,17 +486,24 @@ priv fn Drawing.next<T: Sample + Copy + std.Storable>(mut d: Drawing, header: He
 /// Draws all of it at once.
 priv fn Drawing.all<T: Sample + Copy + std.Storable>(mut d: Drawing, header: Header, colors: Option<Unspace>, stored: Vec<Content>) -> Vec<T> needs { std.tasks.Tasks } fails { DecodeError } {
     let (w, groups) = (d.frame.width, d.modular.data.ready.len())
+    if d.left is .Squeezed(_) {
+        let rgba = Vec.with_capacity<T>(w * d.frame.height * 4)
+        while d.left is .Squeezed(_) {
+            for part in move d.next<T>(header, colors, stored)? { rgba.append_copy(part) }
+        }
+        return rgba
+    }
     let rgba = Vec.filled<T>(w * d.frame.height * 4, Sample.of<T>(1.0))
     match std.mem.replace<Left>(mut d.left, .Nothing) {
-        .Nothing => {},
+        .Nothing | .Squeezed(_) => {},
         .Groups(_) => { rgba = draw_exact<T>(header, d.frame, 0, groups, mut d.modular, move rgba)? },
         .Strips(s) => {
             let at: u64 = 0
             while s.from < groups {
                 let (first, count) = s.next(header, d.frame, stored, mut d.modular.data, mut d.content)?
-                d.veil.add(d.frame, s.from - count_for(w, d.frame.side), mut d.modular.data)?
+                d.bands.add(d.frame, s.from - count_for(w, d.frame.side), mut d.modular.data)?
                 draw_many_rows<T>(d.content.sheet, colors, d.frame.ycc, w, first, mut rgba[at..at + count * w * 4])
-                d.veil.cover<T>(w, mut rgba[at..at + count * w * 4])
+                d.bands.cover<T>(w, mut rgba[at..at + count * w * 4])
                 at += count * w * 4
             }
             d.content.sheet.px = []
@@ -495,8 +514,7 @@ priv fn Drawing.all<T: Sample + Copy + std.Storable>(mut d: Drawing, header: Hea
 }
 
 /// Whether each group has all it takes to draw its own pixels, which are red, green and blue as they are.
-priv fn has_exact_groups(header: Header, frame: Frame, modular: Modular) -> bool {
-    if !frame.whole || header.lossy || frame.ycc || frame.patches || frame.filters.soften || frame.filters.smooth > 0 { return false }
+priv fn has_exact_groups(frame: Frame, modular: Modular) -> bool {
     if frame.width <= frame.side && frame.height <= frame.side || modular.small != modular.set.palettes { return false }
     for change in modular.set.changes { if !stays_in_place(change) { return false } }
     true
@@ -580,9 +598,18 @@ priv fn exact_group<T: Sample + Copy>(header: Header, frame: Frame, modular: Mod
     let channels = undo_changes(move own)?
 
     let out = Vec.filled<T>(w * h * 4, Sample.of<T>(1.0))
+    put_samples<T>(header, channels, w, h, mut out)
+    if data.ready[i] == 0 { for n in 0..w * h { out[n * 4 + 3] = Sample.of<T>(0.0) } }
+    out
+}
+
+/// Exact colors and alpha. Lossy colors have already gone through the color transform.
+priv fn put_samples<T: Sample + Copy>(header: Header, channels: Vec<Channel>, w: u64, h: u64, mut out: [T]) {
+    let first: u64 = if header.lossy { 3 } else { 0 }
+    if first == 3 && header.extras.len() == 0 { return }
     let values = Vec.filled<f32>(w, 0.0)
-    let colors: u64 = if header.gray { 1 } else { 3 }
-    for c in 0..3 + header.extras.len() {
+    let colors: u64 = if header.gray && !header.lossy { 1 } else { 3 }
+    for c in first..3 + header.extras.len() {
         let depth = if c < 3 { header.depth } else { header.extras[c - 3].depth }
         let px = channels[if c < 3 { c % colors } else { c - 3 + colors }].px[..]
         for y in 0..h {
@@ -590,8 +617,6 @@ priv fn exact_group<T: Sample + Copy>(header: Header, frame: Frame, modular: Mod
             for x in 0..w { out[(y * w + x) * 4 + c] = Sample.of<T>(values[x]) }
         }
     }
-    if data.ready[i] == 0 { for n in 0..w * h { out[n * 4 + 3] = Sample.of<T>(0.0) } }
-    out
 }
 
 /// Turns a frame that is the whole picture into samples.
@@ -622,7 +647,7 @@ priv fn draw_whole<T: Sample + Copy + std.Storable>(header: Header, frame: Frame
 
 /// Reads the channels that come after the colors, and puts how opaque they are in the samples.
 priv fn draw_extras<T: Sample + Copy + std.Storable>(header: Header, frame: Frame, move modular: Modular, mut content: Content, mut rgba: [T]) needs { std.tasks.Tasks } fails { DecodeError } {
-    let veil = Veil.new(header, frame, mut modular)
+    let veil = RowBands.new(header, frame, mut modular)
     if veil.set.channels.len() > 0 {
         let (w, side) = (header.width, frame.side)
         let at: u64 = 0
@@ -649,63 +674,103 @@ priv fn put_alpha<T: Sample + Copy + std.Storable>(header: Header, content: Cont
     }
 }
 
-/// Transparency whose rows come out in order while those of groups go in, up to [[OVERLAP]] rows before the last of them.
-priv struct Veil {
+/// One halving of one channel. `lost` names its detail channel. For vertical pairs keep both rows and the
+/// following row of means; for horizontal pairs only the means are needed.
+priv struct Level { priv lost: u64, priv width: bool, priv h: u64, priv rows: Vec<i32> }
+
+/// Channels whose rows come out in order while those of groups go in, up to [[OVERLAP]] rows before the last of them.
+priv struct RowBands {
     priv set: Set,
     /// How many channels, at the start, came before all groups.
     priv small: u64,
     /// The first row that each channel still has.
     priv tops: Vec<u64>,
-    /// How it was halved, and how many rows of means each time left.
-    priv steps: Vec<Halving>,
-    priv heights: Vec<u64>,
-    /// For each halving of the height, the last two rows and the means after them. For others, room for means.
-    priv rows: Vec<Vec<i32>>,
+    /// One chain per channel, from the finest to the coarsest detail.
+    priv levels: Vec<Vec<Level>>,
+    /// Scratch space for the alpha channel of a frame drawn in strips.
+    priv alpha: Vec<i32>,
+    priv values: Vec<f32>,
     priv depth: Depth,
     /// How many rows came out.
     priv done: u64,
 }
 
-priv fn Veil.empty() -> Veil {
+priv fn RowBands.empty() -> RowBands {
     let set = Set { channels: [], palettes: 0, bits: 0, changes: [], tuning: USUAL_TUNING }
-    Veil { set, small: 0, tops: [], steps: [], heights: [], rows: [], depth: Depth { bits: 8, exponent: 0 }, done: 0 }
+    RowBands { set, small: 0, tops: [], levels: [], alpha: [], values: [], depth: Depth { bits: 8, exponent: 0 }, done: 0 }
 }
 
-/// Takes the channel of `modular`, or none if its rows can't come out that way.
-priv fn Veil.new(header: Header, frame: Frame, mut modular: Modular) -> Veil {
-    if header.alpha is .None || header.extras.len() != 1 || frame.extras_larger[0] != 1 { return Veil.empty() }
-    let out = Veil.empty()
+/// Takes the channels of `modular`, or none if their rows can't come out that way.
+priv fn RowBands.new(header: Header, frame: Frame, mut modular: Modular) -> RowBands {
+    let out = RowBands.empty()
+    if !frame.whole {
+        if header.alpha is .None || header.extras.len() != 1 || frame.extras_larger[0] != 1 || modular.set.palettes > 1 { return out }
+        out.depth = header.extras[0].depth
+    } else {
+        // On short pictures the group buffers and the rows being drawn can cost more than the whole picture.
+        if frame.height <= 2 * frame.side { return out }
+        // Each band takes a copy of the palettes. Don't multiply the cost of a large table on a narrow image.
+        let entries: u64 = 0
+        for i in 0..modular.set.palettes { entries += modular.set.channels[i].px.len() }
+        if entries > frame.width * DRAWN_ROWS { return out }
+    }
     out.small = modular.small
-    out.depth = header.extras[0].depth
-    // Indices into a palette can be halved, but not the other way around.
-    let left = modular.set.palettes
-    if left > 1 { return Veil.empty() }
+    let left: u64 = 0
+    let steps: Vec<Halving> = []
     for change in modular.set.changes {
-        if out.steps.len() > 0 { return Veil.empty() }
-        if change is .Halve(steps) { out.steps = steps.clone() } else if !stays_in_place(change) { return Veil.empty() }
-    }
-    // After some rows of groups, what each halving takes for the rows up to the overlap has to be there.
-    let end = frame.side * 8
-    let need = end - OVERLAP
-    let (w, h) = frame.shown
-    let n = out.steps.len()
-    for i in 0..n {
-        let s = out.steps[i]
-        if s.from != left || s.count != 1 || !s.beside { return Veil.empty() }
-        if !s.width { need = (need + 1) / 2 }
-        let lost = modular.set.channels[left + n - i]
-        if in_groups(lost, left + n - i, out.small) && need > end >> lost.down.to_u64() { return Veil.empty() }
-        if s.width { w = (w + 1) / 2 } else {
-            // The means after a pair of rows count too.
-            need += 1
-            h = (h + 1) / 2
+        if steps.len() > 0 { return out }
+        if change is .Halve(chain) { steps = chain.clone() } else if !stays_in_place(change) { return out }
+        // A palette of palettes could expand into a much larger table on every band.
+        if change is .Palette { from, .. } {
+            if from < left { return out }
+            left += 1
         }
-        out.rows.push(Vec.filled<i32>(if s.width { w } else { 3 * w }, 0))
-        out.heights.push(h)
     }
-    if in_groups(modular.set.channels[left], left, out.small) && need > end >> modular.set.channels[left].down.to_u64() { return Veil.empty() }
-    let Veil { set: none, .. } = Veil.empty()
+    if left != modular.set.palettes || frame.whole && steps.len() == 0 { return out }
+    // Details placed beside the original channels come in reverse order, then the ones appended at the end.
+    let base = modular.set.channels.len()
+    let beside: u64 = 0
+    for s in steps {
+        base -= s.count
+        if s.beside { beside += s.count }
+    }
+    for s in steps {
+        if s.from < left || s.from + s.count > base || s.beside && s.from + s.count != base { return out }
+    }
+    for c in left..base {
+        let levels: Vec<Level> = []
+        let (front, back) = (base + beside, base + beside)
+        let (w, h) = frame.shown
+        // A pair of rows needs the means of the next pair too. They must already be in this row of groups.
+        let end = frame.side * 8
+        let need = end - OVERLAP
+        for s in steps {
+            if s.beside { front -= s.count }
+            let first = if s.beside { front } else { back }
+            if !s.beside { back += s.count }
+            if c < s.from || c >= s.from + s.count { continue }
+            let at = first + c - s.from
+            let lost = modular.set.channels[at]
+            if lost.w == 0 || lost.h == 0 { return RowBands.empty() }
+            if !s.width { need = (need + 1) / 2 }
+            if in_groups(lost, at, out.small) && need > end >> lost.down.to_u64() { return RowBands.empty() }
+            if s.width { w = (w + 1) / 2 } else {
+                need += 1
+                h = (h + 1) / 2
+            }
+            levels.push(Level { lost: at, width: s.width, h, rows: Vec.filled<i32>(if s.width { w } else { 3 * w }, 0) })
+        }
+        let means = modular.set.channels[c]
+        if in_groups(means, c, out.small) && need > end >> means.down.to_u64() { return RowBands.empty() }
+        out.levels.push(move levels)
+    }
+    if !frame.whole {
+        out.alpha = Vec.filled<i32>(frame.shown.0, 0)
+        out.values = Vec.filled<f32>(frame.shown.0, 0.0)
+    }
+    let RowBands { set: none, .. } = RowBands.empty()
     out.set = std.mem.replace<Set>(mut modular.set, move none)
+    if steps.len() > 0 { out.set.changes.truncate(out.set.changes.len() - 1) }
     for i in 0..out.set.channels.len() {
         out.tops.push(0)
         if in_groups(out.set.channels[i], i, out.small) {
@@ -720,7 +785,7 @@ priv fn Veil.new(header: Header, frame: Frame, mut modular: Modular) -> Veil {
 priv fn in_groups(c: Channel, i: u64, small: u64) -> bool { i >= small && std.num.min(c.across, c.down) < 3 }
 
 /// Adds the row of groups that starts with the number `first`, and lets go of their sections.
-priv fn Veil.add(mut v: Veil, frame: Frame, first: u64, mut data: PassData) needs { std.tasks.Tasks } fails { DecodeError } {
+priv fn RowBands.add(mut v: RowBands, frame: Frame, first: u64, mut data: PassData) needs { std.tasks.Tasks } fails { DecodeError } {
     if v.set.channels.len() == 0 { return }
     let across = count_for(frame.width, frame.side)
     let y = first / across * frame.side
@@ -743,56 +808,77 @@ priv fn Veil.add(mut v: Veil, frame: Frame, first: u64, mut data: PassData) need
     }
 }
 
+/// Reconstruct only enough of each channel for the next rows, then undo the palette or color mix on those rows.
+priv fn RowBands.draw<T: Sample + Copy + std.Storable>(mut v: RowBands, header: Header, frame: Frame, colors: Option<Unspace>, steps: [f32; 3], mut part: [T]) fails { DecodeError } {
+    let w = frame.width
+    let h = part.len() / (4 * w)
+    let set = Set { channels: [], palettes: v.set.palettes, bits: v.set.bits, changes: v.set.changes.clone(), tuning: v.set.tuning }
+    for i in 0..set.palettes { set.channels.push(v.set.channels[i].clone()) }
+    for c in 0..v.levels.len() {
+        let px = Vec.filled<i32>(w * h, 0)
+        for y in 0..h { v.row(c, 0, v.done + y, mut px[y * w..(y + 1) * w]) }
+        set.channels.push(Channel { w, h, across: 0, down: 0, px: move px })
+    }
+    v.done += h
+    let channels = undo_changes(move set)?
+    if header.lossy {
+        let sheet = sheet_of(header, frame, h, channels, steps)
+        draw_rows<T>(sheet, colors, false, w, 0, mut part)
+    }
+    put_samples<T>(header, channels, w, h, mut part)
+}
+
 /// Puts how opaque the next rows are in their samples.
-priv fn Veil.cover<T: Sample + Copy + std.Storable>(mut v: Veil, w: u64, mut part: [T]) {
+priv fn RowBands.cover<T: Sample + Copy + std.Storable>(mut v: RowBands, w: u64, mut part: [T]) {
     if v.set.channels.len() == 0 { return }
-    let row = Vec.filled<i32>(w, 0)
-    let values = Vec.filled<f32>(w, 0.0)
+    let row = std.mem.replace<Vec<i32>>(mut v.alpha, [])
     for y in 0..part.len() / (w * 4) {
-        v.row(0, v.done, mut row)
+        v.row(0, 0, v.done, mut row)
         if v.set.palettes > 0 {
             let index = Channel { w, h: 1, across: 0, down: 0, px: move row }
             row = look_up(v.set.channels[0], index, 0, 0, ZERO, v.set.bits, v.set.tuning)
         }
-        to_fractions(row, 0, w, v.depth, mut values, 0)
+        to_fractions(row, 0, w, v.depth, mut v.values, 0)
         let at = y * w * 4
-        for x in 0..w { part[at + x * 4 + 3] = Sample.of<T>(values[x]) }
+        for x in 0..w { part[at + x * 4 + 3] = Sample.of<T>(v.values[x]) }
         v.done += 1
     }
+    v.alpha = move row
 }
 
 /// The row `y` from before the halving `i`. Has to be called for each row in order.
-priv fn Veil.row(mut v: Veil, i: u64, y: u64, mut out: [i32]) {
+priv fn RowBands.row(mut v: RowBands, c: u64, i: u64, y: u64, mut out: [i32]) {
     let w = out.len()
-    let at = v.set.palettes + v.steps.len() - i
-    if i == v.steps.len() {
+    if i == v.levels[c].len() {
+        let at = v.set.palettes + c
         let from = (y - v.tops[at]) * w
         let _ = std.slice.copy_from<i32>(mut out, v.set.channels[at].px[from..from + w])
         return
     }
-    let rows = std.mem.replace<Vec<i32>>(mut v.rows[i], [])
-    if v.steps[i].width {
-        v.row(i + 1, y, mut rows)
+    let at = v.levels[c][i].lost
+    let rows = std.mem.replace<Vec<i32>>(mut v.levels[c][i].rows, [])
+    if v.levels[c][i].width {
+        v.row(c, i + 1, y, mut rows)
         let lost = v.set.channels[at]
         widen(rows, lost.px[(y - v.tops[at]) * lost.w..], rows.len(), lost.w, 1, w, mut out)
     } else {
         if y % 2 == 0 {
             let k = y / 2
-            if k == 0 { v.row(i + 1, 0, mut rows[2 * w..]) }
+            if k == 0 { v.row(c, i + 1, 0, mut rows[2 * w..]) }
             std.slice.copy_within<i32>(mut rows, 0, 2 * w, w)
-            if k + 1 < v.heights[i] { v.row(i + 1, k + 1, mut rows[2 * w..]) }
+            if k + 1 < v.levels[c][i].h { v.row(c, i + 1, k + 1, mut rows[2 * w..]) }
             let lost = v.set.channels[at]
-            if k < lost.h { alpha_pair(k == 0, lost.px[(k - v.tops[at]) * w..(k - v.tops[at] + 1) * w], mut rows) }
+            if k < lost.h { row_pair(k == 0, lost.px[(k - v.tops[at]) * w..(k - v.tops[at] + 1) * w], mut rows) }
         }
         let _ = std.slice.copy_from<i32>(mut out, rows[y % 2 * w..(y % 2 + 1) * w])
     }
-    v.rows[i] = move rows
+    v.levels[c][i].rows = move rows
 }
 
 /// Turns the first row of means into two rows of values. The one before is still in the second row, and the means after
 /// are in the third.
 @overflow(wrap)
-priv fn alpha_pair(first: bool, lost: [i32], mut rows: [i32]) {
+priv fn row_pair(first: bool, lost: [i32], mut rows: [i32]) {
     let w = lost.len()
     for x in 0..w {
         let before = if first { rows[x] } else { rows[w + x] }
