@@ -1,30 +1,23 @@
 # jxl.blood
 
-A JPEG XL encoder, lossy and lossless, written in [Blood](https://blood-lang.org). It takes an image
-file and returns a JPEG XL file, as a command-line tool or a WebAssembly module with no host imports.
-It keeps transparency and color profiles, and turns photos upright. Reading other formats and
-resizing are Blood too, through its `image` package.
-
-There is also a decoder for pictures, with or without layers, and for animations. It reads all of
-libjxl's conformance suite, which has CMYK, HDR, splines and other rare features. JPEG files can
-be repacked without loss, about a fifth smaller, and come back byte for byte.
+A JPEG XL encoder (lossy and lossless), decoder (pictures, layers, and animations), and lossless JPEG repacker, written in [Blood](https://blood-lang.org).
+It ships the [`@jfalava/jxl`](wasm/README.md) WebAssembly package (with no host imports), the `bjxl` command-line tool, and the `jxl` and `jxl.convert` Blood packages.
 
 This is an experiment: Blood is pre-alpha, and so is this.
 
-## Build
+```js
+import { encode } from "@jfalava/jxl";
+import wasmUrl from "@jfalava/jxl/jxl.wasm?url";
 
-You need Blood 0.0.30 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
-`BLOOD_WASM_LD` can point to.
-
-```sh
-mkdir -p out
-blood build bjxl.main -o out/bjxl
-blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
+const module = await WebAssembly.compileStreaming(fetch(wasmUrl));
+const { width, height } = canvas;
+const rows = (y, count) => context.getImageData(0, y, width, count).data;
+const file = encode(module, rows, width, height, { quality: 90 });
 ```
 
-Add `--opt z` to the second build for a module about a fifth smaller after gzip.
+See [the npm package's README](wasm/README.md) for Node, Bun, Cloudflare Workers, decoding (by rows, progressive, animations), lossless JPEG repacking, multi-worker lossless encoding, and memory limits.
 
-## Use
+## CLI
 
 ```sh
 out/bjxl photo.jpg photo.jxl          # quality 90
@@ -35,94 +28,6 @@ out/bjxl moving.gif moving.jxl        # animations stay animated, also on the wa
 out/bjxl photo.jpg packed.jxl repack  # about a fifth smaller without loss, metadata included
 out/bjxl packed.jxl photo.jpg         # and back to the same file, also if cjxl made packed.jxl
 out/bjxl photo.jxl                    # tells its size, bits per sample, color profile and frames
-```
-
-```js
-import { readFileSync, writeFileSync } from "node:fs";
-import { convert } from "./wasm/convert.mjs";
-
-const module = new WebAssembly.Module(readFileSync("out/jxl.wasm"));
-writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
-```
-
-`encode` takes pixels instead of a file, such as those of a canvas. A function that returns some rows at a time takes the
-least memory. An array with all pixels works too, or a `Uint16Array` for 16 bits. In a browser, call it in a worker.
-
-```js
-const { width, height } = canvas;
-const rows = (y, count) => context.getImageData(0, y, width, count).data;
-const file = encode(module, rows, width, height, { quality: 90 });
-```
-
-A 4096x4096 photo takes 15 MiB of WebAssembly memory that way, and 4 MiB for its rows.
-[The npm package's README](wasm/README.md#memory) has more figures, and tells what fits in a Cloudflare Worker.
-
-`encodeTiles` shares the work of a lossless file between several workers. [The npm package's README](wasm/README.md) shows how.
-
-Each [release](https://github.com/jfalava/jxl.blood/releases) has the built `jxl.wasm`, the `convert.mjs` that
-goes with it, and both as an npm package, `@jfalava/jxl`. [Its README](wasm/README.md) shows how to load it.
-
-For files you don't trust, pass `maxPixels` to `convert`, the most pixels the image can have, or all frames of an
-animation together. A 1 megapixel animation frame takes about a quarter of a second natively, and more in WebAssembly.
-
-`probe` tells the size of a JPEG XL picture from the first bytes of a file, without decoding it.
-
-`decode` shows the result in browsers that can't read JPEG XL. In Chromium, a 6 megapixel photo takes
-about 1 s at quality 90, so call it in a worker.
-
-```js
-import { decode } from "./wasm/convert.mjs";
-
-const module = await WebAssembly.compileStreaming(fetch("jxl.wasm"));
-const { rgba, width, height } = decode(module, new Uint8Array(await (await fetch("photo.jxl")).arrayBuffer()));
-context.putImageData(new ImageData(rgba, width, height), 0, 0);
-```
-
-`decodeRows` returns a few rows at a time instead of all pixels. That takes about half as much memory for large photos.
-[The npm package's README](wasm/README.md#decoding-by-rows) shows how.
-
-`decodePart` shows what there is of a file that is still loading, or `null` if that isn't enough. The whole
-picture is there early, blurred at first.
-
-```js
-const received = [];
-for await (const bytes of (await fetch("photo.jxl")).body) {
-  received.push(bytes);
-  const shown = decodePart(module, new Uint8Array(await new Blob(received).arrayBuffer()));
-  if (shown) context.putImageData(new ImageData(shown.rgba, shown.width, shown.height), 0, 0);
-}
-```
-
-Each call decodes from the start, so with a fast connection leave out most of them.
-
-`decode` also returns `icc`, the color profile. A canvas ignores it, so colors outside sRGB look off
-there. With `{ bits: 16 }` as the third argument, `rgba` is a `Uint16Array`, which HDR pictures need. Of an
-animation, `decode` returns the first frame and sets `animated`. `decodeFrames` returns all
-of them:
-
-```js
-const { width, height, loops, frames } = decodeFrames(module, file);
-for (const { rgba, milliseconds } of frames) {
-  context.putImageData(new ImageData(rgba, width, height), 0, 0);
-  await new Promise((done) => setTimeout(done, milliseconds));
-}
-```
-
-`encodeFrames` is the way back, also from frames of 16 bits. `convert` does the same for animated GIF, PNG and WebP files.
-
-```js
-const file = encodeFrames(module, frames, width, height, { loops, quality: 90 });
-```
-
-All frames together can have 64 megapixels in `decodeFrames`, unless you raise `maxPixels`. The module keeps them in
-memory until it is done. From Blood you can take one at a time.
-
-`encodeJpeg` repacks a JPEG file without loss, and `decodeJpeg` restores it byte for byte. Both return a
-`Uint8Array`, or `null` if they can't. That keeps all metadata, such as where a photo was taken, which `convert`
-drops.
-
-```js
-const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 ```
 
 ## Use from Blood
@@ -218,20 +123,6 @@ If your code names `image.Error`, for example in a `fails` clause, Blood require
 blood pkg add image
 ```
 
-## Progressive loading
-
-A decoder that draws partly loaded files shows the whole picture early. It starts blurred, then has
-coarse detail everywhere, then is final. This works for lossy images above 256 pixels on a side. A
-2268x1512 photo at quality 90 appears after 21% of the file. Files are up to 3% larger than with a single
-pass, and the final pixels are the same.
-
-Images with transparency do the same above 262,144 pixels, the size of 512x512, and their transparency
-stays exact. Ten drawings and renders appeared after 13 to 24% of the file at quality 90, and took 3 to 12%
-more bytes than without a preview. In smaller ones the preview would cost about as much and save little time.
-
-A drawing with few colors gets stored exactly if that is smaller, and then it has no preview. The first
-frame of an animation has one, with transparency or without.
-
 ## Packages
 
 | Package | What it does |
@@ -245,6 +136,9 @@ frame of an animation has one, with transparency or without.
 
 - Some files have to be in memory whole to be decoded, which takes up to 50 bytes per pixel.
   [The npm package's README](wasm/README.md#memory) tells which. Most are decoded by rows.
+- Lossy images above 256 pixels on a side (and transparent images above 262,144 pixels) encode progressively so partly
+  loaded files show a blurred preview early, at up to 3% more bytes (3 to 12% with transparency). Drawings with few
+  colors are stored exact when smaller and have no preview.
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Animated GIF, PNG and WebP files stay animated. Frames that ask for up to 10 ms get 100, as in browsers.
@@ -314,32 +208,19 @@ version takes 30% less CPU time than that one to encode a photo at quality 90, 1
   needs 222 MB on four cores and 80 MB on one. Block means still use one thread. So does WebAssembly, where only
   `encodeTiles` can use more.
 
-## Test
+## Build
+
+You need Blood 0.0.30, Clang 16 or newer, `wasm-ld` (which `BLOOD_WASM_LD` can point to), and Node.
 
 ```sh
+mkdir -p out
+blood build bjxl.main -o out/bjxl
+blood build jxl.wasm.c_convert --emit cdylib --target wasm32-unknown-unknown -o out/jxl.wasm
 blood test
-npm install --no-save jxl-oxide-wasm@0.12.6
-node wasm/check.mjs out/jxl.wasm out/bjxl
 ```
 
-The last one decodes the encoder's output with libjxl's `djxl`, with jxl-oxide and with this
-decoder, natively and in WebAssembly. It also makes files with `cjxl` and decodes those, three
-files with layers and an animation. Lossless pixels have to be exact. Lossy ones have to be within 1
-of `djxl`'s, except on the PQ curve, where `djxl` itself isn't exact near black. There, over 60 pictures, at most 1 in
-10,000 samples may be further off, and those by at most 0.01% of the light of the pixel's brightest channel.
+Add `--opt z` to the WebAssembly build for a module about a fifth smaller after gzip.
 
-`node wasm/fuzz.mjs out/jxl.wasm` damages small files in 6,000 ways, and fails if one crashes the module, or takes over
-5 s or 256 MB. Pass a number of runs and a seed for others.
+## License
 
-With Valgrind installed, `node cli/speed.mjs OLD_BJXL out/bjxl` compares how many instructions two builds take to
-encode and decode ten pictures. CI runs it against the last release, and fails if one takes over 10% more.
-
-`cli/compare.sh` runs all of these, and compares the working tree with the last commit, or with another one that you
-name: the files both make, the pixels they decode, memory and speed. After an upgrade of Blood, all of that has to stay
-the same. It takes about four minutes on four cores. Pictures and `.jxl` files named after the commit are compared too.
-
-## Licence
-
-[MIT](LICENSE). The encoder in `jxl/` is a port of
-[libjxl-tiny](https://github.com/libjxl/libjxl-tiny), whose BSD licence and patent grant also apply:
-see [jxl/NOTICE](jxl/NOTICE), which also has the MIT licence of Brotli's dictionary.
+[MIT](LICENSE) for this repository's code. Third-party notices are separate: [`jxl/NOTICE`](jxl/NOTICE) carries the BSD-3-Clause license and patent grant for [libjxl-tiny](https://github.com/libjxl/libjxl-tiny) and [libjxl](https://github.com/libjxl/libjxl), and the MIT license for Brotli's dictionary.

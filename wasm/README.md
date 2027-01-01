@@ -1,11 +1,10 @@
 # @jfalava/jxl
 
-A JPEG XL encoder and decoder in one WebAssembly module of 0.9 MB after gzip, without dependencies. It runs in browsers,
-workers, Node and Bun, and needs no `SharedArrayBuffer`, because each call runs on one thread. It is written in
-[Blood](https://blood-lang.org), which is pre-alpha, and so is this.
+A JPEG XL encoder and decoder in one WebAssembly module of 0.9 MB after gzip, with no dependencies.
+It runs in browsers, Workers, Node, and Bun, on one thread with no `SharedArrayBuffer`.
+Written in [Blood](https://blood-lang.org), which is pre-alpha, and so is this.
 
-You compile the module once and pass it to each call. Calls block until they are done, so in a browser make them in
-a worker. With Vite:
+Compile the module once and pass it to each call. Calls block until they finish, so in a browser run them in a worker. With Vite:
 
 ```js
 import { encode } from "@jfalava/jxl";
@@ -17,10 +16,6 @@ const rows = (y, count) => context.getImageData(0, y, width, count).data;
 const file = encode(module, rows, width, height, { quality: 90 }); // 100 is lossless
 ```
 
-`encode` calls `rows` for up to 264 rows at a time, so the pixels of the whole canvas never have to be in memory at
-once. It reads each part up to four times and needs the same pixels each time. The file is the same as with all pixels in
-one array, which `encode` also takes: a `Uint8Array`, a `Uint8ClampedArray`, or a `Uint16Array` for 16 bits per sample.
-
 In Node or Bun:
 
 ```js
@@ -28,11 +23,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { convert } from "@jfalava/jxl";
 
-const module = new WebAssembly.Module(readFileSync(fileURLToPath(import.meta.resolve("@jfalava/jxl/jxl.wasm"))));
+const module = new WebAssembly.Module(
+  readFileSync(fileURLToPath(import.meta.resolve("@jfalava/jxl/jxl.wasm"))),
+);
 writeFileSync("photo.jxl", convert(module, readFileSync("photo.jpg"), { quality: 90, maxSide: 1920 }));
 ```
 
-In Cloudflare Workers, import the module. That gives a compiled one, and Workers can't compile it at run time:
+In Cloudflare Workers, import the module directly (Workers cannot compile WebAssembly at runtime):
 
 ```js
 import { convert } from "@jfalava/jxl";
@@ -53,12 +50,42 @@ export default {
 };
 ```
 
-Keep the file and pixel limits. An isolate shares 128 MB across WebAssembly, JavaScript and all its requests.
-`convert` and `encode` check `maxBytes` against the finished file. They don't reserve that much space up front,
-so lowering it won't limit the memory the encoder needs to finish.
+`encode` calls `rows` for up to 264 rows at a time, so the pixels of the whole canvas never have to be in memory at
+once. It reads each part up to four times and needs the same pixels each time. The file is the same as with all pixels
+in one array, which `encode` also takes: a `Uint8Array`, a `Uint8ClampedArray`, or a `Uint16Array` for 16 bits per
+sample.
 
-Converting a 2400x1600 JPEG took 0.5 to 0.7 s of CPU time on a 2.6 GHz Xeon, and one of 3840x2160 about 1 s. That is far
-above the 10 ms of the Free plan.
+`decode` returns `{ rgba, width, height, icc, animated, sourceBits }`. A canvas ignores `icc`, so colors outside sRGB
+look off there. Pass `{ bits: 16 }` for a `Uint16Array`, which HDR pictures need. Of an animation, `decode` returns
+the first frame and sets `animated`; `decodeFrames` returns `{ width, height, icc, loops, frames }` with all frames
+held in memory (64 megapixels across all frames by default unless you raise `maxPixels`), and `encodeFrames` encodes
+frames back (8 or 16 bits).
+
+`decodePart` decodes a partly loaded file and returns `null` when there are not enough bytes yet; each call decodes
+from the start, so leave time between calls on fast connections. `encodeJpeg` repacks a JPEG file without loss
+(keeping all metadata, unlike `convert`) and `decodeJpeg` restores it byte for byte; both return `null` when the file
+cannot be repacked or was not made from a JPEG without loss.
+
+For files you do not trust, keep file-size and `maxPixels` limits, because time and memory grow with pixel count. A
+Workers isolate shares 128 MB across WebAssembly, JavaScript, and all its requests. `convert` and `encode` check
+`maxBytes` against the finished file rather than reserving that space up front, so lowering it does not cap peak
+encoding memory. Converting a 2400x1600 JPEG took 0.5 to 0.7 s of CPU time on a 2.6 GHz Xeon, and 3840x2160 about
+1 s, far above the 10 ms Workers Free plan limit.
+
+## Functions
+
+| Function | What it does |
+| --- | --- |
+| `encode` | Pixels to JPEG XL, all at once or by rows, with 8 or 16 bits per sample |
+| `encodeTiles`, `encodeTile` | Pixels to lossless JPEG XL, in several workers |
+| `encodeFrames` | Frames to an animation |
+| `convert` | A JPEG, PNG, WebP, GIF, BMP, QOI or PPM file to JPEG XL |
+| `probe` | The size of a JPEG XL picture, from the first bytes of a file |
+| `decode` | JPEG XL to pixels |
+| `decodePart` | The same for a file that is still loading |
+| `decodeRows` | JPEG XL to pixels, a few rows at a time |
+| `decodeFrames` | All frames of an animation |
+| `encodeJpeg`, `decodeJpeg` | Repacks a JPEG file about a fifth smaller, and restores it byte for byte |
 
 ## Memory
 
@@ -171,20 +198,4 @@ const send = (worker) => async (tile) => {
 };
 ```
 
-## Functions
-
-| Function | What it does |
-| --- | --- |
-| `encode` | Pixels to JPEG XL, all at once or by rows, with 8 or 16 bits per sample |
-| `encodeTiles`, `encodeTile` | Pixels to lossless JPEG XL, in several workers |
-| `encodeFrames` | Frames to an animation |
-| `convert` | A JPEG, PNG, WebP, GIF, BMP, QOI or PPM file to JPEG XL |
-| `probe` | The size of a JPEG XL picture, from the first bytes of a file |
-| `decode` | JPEG XL to pixels |
-| `decodePart` | The same for a file that is still loading |
-| `decodeRows` | JPEG XL to pixels, a few rows at a time |
-| `decodeFrames` | All frames of an animation |
-| `encodeJpeg`, `decodeJpeg` | Repacks a JPEG file about a fifth smaller, and restores it byte for byte |
-
-For files you don't trust, set `maxPixels` to the largest image you want to take, because time grows with it.
-The [repository](https://github.com/jfalava/jxl.blood) describes the limits, sizes and speed.
+The [repository](https://github.com/jfalava/jxl.blood) has the source, tests, limits, and build steps.

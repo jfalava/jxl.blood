@@ -18,7 +18,7 @@
     },
     "./jxl.wasm": "./jxl.wasm"
   },
-  "files": ["convert.mjs", "convert.d.mts", "jxl.wasm", "NOTICE"],
+  "files": ["convert.mjs", "convert.d.mts", "jxl.wasm", "LICENSE", "NOTICE"],
   "publishConfig": {
     "access": "public"
   }
