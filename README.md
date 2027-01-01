@@ -130,7 +130,7 @@ const packed = encodeJpeg(module, photo) ?? convert(module, photo);
 `jxl` encodes pixels you already have. It has no dependencies.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.36.1 --path jxl --caps Scheduler
+blood pkg add github:jfalava/jxl.blood@v0.37.0 --path jxl --caps Scheduler
 ```
 
 It can use several threads, so Blood wants you to grant it the capability `.Scheduler`, even if you only use one.
@@ -209,7 +209,7 @@ fn blink(one: [u8], other: [u8], width: u32, height: u32) -> Vec<u8> needs { std
 Add `jxl` as above first, because `jxl.convert` uses it and Blood wants the grant for both.
 
 ```sh
-blood pkg add github:jfalava/jxl.blood@v0.36.1 --path convert --name jxl.convert --caps Scheduler
+blood pkg add github:jfalava/jxl.blood@v0.37.0 --path convert --name jxl.convert --caps Scheduler
 ```
 
 If your code names `image.Error`, for example in a `fails` clause, Blood requires a direct dependency:
@@ -248,9 +248,9 @@ frame of an animation has one, with transparency or without.
 - PNG files keep 16 bits per sample. Other formats are read as 8-bit. With transparency or at quality 100,
   16-bit files come in a container and need a decoder for level 10 of the format.
 - Animated GIF, PNG and WebP files stay animated. Frames that ask for up to 10 ms get 100, as in browsers.
-  Every frame is drawn in full first, so many large frames take long. On one Ampere core, 16 megapixels of blank
-  frames take 1.5 s at quality 100 and 3 s at 90, stripes take up to 9 s, and 16 bits per sample 1.1 to 1.6 times
-  that. `maxPixels` counts the full canvas once per input frame, before shrinking. A separate safeguard counts
+  Large changes take longer than small ones. On one 2.6 GHz Xeon core, a 32-frame 1024x1024 APNG that replaces
+  the whole canvas but only changes a 16x16 corner took 0.17 s at quality 90 and 0.09 s at 100.
+  `maxPixels` counts the full canvas once per input frame, before shrinking. A separate safeguard counts
   each frame's rectangle plus 1/32 of the canvas against a budget of 67 megapixels plus 256 pixels per byte of
   the file. Files over either limit are refused before any frame is decoded.
 - Colors come from ICC data in JPEG, PNG and WebP files, and from PNG's `cICP`, `gAMA` and `cHRM` chunks.
